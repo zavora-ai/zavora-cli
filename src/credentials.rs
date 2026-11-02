@@ -13,6 +13,8 @@ fn account(provider: Provider) -> Result<&'static str> {
         Provider::Gemini => Ok("gemini"),
         Provider::Deepseek => Ok("deepseek"),
         Provider::Groq => Ok("groq"),
+        Provider::Meta => Ok("meta"),
+        Provider::Baseten => Ok("baseten"),
         Provider::Ollama => anyhow::bail!("Ollama does not use an API key"),
         Provider::Auto => anyhow::bail!("resolve a provider before loading credentials"),
     }

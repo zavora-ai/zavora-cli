@@ -50,7 +50,7 @@ pub struct OnboardingResult {
 
 /// Parses provider selection input.
 ///
-/// Returns `Ok(Some(Provider))` for valid numeric input 1–6,
+/// Returns `Ok(Some(Provider))` for valid numeric input 1–8,
 /// `Ok(None)` for "s"/"S" (skip), or an error for anything else.
 pub fn parse_provider_selection(input: &str) -> Result<Option<Provider>> {
     match input.trim() {
@@ -60,9 +60,11 @@ pub fn parse_provider_selection(input: &str) -> Result<Option<Provider>> {
         "4" => Ok(Some(Provider::Deepseek)),
         "5" => Ok(Some(Provider::Groq)),
         "6" => Ok(Some(Provider::Ollama)),
+        "7" => Ok(Some(Provider::Meta)),
+        "8" => Ok(Some(Provider::Baseten)),
         "s" | "S" => Ok(None),
         other => bail!(
-            "Invalid selection '{}'. Please enter a number 1–6 or 's' to skip.",
+            "Invalid selection '{}'. Please enter a number 1–8 or 's' to skip.",
             other
         ),
     }
@@ -80,6 +82,8 @@ pub fn prompt_provider_selection(default: Option<Provider>) -> Result<Option<Pro
         (Provider::Deepseek, "DeepSeek"),
         (Provider::Groq, "Groq"),
         (Provider::Ollama, "Ollama (local)"),
+        (Provider::Meta, "Meta Muse"),
+        (Provider::Baseten, "Baseten (Meta Muse)"),
     ];
 
     let stdin = io::stdin();
@@ -97,7 +101,7 @@ pub fn prompt_provider_selection(default: Option<Provider>) -> Result<Option<Pro
         }
         println!("  s. Skip setup");
         println!();
-        print!("Enter selection [1-6, s]: ");
+        print!("Enter selection [1-8, s]: ");
         io::stdout().flush()?;
 
         let mut line = String::new();
@@ -160,6 +164,8 @@ pub fn prompt_model_selection(provider: Provider, default_model: Option<&str>) -
         Provider::Deepseek => "DeepSeek",
         Provider::Groq => "Groq",
         Provider::Ollama => "Ollama",
+        Provider::Meta => "Meta Muse",
+        Provider::Baseten => "Baseten (Meta Muse)",
         Provider::Auto => "Auto",
     };
 
@@ -218,6 +224,8 @@ pub fn prompt_api_key(provider: Provider) -> Result<String> {
         Provider::Deepseek => "DeepSeek",
         Provider::Groq => "Groq",
         Provider::Ollama => "Ollama",
+        Provider::Meta => "Meta Muse",
+        Provider::Baseten => "Baseten (Meta Muse)",
         Provider::Auto => "Auto",
     };
 
@@ -330,6 +338,8 @@ pub fn format_summary(result: &OnboardingResult) -> String {
         Provider::Deepseek => "DeepSeek",
         Provider::Groq => "Groq",
         Provider::Ollama => "Ollama",
+        Provider::Meta => "Meta Muse",
+        Provider::Baseten => "Baseten (Meta Muse)",
         Provider::Auto => "Auto",
     };
 
@@ -512,6 +522,11 @@ mod tests {
             parse_provider_selection("6").unwrap(),
             Some(Provider::Ollama)
         );
+        assert_eq!(parse_provider_selection("7").unwrap(), Some(Provider::Meta));
+        assert_eq!(
+            parse_provider_selection("8").unwrap(),
+            Some(Provider::Baseten)
+        );
     }
 
     #[test]
@@ -532,7 +547,7 @@ mod tests {
     #[test]
     fn test_parse_provider_selection_invalid() {
         assert!(parse_provider_selection("0").is_err());
-        assert!(parse_provider_selection("7").is_err());
+        assert!(parse_provider_selection("9").is_err());
         assert!(parse_provider_selection("abc").is_err());
         assert!(parse_provider_selection("").is_err());
     }

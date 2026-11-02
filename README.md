@@ -3,7 +3,7 @@
 [![Crates.io](https://img.shields.io/crates/v/zavora-cli.svg)](https://crates.io/crates/zavora-cli)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Zavora is an ADK-Rust 2.1 coding agent for the terminal. It keeps routine implementation work on an efficient worker model and brings in a stronger planning model only when a task needs architectural reasoning or a material replan.
+Zavora is an ADK-Rust 3.0 coding agent for the terminal. It keeps routine implementation work on an efficient worker model and brings in a stronger planning model only when a task needs architectural reasoning or a material replan.
 
 ![The Zavora terminal workspace](https://raw.githubusercontent.com/zavora-ai/zavora-cli/main/docs/images/welcome.jpg)
 
@@ -140,7 +140,7 @@ zavora-cli \
   chat
 ```
 
-Credential environment variables are `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GOOGLE_API_KEY`, `DEEPSEEK_API_KEY`, and `GROQ_API_KEY`. Ollama uses `OLLAMA_HOST`, defaulting to `http://localhost:11434`.
+Credential environment variables are `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GOOGLE_API_KEY`, `DEEPSEEK_API_KEY`, and `GROQ_API_KEY`. Meta Muse uses `META_API_KEY` (provider `meta`, direct) or `BASETEN_API_KEY` (provider `baseten`, the Agentrix serving route; `BASETEN_BASE_URL` overrides the endpoint). Ollama uses `OLLAMA_HOST`, defaulting to `http://localhost:11434`.
 
 ## Profile configuration
 
@@ -276,7 +276,7 @@ Zavora reports capability state from the live runtime rather than relying on a s
 - `.agents/skills/<name>/SKILL.md` is the preferred portable skill layout. Zavora's essential skills are embedded in every distribution; compatible `.zavora`, Claude, Gemini, Grok, and OpenCode skill roots are then discovered with deterministic precedence. Skills support install/link/update/enable/disable/uninstall and are injected through ADK-Rust's plugin runtime for every model provider.
 - Plugins normalize native Zavora, Codex, Claude, Gemini, Grok, and OpenCode packages. Enabled packages contribute namespaced skills, portable Markdown agents/commands, and MCP servers. JavaScript/TypeScript entrypoints are reported but require an explicit trusted runtime; discovery never silently executes package code.
 - Specialist subagents cover productivity artifacts, development, research, operations/devices, and independent review.
-- Portable governed teams add exact delegation/handoff policy, deterministic workflows, blackboard councils, registry-selected rosters, aggregate budgets, semantic receipts, topology inspection, and multi-provider member routes through ADK-Rust 2.1. See [`docs/TEAMS.md`](docs/TEAMS.md).
+- Portable governed teams add exact delegation/handoff policy, deterministic workflows, blackboard councils, registry-selected rosters, aggregate budgets, semantic receipts, topology inspection, and multi-provider member routes through ADK-Rust 3.0. See [`docs/TEAMS.md`](docs/TEAMS.md).
 - `configured`, `connected`, and `authorized` are reported separately; enabling a recipe never claims that its servers are usable.
 
 Use `zavora-cli essentials status`, `zavora-cli capabilities list`, `zavora-cli skills list`, `zavora-cli agents list`, `zavora-cli teams list`, and `zavora-cli mcp doctor` for progressively deeper inspection. The same essentials view is available as `/essentials` in classic chat and the TUI.
@@ -305,9 +305,9 @@ Write, shell, GitHub, and externally supplied MCP tools pass through confirmatio
 
 The workspace puts the terminal into states a shell cannot undo on its own: raw mode, the alternate screen, bracketed paste, and mouse reporting. All of it is undone on exit, on a panic, and on a signal — including `SIGTERM` and the `SIGHUP` a closing window sends. Without that, a killed process leaves mouse reporting on, and every pointer movement prints escape sequences into the shell. See [`docs/TUI.md`](docs/TUI.md#handing-the-terminal-back).
 
-## ADK-Rust 2.1 architecture
+## ADK-Rust 3.0 architecture
 
-Zavora uses the v2 `Runner`, typed events, `AgentTool`, portable governed teams, session services, tool traits, model clients, skills, memory, guardrails, telemetry, MCP integration, A2A server support, and compaction APIs. The team surface currently consumes the local sibling ADK-Rust 2.1 workspace through `make local-adk`; see [`docs/TEAMS.md`](docs/TEAMS.md). The old `adk-ralph` 0.5 dependency and duplicate ADK runtime graph have been removed; Ralph now runs through the same v2 worker/planner runtime as chat.
+Zavora uses the v2 `Runner`, typed events, `AgentTool`, portable governed teams, session services, tool traits, model clients, skills, memory, guardrails, telemetry, MCP integration, A2A server support, and compaction APIs. The team surface currently consumes the local sibling ADK-Rust 3.0 workspace through `make local-adk` (ADK 3.0 is not on crates.io yet; the version pins resolve once it publishes); see [`docs/TEAMS.md`](docs/TEAMS.md). The old `adk-ralph` 0.5 dependency and duplicate ADK runtime graph have been removed; Ralph now runs through the same v2 worker/planner runtime as chat.
 
 See the implementation specification in [`.kiro/specs/v2-upgrade/`](.kiro/specs/v2-upgrade/) and the v1 migration notes in [`docs/MIGRATION_GUIDE_v2.md`](docs/MIGRATION_GUIDE_v2.md).
 

@@ -14,6 +14,8 @@ pub enum Provider {
     Deepseek,
     Groq,
     Ollama,
+    Meta,
+    Baseten,
 }
 
 impl std::fmt::Display for Provider {
@@ -26,6 +28,8 @@ impl std::fmt::Display for Provider {
             Self::Deepseek => "DeepSeek",
             Self::Groq => "Groq",
             Self::Ollama => "Ollama",
+            Self::Meta => "Meta Muse",
+            Self::Baseten => "Baseten (Meta Muse)",
         })
     }
 }

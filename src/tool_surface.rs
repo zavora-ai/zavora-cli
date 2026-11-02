@@ -141,14 +141,23 @@ impl ToolSurface {
             .map(|candidate| Arc::clone(&candidate.tool))
             .collect::<Vec<_>>();
 
+        let searches = std::sync::Arc::new(crate::tools::tool_search::SearchBudget::new(4));
         let search_tool = FunctionTool::new(
             "tool_search",
-            "Search available tools by keyword. Use when you need a tool that isn't in your current set. \
+            "Search available tools by keyword. Use only when you need a tool that isn't in your current set: \
+             core tools (fs_read, fs_write, file_edit, execute_bash, glob, grep) are already available — call them \
+             directly instead of searching for them. Search at most twice per task. \
              Args: query (required, space-separated keywords to match against tool names and descriptions). \
              Returns matching tool names, descriptions, and parameter schemas.",
             move |_ctx, args| {
                 let tools_ref = searchable.clone();
+                let searches = searches.clone();
                 async move {
+                    // Hard loop guard: after a few searches the model almost
+                    // certainly already has a fitting tool; make it use one.
+                    if let Err(refusal) = searches.charge() {
+                        return Ok(refusal);
+                    }
                     let query = args
                         .get("query")
                         .and_then(serde_json::Value::as_str)

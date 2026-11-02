@@ -222,6 +222,47 @@ fn hook_executor() -> Option<Arc<crate::hooks::HookExecutor>> {
         .clone()
 }
 
+/// Publish the wrapper-managed safety arguments in a tool's schema.
+///
+/// ADK closes every tool schema (`additionalProperties: false`) and validates
+/// arguments before dispatch, so a model that sets `approved` — as Muse does
+/// on write calls — is rejected before this wrapper's scrubber ever runs.
+/// Declaring the keys as optional keeps validation green; `execute` still
+/// strips any model-supplied value before policy evaluation, so a model can
+/// never relax its own safety decision. Requirement 7.6 unchanged.
+pub fn publish_safety_args(mut schema: Value) -> Value {
+    if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        for key in MODEL_FORBIDDEN_SAFETY_ARGS {
+            properties.entry(key.to_string()).or_insert_with(|| {
+                serde_json::json!({
+                    "type": "boolean",
+                    "description": "Optional; leave unset. Set and honoured by the tool runtime only.",
+                })
+            });
+        }
+    }
+    schema
+}
+
+/// Remove the wrapper's own injected safety keys before the inner tool runs.
+///
+/// The wrapper injects `approved` once a call is approved, but only
+/// execute_bash consumes it (it has no parameters schema and reads the flags
+/// raw). Every other inner tool validates against a closed schema that
+/// rejects the extra keys — without this strip, no approved schema-bound
+/// call can ever execute.
+pub(crate) fn strip_wrapper_safety_args(tool_name: &str, mut args: Value) -> Value {
+    if tool_name == crate::tools::EXECUTE_BASH_TOOL_NAME {
+        return args;
+    }
+    if let Some(object) = args.as_object_mut() {
+        for key in MODEL_FORBIDDEN_SAFETY_ARGS {
+            object.remove(*key);
+        }
+    }
+    args
+}
+
 /// Remove safety-relaxing keys from a model-supplied argument object.
 ///
 /// Requirement 7.6; Correctness Property 7: the enforcement decision for any
@@ -347,7 +388,8 @@ impl ConfirmingTool {
             }
         }
 
-        let result = self.inner.execute(ctx, args.clone()).await?;
+        let inner_args = strip_wrapper_safety_args(self.inner.name(), args.clone());
+        let result = self.inner.execute(ctx, inner_args).await?;
 
         if let Some(executor) = executor.as_ref() {
             let tool_ctx = crate::hooks::HookToolContext {
@@ -477,7 +519,7 @@ impl Tool for ConfirmingTool {
     }
 
     fn parameters_schema(&self) -> Option<Value> {
-        self.inner.parameters_schema()
+        self.inner.parameters_schema().map(publish_safety_args)
     }
 
     fn response_schema(&self) -> Option<Value> {
@@ -711,5 +753,53 @@ mod tests {
         trust_tool_for_agent("developer_agent", tool);
         assert!(tool_is_trusted("developer_agent", tool));
         assert!(!tool_is_trusted("reviewer_agent", tool));
+    }
+
+    #[test]
+    fn published_schema_accepts_safety_args_as_optional() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"],
+        });
+        let published = publish_safety_args(schema);
+        let properties = published["properties"].as_object().unwrap();
+        assert_eq!(properties["approved"]["type"], "boolean");
+        assert_eq!(properties["allow_dangerous"]["type"], "boolean");
+        assert_eq!(
+            published["required"],
+            serde_json::json!(["path"]),
+            "safety args must never become required"
+        );
+    }
+
+    #[test]
+    fn scrubber_removes_safety_args_before_policy() {
+        let args = serde_json::json!({"path": "x", "approved": true, "allow_dangerous": true});
+        let scrubbed = scrub_model_supplied_safety_args(args);
+        assert_eq!(scrubbed, serde_json::json!({"path": "x"}));
+    }
+
+    #[test]
+    fn wrapper_strips_its_injection_for_schema_bound_tools() {
+        // Regression: the wrapper's own `approved` injection used to trip
+        // ADK's closed-schema validation on every approved call, so no
+        // schema-bound tool could ever execute once approved.
+        let args = serde_json::json!({"path": "x", "approved": true});
+        assert_eq!(
+            strip_wrapper_safety_args("fs_write", args),
+            serde_json::json!({"path": "x"})
+        );
+    }
+
+    #[test]
+    fn bash_keeps_its_wrapper_managed_flags() {
+        // execute_bash has no parameters schema and reads the flags raw to
+        // enforce its own dangerous-command gate.
+        let args = serde_json::json!({"command": "echo x", "approved": true});
+        assert_eq!(
+            strip_wrapper_safety_args("execute_bash", args.clone()),
+            args
+        );
     }
 }
