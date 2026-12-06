@@ -105,9 +105,11 @@ above: the harness's mode table. The order becomes:
 2. The mode table: a call the session's mode refuses (an edit in PLAN) is
    refused, whatever approval exists; a call it holds (an edit in BUILD) needs an
    approval.
-3. The approvals that answered a tool's own prompt answer a held call:
-   `--always-approve`, `--approve-tool`, `always_allow`, session trust (`T`,
-   `/allow`) and the read-only shell commands below. None of them answers step 1.
+3. Standing rules answer a held call: `always_allow` from your configuration,
+   rules granted with `A`, `T`, `/allow` and `/permissions allow`. Then the
+   prompter: `--always-approve`, `--approve-tool`, the read-only shell commands
+   below, and otherwise the person (`Y`, `T`, `A`, `E`, `N`). None of them
+   answers step 1. See [`MODES.md`](MODES.md#standing-approvals).
 
 Rules, approvals, session rules and agent tool lists may name a tool by Zavora's
 name or the harness's (`execute_bash` or `bash`); each is enforced on both. A

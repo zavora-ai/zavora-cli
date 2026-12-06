@@ -1,0 +1,248 @@
+//! Who answers the governed worker's held calls: one prompter for every
+//! surface.
+//!
+//! | Surface | How it answers |
+//! |---|---|
+//! | Workspace (TUI) | The approval card: `Y` once, `T` this session, `A` every session, `E` edit the arguments, `N` deny |
+//! | Classic chat | The same answers on a `[y/n/t/a/e]` prompt |
+//! | Headless, `server serve` | No one to ask: refused with a message naming `--approve-tool`, `--always-approve` and a mode that allows the call |
+//!
+//! Before a person is asked, `--always-approve`, `--approve-tool` and Stage 1's
+//! read-only shell commands answer. `A` remembers the rule the harness offers
+//! for the call, with the harness's scope (every session for commands and
+//! tools; this session for edits); `T` remembers the same rule for this
+//! session only ([`super::rules`]). A rule never answers a deny or a permission
+//! rule's ask.
+
+use std::sync::Arc;
+
+use adk_harness::{
+    ApprovalPrompt, ApprovalPrompter, PromptAnswer, RuleOwner, StandingDecision, StandingRuleStore,
+    SuggestedScope,
+};
+use adk_rust::SubjectKind;
+use adk_rust::principal::SubjectRef;
+use adk_rust::{PolicyDecision, ToolPolicyRequest};
+use serde_json::Value;
+
+use crate::governance::rules::{PermissionPolicy, is_shell_tool, legacy_tool_name};
+use crate::tool_policy::ToolPattern;
+use crate::tools::confirming::{self, ApprovalDecision, CardOptions};
+
+/// The prompter of one surface.
+#[derive(Debug)]
+pub struct ZavoraPrompter {
+    policy: Arc<PermissionPolicy>,
+    approve_tools: Vec<ToolPattern>,
+    always_approve: Option<bool>,
+    person: Option<bool>,
+    /// Where `T` writes its session rule, and for which session.
+    session_rules: Option<(Arc<dyn StandingRuleStore>, RuleOwner)>,
+}
+
+impl ZavoraPrompter {
+    /// A prompter for runs under `policy`, with `--approve-tool` patterns.
+    pub fn new(policy: Arc<PermissionPolicy>, approve_tools: &[String]) -> Self {
+        Self {
+            policy,
+            approve_tools: approve_tools
+                .iter()
+                .map(|pattern| pattern.trim())
+                .filter(|pattern| !pattern.is_empty())
+                .map(|pattern| ToolPattern(pattern.to_string()))
+                .collect(),
+            always_approve: None,
+            person: None,
+            session_rules: None,
+        }
+    }
+
+    /// Writes `T` answers to `store` as rules of `cfg`'s session.
+    #[must_use]
+    pub fn with_session_rules(
+        mut self,
+        store: Arc<dyn StandingRuleStore>,
+        cfg: &crate::config::RuntimeConfig,
+    ) -> Self {
+        let owner = RuleOwner {
+            app_name: cfg.app_name.clone(),
+            user_id: cfg.user_id.clone(),
+            subject_kind: SubjectKind::Human,
+            session_id: cfg.session_id.clone(),
+            created_by: SubjectRef::human(cfg.user_id.clone()),
+        };
+        self.session_rules = Some((store, owner));
+        self
+    }
+
+    /// Fixes `--always-approve` instead of reading the process setting.
+    #[must_use]
+    pub fn with_always_approve(mut self, enabled: bool) -> Self {
+        self.always_approve = Some(enabled);
+        self
+    }
+
+    /// Never asks a person.
+    #[must_use]
+    pub fn without_person(mut self) -> Self {
+        self.person = Some(false);
+        self
+    }
+
+    fn can_ask(&self) -> bool {
+        self.person.unwrap_or_else(|| !confirming::headless_mode())
+    }
+
+    fn always_approve(&self) -> bool {
+        self.always_approve
+            .unwrap_or_else(confirming::always_approve_enabled)
+    }
+
+    /// The answer the flags give without asking, if any.
+    fn flag_answer(&self, tool: &str, args: &Value) -> Option<PromptAnswer> {
+        let mut names = vec![tool];
+        if let Some(legacy) = legacy_tool_name(tool) {
+            names.push(legacy);
+        }
+        let content = names
+            .iter()
+            .find_map(|name| confirming::policy_content(name, args));
+        let matches = |patterns: &[ToolPattern]| {
+            patterns.iter().any(|pattern| {
+                names
+                    .iter()
+                    .any(|name| pattern.matches(name, content.as_deref()))
+            })
+        };
+        if self.always_approve() || matches(&self.approve_tools) {
+            return Some(PromptAnswer::ApproveOnce);
+        }
+        // A permission rule's ask is answered by a person or a flag, never by
+        // the read-only shortcut.
+        let ask_rule = matches!(
+            self.policy
+                .decide(&ToolPolicyRequest::new(tool, args.clone())),
+            PolicyDecision::RequireApproval { .. }
+        );
+        let read_only_command = is_shell_tool(tool)
+            && content
+                .as_deref()
+                .is_some_and(crate::tools::execute_bash::is_read_only_command);
+        (!ask_rule && read_only_command).then_some(PromptAnswer::ApproveOnce)
+    }
+}
+
+/// The plan an `exit_plan_mode` call presents, as the card shows it.
+pub fn plan_view(args: &Value) -> String {
+    let mut view = String::from("Leave PLAN with this plan?\n\n");
+    view.push_str(
+        args.get("plan")
+            .and_then(Value::as_str)
+            .unwrap_or("(no plan text)")
+            .trim(),
+    );
+    if let Some(steps) = args.get("steps").and_then(Value::as_array) {
+        view.push_str("\n\nSteps:");
+        for (number, step) in steps.iter().enumerate() {
+            let text = step
+                .get("title")
+                .or_else(|| step.get("description"))
+                .and_then(Value::as_str)
+                .map_or_else(|| step.to_string(), str::to_string);
+            view.push_str(&format!("\n  {}. {text}", number + 1));
+        }
+    }
+    let next = args
+        .get("next_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("ask");
+    let next = if next == "auto" { "AUTO" } else { "BUILD" };
+    view.push_str(&format!("\n\nApproving switches the session to {next}."));
+    view
+}
+
+#[adk_rust::async_trait]
+impl ApprovalPrompter for ZavoraPrompter {
+    async fn prompt(&self, prompt: ApprovalPrompt) -> adk_rust::Result<PromptAnswer> {
+        let tool = self
+            .policy
+            .canonical_name(&prompt.request.tool_name)
+            .to_string();
+        let args = prompt.request.args.clone();
+        if tool != "exit_plan_mode"
+            && let Some(answer) = self.flag_answer(&tool, &args)
+        {
+            return Ok(answer);
+        }
+        if !self.can_ask() {
+            return Ok(PromptAnswer::Deny {
+                message: Some(format!(
+                    "Tool '{tool}' needs approval (mode: {}), and this run has no one to ask \
+                     (headless, server, or MCP serve mode); start it with --approve-tool {tool} \
+                     or --always-approve, or set a mode that allows it",
+                    prompt.mode
+                )),
+            });
+        }
+        let agent = crate::governance::approvals::agent_label(&prompt.request);
+        let plan = tool == "exit_plan_mode";
+        // The whole body is shown, which is what lets a truncated call be approved.
+        let body = prompt.rendered.expand().to_string();
+        let detail = if plan {
+            plan_view(&args)
+        } else {
+            format!("{}\n{body}", prompt.rendered.title)
+        };
+        let suggestion = prompt.suggestions.first();
+        let options = CardOptions {
+            remember: suggestion.is_some() && !plan,
+            edit_args: (!plan)
+                .then(|| serde_json::to_string_pretty(&args).unwrap_or_else(|_| args.to_string())),
+            full_detail: plan,
+        };
+        let answer = confirming::ask_person_card(&agent, &tool, &detail, options).await;
+        Ok(match answer.decision {
+            ApprovalDecision::AllowOnce => PromptAnswer::ApproveOnce,
+            ApprovalDecision::TrustSession => {
+                match (suggestion, &self.session_rules) {
+                    // The harness keeps an offered session rule itself.
+                    (Some(offered), _) if offered.scope == SuggestedScope::Session => {
+                        PromptAnswer::ApproveAndRemember(offered.clone())
+                    }
+                    // A narrower rule than offered: this session only, written here.
+                    (Some(offered), Some((store, owner))) => {
+                        let mut narrowed = offered.clone();
+                        narrowed.scope = SuggestedScope::Session;
+                        let rule = narrowed.into_rule(
+                            owner,
+                            StandingDecision::Allow,
+                            Some(prompt.request.fingerprint()),
+                        );
+                        if let Err(error) = store.grant(rule).await {
+                            tracing::warn!(%error, "failed to record a session rule");
+                        }
+                        PromptAnswer::ApproveOnce
+                    }
+                    _ => PromptAnswer::ApproveOnce,
+                }
+            }
+            ApprovalDecision::RememberUser => match suggestion {
+                Some(offered) => PromptAnswer::ApproveAndRemember(offered.clone()),
+                None => PromptAnswer::ApproveOnce,
+            },
+            ApprovalDecision::EditArgs => match answer
+                .edited_args
+                .as_deref()
+                .map(serde_json::from_str::<Value>)
+            {
+                Some(Ok(edited)) => PromptAnswer::ApproveWithArgs(edited),
+                _ => PromptAnswer::Deny {
+                    message: Some(format!(
+                        "Tool '{tool}' was not run: the edited arguments are not JSON"
+                    )),
+                },
+            },
+            ApprovalDecision::Deny => PromptAnswer::Deny { message: None },
+        })
+    }
+}

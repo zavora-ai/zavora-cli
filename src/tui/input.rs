@@ -90,30 +90,67 @@ pub(super) async fn handle_key(
     confirmation: &ToolConfirmationSettings,
 ) -> bool {
     if let Some(approval) = app.approval.as_mut() {
-        let decision = match key.code {
-            KeyCode::Char('y') => Some(ApprovalDecision::AllowOnce),
-            KeyCode::Char('t') => Some(ApprovalDecision::TrustSession),
-            KeyCode::Char('n') | KeyCode::Esc => Some(ApprovalDecision::Deny),
-            _ => None,
-        };
-        if let Some(decision) = decision {
-            if let Some(response) = approval.response.take() {
-                let _ = response.send(decision);
-            }
-            if approval.enables_agent_mode
-                && matches!(
-                    decision,
-                    ApprovalDecision::AllowOnce | ApprovalDecision::TrustSession
-                )
-            {
-                for tool in ["fs_read", "fs_write", "execute_bash"] {
-                    crate::tools::confirming::trust_tool(tool);
+        if approval.editing {
+            // The composer holds the arguments: Enter approves with them, Esc
+            // returns to the card, anything else edits.
+            match key.code {
+                KeyCode::Enter if key.modifiers.is_empty() => {
+                    let edited = std::mem::take(&mut app.input);
+                    app.cursor = 0;
+                    if let Some(response) = approval.response.take() {
+                        let _ = response.send(ApprovalAnswer {
+                            decision: ApprovalDecision::EditArgs,
+                            edited_args: Some(edited),
+                        });
+                    }
+                    app.approval = None;
+                    return false;
                 }
-                app.push_system("Agent mode enabled for this session.");
+                KeyCode::Esc => {
+                    approval.editing = false;
+                    app.input.clear();
+                    app.cursor = 0;
+                    return false;
+                }
+                _ => {}
             }
-            app.approval = None;
+        } else {
+            let decision = match key.code {
+                KeyCode::Char('y') => Some(ApprovalDecision::AllowOnce),
+                KeyCode::Char('t') => Some(ApprovalDecision::TrustSession),
+                KeyCode::Char('a') if approval.options.remember => {
+                    Some(ApprovalDecision::RememberUser)
+                }
+                KeyCode::Char('e') => {
+                    if let Some(args) = approval.options.edit_args.clone() {
+                        approval.editing = true;
+                        app.input = args;
+                        app.cursor = app.input.len();
+                    }
+                    None
+                }
+                KeyCode::Char('n') | KeyCode::Esc => Some(ApprovalDecision::Deny),
+                _ => None,
+            };
+            if let Some(decision) = decision {
+                if let Some(response) = approval.response.take() {
+                    let _ = response.send(decision.into());
+                }
+                if approval.enables_agent_mode
+                    && matches!(
+                        decision,
+                        ApprovalDecision::AllowOnce | ApprovalDecision::TrustSession
+                    )
+                {
+                    for tool in ["fs_read", "fs_write", "execute_bash"] {
+                        crate::tools::confirming::trust_tool(tool);
+                    }
+                    app.push_system("Agent mode enabled for this session.");
+                }
+                app.approval = None;
+            }
+            return false;
         }
-        return false;
     }
     if app.palette.is_some() {
         let mut accepted = None;
@@ -578,6 +615,10 @@ pub(super) async fn submit_input(
     // core enforces every mode through the harness, whose own reminder names it.
     runtime_tools.set_plan_mode(app.mode == Mode::Plan);
     let requested_mode = app.mode.work();
+    // Runs this turn starts (delegates, subagents) start in the same mode.
+    if crate::governance::GOVERNED_CORE {
+        cfg.mode = Some(requested_mode);
+    }
     let prompt = if app.mode == Mode::Plan && !crate::governance::GOVERNED_CORE {
         format!(
             "Planning mode. Use plan_work when it materially helps. Inspect and explain only; do not modify files.\n\n{raw}"

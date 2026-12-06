@@ -11,6 +11,7 @@ use super::*;
 use crate::governance::approvals::ApprovalHandler;
 use crate::governance::rules::PermissionPolicy;
 use crate::tool_policy::{PermissionRules, ToolPattern};
+use crate::tools::confirming;
 
 fn rules(deny: &[&str], ask: &[&str]) -> PermissionRules {
     PermissionRules {
@@ -34,11 +35,77 @@ fn counting_tool(name: &str, ran: Arc<AtomicUsize>) -> Arc<dyn Tool> {
     ))
 }
 
+/// Answers held calls from a script (approve once when it runs out) and
+/// records what it was asked.
+#[derive(Debug, Default)]
+struct ScriptedPrompter {
+    answers: std::sync::Mutex<Vec<adk_harness::PromptAnswer>>,
+    seen: std::sync::Mutex<Vec<(String, usize)>>,
+}
+
+impl ScriptedPrompter {
+    fn answering(answers: Vec<adk_harness::PromptAnswer>) -> Arc<Self> {
+        Arc::new(Self {
+            answers: std::sync::Mutex::new(answers),
+            seen: std::sync::Mutex::default(),
+        })
+    }
+
+    fn asked(&self) -> Vec<String> {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(tool, _)| tool.clone())
+            .collect()
+    }
+}
+
+#[adk_rust::async_trait]
+impl adk_harness::ApprovalPrompter for ScriptedPrompter {
+    async fn prompt(
+        &self,
+        prompt: adk_harness::ApprovalPrompt,
+    ) -> adk_rust::Result<adk_harness::PromptAnswer> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push((prompt.request.tool_name.clone(), prompt.suggestions.len()));
+        let mut answers = self.answers.lock().unwrap();
+        Ok(if answers.is_empty() {
+            adk_harness::PromptAnswer::ApproveOnce
+        } else {
+            match answers.remove(0) {
+                adk_harness::PromptAnswer::ApproveAndRemember(_) => {
+                    adk_harness::PromptAnswer::ApproveAndRemember(prompt.suggestions[0].clone())
+                }
+                answer => answer,
+            }
+        })
+    }
+}
+
 fn worker(
     dir: &Path,
     cfg: &RuntimeConfig,
     model: Arc<ScriptedLlm>,
     tools: Vec<Arc<dyn Tool>>,
+) -> Arc<dyn Agent> {
+    worker_with(
+        dir,
+        cfg,
+        model,
+        tools,
+        Arc::new(ScriptedPrompter::default()),
+    )
+}
+
+fn worker_with(
+    dir: &Path,
+    cfg: &RuntimeConfig,
+    model: Arc<ScriptedLlm>,
+    tools: Vec<Arc<dyn Tool>>,
+    prompter: Arc<dyn adk_harness::ApprovalPrompter>,
 ) -> Arc<dyn Agent> {
     build_worker(
         Some(cfg),
@@ -52,6 +119,7 @@ fn worker(
             delegates: Vec::new(),
             tool_timeout: Duration::from_secs(10),
             max_turns: None,
+            prompter: Some(prompter),
         },
     )
     .expect("the governed worker builds")
@@ -417,4 +485,328 @@ async fn mode_holds_are_answered_by_the_approvals_that_answered_tools_before() {
     );
     // An ask rule still asks: always_allow and session trust never answer it.
     assert_eq!(approved("write_file", json!({ "path": "a" })).await, Deny);
+}
+
+// ---------------------------------------------------------------------------
+// Standing approvals and prompters
+// ---------------------------------------------------------------------------
+
+fn write(path: &str) -> ScriptedResponse {
+    ScriptedResponse::function_call("write_file", json!({ "path": path, "content": "x" }))
+}
+
+#[tokio::test]
+async fn configured_always_allow_answers_the_mode_and_never_an_ask_rule() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    let mut cfg = cfg_in(WorkMode::Ask, "rules-config");
+    cfg.app_name = "rules-config".to_string();
+    // Written with Zavora's old name, as existing configuration is.
+    cfg.permission_rules = rules(&[], &["write_file:src/secret*"]);
+    cfg.permission_rules.always_allow = vec![ToolPattern("fs_write:src/*".to_string())];
+    let prompter = ScriptedPrompter::answering(vec![
+        adk_harness::PromptAnswer::ApproveOnce,
+        adk_harness::PromptAnswer::Deny { message: None },
+    ]);
+    let model = Arc::new(ScriptedLlm::new(
+        "scripted",
+        vec![
+            write("src/a.txt"),
+            write("src/secret.txt"),
+            write("b.txt"),
+            ScriptedResponse::text("done"),
+        ],
+    ));
+    let agent = worker_with(dir.path(), &cfg, model, Vec::new(), prompter.clone());
+    let events = run_turn(agent, &cfg, &cfg.permission_rules.clone()).await;
+    assert!(events.iter().all(std::result::Result::is_ok), "{events:?}");
+    assert!(
+        dir.path().join("src/a.txt").exists(),
+        "the allow rule did not answer"
+    );
+    // src/a.txt ran unasked; the ask rule asked for src/secret.txt although the
+    // allow rule covers it; b.txt was asked and denied.
+    assert_eq!(prompter.asked(), ["write_file", "write_file"]);
+    assert!(dir.path().join("src/secret.txt").exists());
+    assert!(!dir.path().join("b.txt").exists());
+}
+
+#[tokio::test]
+async fn a_remembered_rule_answers_the_next_call_and_is_revocable() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = cfg_in(WorkMode::Ask, "rules-session");
+    cfg.app_name = "rules-session".to_string();
+    let prompter =
+        ScriptedPrompter::answering(vec![adk_harness::PromptAnswer::ApproveAndRemember(
+            placeholder_suggestion(),
+        )]);
+    let model = Arc::new(ScriptedLlm::new(
+        "scripted",
+        vec![
+            ScriptedResponse::function_call("bash", json!({ "command": "touch one.txt" })),
+            ScriptedResponse::function_call("bash", json!({ "command": "touch one.txt" })),
+            ScriptedResponse::text("done"),
+        ],
+    ));
+    let agent = worker_with(dir.path(), &cfg, model, Vec::new(), prompter.clone());
+    let events = run_turn(agent, &cfg, &PermissionRules::default()).await;
+    assert!(events.iter().all(std::result::Result::is_ok), "{events:?}");
+    assert!(dir.path().join("one.txt").exists());
+    assert_eq!(
+        prompter.asked(),
+        ["bash"],
+        "the remembered rule did not answer the second call"
+    );
+    let listed = rules::listed(&cfg).await.unwrap();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(rules::groups(&cfg).await.unwrap().len(), 1);
+    // The harness scopes a remembered command to every session.
+    assert_eq!(listed[0].scope.session_id(), None);
+    assert!(
+        rules::list_text(&cfg)
+            .await
+            .unwrap()
+            .contains("every session")
+    );
+    assert!(
+        rules::revoke(&cfg, "1")
+            .await
+            .unwrap()
+            .starts_with("Revoked")
+    );
+    assert!(rules::listed(&cfg).await.unwrap().is_empty());
+}
+
+fn placeholder_suggestion() -> adk_harness::RuleSuggestion {
+    // Replaced by the prompt's own first suggestion in ScriptedPrompter.
+    adk_harness::StandingRule::suggestions(
+        &ToolConfirmationRequest::new("bash", json!({ "command": "touch x" })).with_origin(
+            adk_rust::ToolOrigin::new("static", &json!({ "name": "bash" }), None),
+        ),
+    )
+    .remove(0)
+}
+
+#[tokio::test]
+async fn edited_arguments_run_instead_of_the_models() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = cfg_in(WorkMode::Ask, "rules-edit");
+    cfg.app_name = "rules-edit".to_string();
+    let prompter = ScriptedPrompter::answering(vec![adk_harness::PromptAnswer::ApproveWithArgs(
+        json!({ "path": "edited.txt", "content": "e" }),
+    )]);
+    let model = Arc::new(ScriptedLlm::new(
+        "scripted",
+        vec![write("model.txt"), ScriptedResponse::text("done")],
+    ));
+    let agent = worker_with(dir.path(), &cfg, model, Vec::new(), prompter);
+    let events = run_turn(agent, &cfg, &PermissionRules::default()).await;
+    assert!(events.iter().all(std::result::Result::is_ok), "{events:?}");
+    assert!(dir.path().join("edited.txt").exists());
+    assert!(!dir.path().join("model.txt").exists());
+}
+
+#[tokio::test]
+async fn an_approved_plan_moves_the_session_out_of_plan_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = cfg_in(WorkMode::Plan, "rules-plan");
+    cfg.app_name = "rules-plan".to_string();
+    let prompter = ScriptedPrompter::answering(Vec::new());
+    let model = Arc::new(ScriptedLlm::new(
+        "scripted",
+        vec![
+            ScriptedResponse::function_call(
+                "exit_plan_mode",
+                json!({ "plan": "1. edit\n2. test" }),
+            ),
+            ScriptedResponse::text("done"),
+        ],
+    ));
+    let agent = worker_with(dir.path(), &cfg, model, Vec::new(), prompter.clone());
+    let events = run_turn(agent, &cfg, &PermissionRules::default()).await;
+    assert!(events.iter().all(std::result::Result::is_ok), "{events:?}");
+    assert_eq!(prompter.asked(), ["exit_plan_mode"]);
+    assert_eq!(session_mode(&cfg).await, WorkMode::Ask);
+    let view = prompter::plan_view(&json!({ "plan": "1. edit", "next_mode": "auto" }));
+    assert!(
+        view.contains("1. edit") && view.contains("switches the session to AUTO"),
+        "{view}"
+    );
+}
+
+#[test]
+fn permission_patterns_become_rules_on_both_names() {
+    let scope = adk_harness::RuleScope::User {
+        app_name: "a".into(),
+        user_id: "u".into(),
+        subject_kind: adk_rust::SubjectKind::Human,
+    };
+    let by = adk_rust::principal::SubjectRef::human("u");
+    let allow = adk_harness::StandingDecision::Allow;
+    let shell =
+        rules::rules_for_pattern("execute_bash:cargo test*", &allow, &scope, &by, "r-").unwrap();
+    let tools = shell
+        .iter()
+        .map(|rule| rule.tool.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(tools, ["execute_bash", "bash"]);
+    assert_eq!(
+        shell[1].predicates,
+        vec![adk_harness::RulePredicate::ShellPrefix {
+            pointer: "/command".into(),
+            tokens: vec!["cargo".into(), "test".into()],
+        }]
+    );
+    let writes = rules::rules_for_pattern("fs_write:src/*", &allow, &scope, &by, "w-").unwrap();
+    let tools = writes
+        .iter()
+        .map(|rule| rule.tool.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(tools, ["fs_write", "write_file", "apply_patch"]);
+    assert_eq!(
+        writes[2].predicates,
+        vec![adk_harness::RulePredicate::WritesWithin { dir: "src".into() }]
+    );
+    let mcp = rules::rules_for_pattern("mcp:docs:*", &allow, &scope, &by, "m-").unwrap();
+    assert_eq!(mcp[0].tool, "mcp__docs__*");
+    assert_eq!(
+        mcp[0].origin,
+        adk_harness::OriginPin::AnyDeclaration {
+            source: "mcp:docs".into()
+        }
+    );
+    assert!(rules::rules_for_pattern("fs_read:*.env", &allow, &scope, &by, "x-").is_err());
+}
+
+#[tokio::test]
+async fn permissions_commands_grant_list_and_revoke_and_configuration_is_read_only() {
+    let mut cfg = cfg_in(WorkMode::Ask, "rules-commands");
+    cfg.app_name = "rules-commands".to_string();
+    cfg.permission_rules.always_allow = vec![ToolPattern("grep".to_string())];
+    let granted = rules::command(&cfg, "allow bash:cargo test*").await;
+    assert!(granted.contains("in every session"), "{granted}");
+    let denied = rules::command(&cfg, "deny write_file:.env").await;
+    assert!(denied.contains("for this session"), "{denied}");
+    let listed = rules::command(&cfg, "").await;
+    assert!(
+        listed.contains("configuration") && listed.contains("cargo test"),
+        "{listed}"
+    );
+    let refused = rules::command(&cfg, "revoke 1").await;
+    assert!(refused.contains("always_allow"), "{refused}");
+    let usage = rules::command(&cfg, "bogus").await;
+    assert!(usage.starts_with("Usage"), "{usage}");
+}
+
+#[tokio::test]
+async fn the_prompter_lets_flags_answer_and_refuses_without_a_person() {
+    let policy = Arc::new(PermissionPolicy::from_rules(&rules(&[], &["bash:git push*"])).unwrap());
+    let prompter = prompter::ZavoraPrompter::new(policy, &["write_file".to_string()])
+        .with_always_approve(false)
+        .without_person();
+    let ask = |tool: &str, args: Value| {
+        let request = ToolConfirmationRequest::new(tool, args);
+        adk_harness::ApprovalPrompt {
+            rendered: adk_harness::RenderedCall::render(
+                &request,
+                &adk_harness::IsolationStatus::Host,
+                adk_harness::RENDERED_CALL_MAX_BYTES,
+            ),
+            request,
+            kind: adk_harness::ToolKind::Read,
+            mode: adk_harness::HarnessMode::Ask,
+            isolation: adk_harness::IsolationStatus::Host,
+            suggestions: Vec::new(),
+        }
+    };
+    use adk_harness::ApprovalPrompter as _;
+    let answer = |prompt| futures_answer(&prompter, prompt);
+    assert_eq!(
+        answer(ask("write_file", json!({ "path": "a" }))).await,
+        adk_harness::PromptAnswer::ApproveOnce
+    );
+    assert_eq!(
+        answer(ask("bash", json!({ "command": "git status" }))).await,
+        adk_harness::PromptAnswer::ApproveOnce
+    );
+    // An ask rule is never answered by the read-only shortcut.
+    assert!(matches!(
+        answer(ask("bash", json!({ "command": "git push" }))).await,
+        adk_harness::PromptAnswer::Deny { message: Some(ref text) } if text.contains("no one to ask")
+    ));
+    let _ = prompter
+        .prompt(ask("edit_file", json!({ "path": "b" })))
+        .await
+        .unwrap();
+}
+
+async fn futures_answer(
+    prompter: &prompter::ZavoraPrompter,
+    prompt: adk_harness::ApprovalPrompt,
+) -> adk_harness::PromptAnswer {
+    use adk_harness::ApprovalPrompter as _;
+    prompter.prompt(prompt).await.unwrap()
+}
+
+#[test]
+fn old_tool_names_in_configuration_are_found_and_always_asks_for_everything() {
+    let mut cfg = crate::test_support::base_cfg();
+    cfg.permission_rules = rules(&["execute_bash:rm *"], &["write_file"]);
+    cfg.approve_tool = vec!["fs_read".to_string()];
+    assert_eq!(legacy_names_in(&cfg), ["fs_read", "execute_bash"]);
+    cfg.tool_confirmation_mode = crate::cli::ToolConfirmationMode::Always;
+    let effective = crate::tool_surface::effective_permission_rules(&cfg);
+    assert!(effective.always_ask.iter().any(|pattern| pattern.0 == "*"));
+}
+
+#[tokio::test]
+async fn trust_on_the_card_remembers_the_offered_rule_for_this_session_only() {
+    use adk_harness::ApprovalPrompter as _;
+    let mut cfg = cfg_in(WorkMode::Ask, "card-session");
+    cfg.app_name = "card-session".to_string();
+    let store: Arc<dyn adk_harness::StandingRuleStore> = Arc::new(rules::ZavoraRuleStore::new(
+        Vec::new(),
+        Arc::new(adk_harness::InMemoryStandingRuleStore::new()),
+    ));
+    let policy = Arc::new(PermissionPolicy::from_rules(&PermissionRules::default()).unwrap());
+    let prompter = prompter::ZavoraPrompter::new(policy, &[])
+        .with_always_approve(false)
+        .with_session_rules(store.clone(), &cfg);
+    let request =
+        ToolConfirmationRequest::new("bash", json!({ "command": "make build" })).with_origin(
+            adk_rust::ToolOrigin::new("static", &json!({ "name": "bash" }), None),
+        );
+    let suggestions = adk_harness::StandingRule::suggestions(&request);
+    assert_eq!(suggestions[0].scope, adk_harness::SuggestedScope::User);
+    let prompt = adk_harness::ApprovalPrompt {
+        rendered: adk_harness::RenderedCall::render(
+            &request,
+            &adk_harness::IsolationStatus::Host,
+            adk_harness::RENDERED_CALL_MAX_BYTES,
+        ),
+        request,
+        kind: adk_harness::ToolKind::Read,
+        mode: adk_harness::HarnessMode::Ask,
+        isolation: adk_harness::IsolationStatus::Host,
+        suggestions,
+    };
+    // The Workspace's approval card, answered `T`.
+    let mut cards = confirming::install_approval_bridge();
+    let answerer = tokio::spawn(async move {
+        while let Some(card) = cards.recv().await {
+            let decision = if card.tool == "bash" && card.options.remember {
+                confirming::ApprovalDecision::TrustSession
+            } else {
+                confirming::ApprovalDecision::Deny
+            };
+            let _ = card.response.send(decision.into());
+        }
+    });
+    let answer = prompter.prompt(prompt).await.unwrap();
+    confirming::clear_approval_bridge();
+    answerer.abort();
+    assert_eq!(answer, adk_harness::PromptAnswer::ApproveOnce);
+    let stored = store.list("card-session", &cfg.user_id).await.unwrap();
+    assert_eq!(stored.len(), 1, "{stored:?}");
+    assert_eq!(stored[0].scope.session_id(), Some("card-session"));
 }

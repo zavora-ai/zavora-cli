@@ -136,6 +136,7 @@ impl ApprovalHandler {
             || matches_any(&self.approve_tools)
             || matches_any(&self.always_allow)
             || read_only_command;
+        let mut edited = None;
         let decision = if approved {
             ApprovalDecision::AllowOnce
         } else if let Some(answer) = confirming::session_answer(agent, &names, content.as_deref()) {
@@ -150,14 +151,37 @@ impl ApprovalHandler {
             let detail = content
                 .clone()
                 .unwrap_or_else(|| crate::text::truncate(&request.args.to_string(), 300, "…"));
-            let answer = confirming::ask_person(agent, &tool, &detail).await;
-            if answer == ApprovalDecision::TrustSession {
+            // Team members are plain agents with no standing rules: a person
+            // may approve once, trust the tool for the session, or edit the call.
+            let answer = confirming::ask_person_card(
+                agent,
+                &tool,
+                &detail,
+                confirming::CardOptions {
+                    edit_args: Some(request.args.to_string()),
+                    ..confirming::CardOptions::default()
+                },
+            )
+            .await;
+            if answer.decision == ApprovalDecision::TrustSession {
                 confirming::trust_tool_for(agent, &tool);
             }
-            answer
+            edited = answer.edited_args;
+            answer.decision
         };
         match decision {
-            ApprovalDecision::AllowOnce | ApprovalDecision::TrustSession => {
+            ApprovalDecision::EditArgs => match edited
+                .as_deref()
+                .map(serde_json::from_str::<serde_json::Value>)
+            {
+                Some(Ok(args)) => ToolApproval::approve().with_edited_args(args),
+                _ => ToolApproval::deny().with_message(format!(
+                    "Tool '{tool}' was not run: the edited arguments are not JSON"
+                )),
+            },
+            ApprovalDecision::AllowOnce
+            | ApprovalDecision::TrustSession
+            | ApprovalDecision::RememberUser => {
                 // Zavora's own tools still carry the confirmation wrapper, which
                 // must not ask again; the harness tools do not.
                 if !super::rules::HARNESS_TOOL_NAMES.contains(&tool.as_str())
@@ -175,7 +199,7 @@ impl ApprovalHandler {
 }
 
 /// The acting agent's short name, for the approval card.
-fn agent_label(request: &ToolConfirmationRequest) -> String {
+pub(crate) fn agent_label(request: &ToolConfirmationRequest) -> String {
     request
         .acting
         .as_ref()
@@ -212,10 +236,10 @@ impl adk_rust::ToolConfirmationHandler for ApprovalHandler {
             let decision =
                 confirming::confirm_runtime_action("team", &request.tool_name, &detail).await;
             return Ok(match decision {
-                ApprovalDecision::AllowOnce | ApprovalDecision::TrustSession => {
-                    ToolApproval::approve()
-                }
-                ApprovalDecision::Deny => ToolApproval::deny(),
+                ApprovalDecision::AllowOnce
+                | ApprovalDecision::TrustSession
+                | ApprovalDecision::RememberUser => ToolApproval::approve(),
+                ApprovalDecision::Deny | ApprovalDecision::EditArgs => ToolApproval::deny(),
             });
         };
 
@@ -240,17 +264,22 @@ impl adk_rust::ToolConfirmationHandler for ApprovalHandler {
             confirming::ask_person(&agent, &tool, &detail).await
         };
         Ok(match decision {
-            ApprovalDecision::AllowOnce | ApprovalDecision::TrustSession => {
+            ApprovalDecision::AllowOnce
+            | ApprovalDecision::TrustSession
+            | ApprovalDecision::RememberUser => {
                 if let Some(id) = request.function_call_id.as_deref() {
                     confirming::record_upstream_approval(id);
                 }
                 ToolApproval::approve()
             }
-            ApprovalDecision::Deny if !can_ask => ToolApproval::deny().with_message(format!(
-                "{reason}, and this run has no one to ask (headless, server, or MCP serve \
+            ApprovalDecision::Deny | ApprovalDecision::EditArgs if !can_ask => ToolApproval::deny()
+                .with_message(format!(
+                    "{reason}, and this run has no one to ask (headless, server, or MCP serve \
                      mode); start it with --approve-tool {tool} or --always-approve"
-            )),
-            ApprovalDecision::Deny => ToolApproval::deny().with_message(reason),
+                )),
+            ApprovalDecision::Deny | ApprovalDecision::EditArgs => {
+                ToolApproval::deny().with_message(reason)
+            }
         })
     }
 }

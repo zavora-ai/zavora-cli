@@ -25,6 +25,7 @@ mode, and ask rules ask in every mode, AUTO included
 | Workspace | `Shift+Tab` cycles BUILD, PLAN, AUTO (BUILD and PLAN without the governed core); clicking the header does the same | The current session, from the next prompt |
 | Workspace | `/mode build`, `/mode plan`, `/mode auto`, `/mode read-only` | The current session, from the next prompt |
 | Workspace and classic chat | `/agent` | With the governed core: `/mode auto` |
+| Classic chat (governed core) | `/mode`, `/mode build\|plan\|auto\|read-only` | The current session |
 | Command line | `--mode read-only\|plan\|ask\|auto` (also `build`), `ZAVORA_MODE` | Sessions without a recorded mode |
 | Profile | `mode = "plan"` | Sessions without a recorded mode |
 
@@ -40,7 +41,9 @@ With the governed core, the mode belongs to the session. It is kept in one file
 per session under `~/.zavora/modes/`, outside the session's own state, so no
 tool, delegate or instruction file can change it. Resuming a session resumes
 its mode; a new session starts in the profile's mode. A headless run on the same
-session uses the mode the session last had.
+session uses the mode the session last had. A run the session starts — a
+delegated task (`/delegate`), a subagent (`/spawn`, `spawn_agent`), a Ralph loop —
+starts in the session's current mode.
 
 A project's `.zavora/config.toml` may choose a stricter starting mode than
 yours, never a looser one, and only in a trusted folder; a project's
@@ -82,26 +85,56 @@ cannot.
 
 ## Standing approvals
 
-An approval you already gave answers a call the mode holds, so BUILD does not
-ask again for something you allowed:
+With the governed core, an approval you give can stand: a standing rule answers
+the calls it covers without asking, in the mode the session is in.
 
 | Approval | Lasts | Set with |
 |---|---|---|
-| `T` on an approval card | The session, for the agent that asked | The card |
-| `/allow PATTERN` | The session | The command |
+| `A` on an approval card | Every session for commands and tools; this session for edits (the harness scopes edit rules to a session) | The card |
+| `T` on an approval card | This session | The card |
+| `/permissions allow PATTERN` | Every session | The command |
+| `/allow PATTERN` | This session | The command |
 | `permission_rules.always_allow` | Always | Your own `~/.zavora/config.toml` (a project's is ignored) |
 | `--approve-tool PATTERN` | The run | The flag |
 | `--always-approve` | The run | The flag |
 | Read-only shell commands (`git status`, `ls`, `cat`) | Always | Built in |
 
-None of them answers a deny rule, an ask rule (`always_ask`,
-`require_confirm_tool`), an edit of a protected path, or `exit_plan_mode`; each
-of those asks every time. Patterns use either tool name
-([`GOVERNED_CORE.md`](GOVERNED_CORE.md#tool-names)).
+A rule from a card covers what the card offered: the command's program and
+subcommand (`cargo test`), the folder an edit writes into, or the tool. Rules
+you grant are kept in `~/.zavora/rules/`; rules from your configuration are
+shown with them and change only in the file.
 
-> **Note:** approvals that persist across sessions with a scope you choose
-> (this session, this folder, everywhere) and a `/permissions` command to list
-> and revoke them are the next step of the governed core.
+None of them answers a deny rule, an ask rule (`always_ask`,
+`require_confirm_tool`, `tool_confirmation_mode = "always"`), an edit of a
+protected path, or `exit_plan_mode`; each of those asks every time. Patterns use
+either tool name ([`GOVERNED_CORE.md`](GOVERNED_CORE.md#tool-names)) and may end
+in one `*`: `bash:cargo test*` allows commands that start with `cargo test` (one
+command; chained commands are never covered), `write_file:src/*` allows writes
+inside `src`, including patches that write only there.
+
+### Managing them
+
+| Command | Does |
+|---|---|
+| `/permissions` | Lists every rule that applies to this session, numbered |
+| `/permissions allow PATTERN` | Allows matching calls in every session |
+| `/permissions deny PATTERN` | Refuses matching calls for this session |
+| `/permissions revoke N` | Removes rule `N` from the list (not a configuration rule) |
+| `/allow PATTERN`, `/deny PATTERN` | This session's allow and deny, as before |
+
+### The approval card
+
+| Key | Answer |
+|---|---|
+| `Y` | Run this call once |
+| `T` | Run it and allow the same kind of call for this session |
+| `A` | Run it and remember the rule the card offers |
+| `E` | Edit the arguments in the composer, then `Enter` runs the edited call (checked again by the rules and the mode) or `Esc` returns to the card |
+| `N`, `Esc` | Do not run it; the model is told, and the rest of its current batch of calls is not run |
+
+The classic chat offers the same answers on a `[y/n/t/a/e]` prompt; `e` asks for
+the new arguments as one line of JSON. An `exit_plan_mode` card shows the whole
+plan and offers `Y` and `N`.
 
 ## Runs with nobody to ask
 

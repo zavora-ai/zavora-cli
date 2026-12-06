@@ -1063,9 +1063,60 @@ pub(super) fn draw_command_suggestions(frame: &mut Frame<'_>, composer: Rect, ap
 }
 
 pub(super) fn draw_approval(frame: &mut Frame<'_>, area: Rect, approval: &PendingApproval) {
-    let popup = centered(70, 46, area);
+    let popup = if approval.options.full_detail {
+        centered(84, 80, area)
+    } else {
+        centered(70, 46, area)
+    };
     frame.render_widget(Clear, popup);
-    let text = Text::from(vec![
+    // A plan is shown whole, line by line; anything else as a summary.
+    let detail_lines: Vec<Line<'_>> = if approval.options.full_detail {
+        crate::text::truncate(&approval.detail, 8000, "…")
+            .lines()
+            .map(|line| Line::from(line.to_string()))
+            .collect()
+    } else {
+        vec![Line::from(crate::text::truncate(
+            &approval.detail,
+            500,
+            "…",
+        ))]
+    };
+    let key = |label: &'static str, color: Color| {
+        Span::styled(
+            label,
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        )
+    };
+    let answers = if approval.editing {
+        Line::from(vec![
+            Span::raw("Editing the arguments in the composer: "),
+            key("Enter", Color::Green),
+            Span::raw(" approves with them   "),
+            key("Esc", Color::Red),
+            Span::raw(" back"),
+        ])
+    } else if approval.options.remember || approval.options.edit_args.is_some() {
+        let mut spans = vec![
+            key("Y", Color::Green),
+            Span::raw(" once   "),
+            key("T", Color::Cyan),
+            Span::raw(" this session   "),
+        ];
+        if approval.options.remember {
+            spans.extend([key("A", Color::Cyan), Span::raw(" every session   ")]);
+        }
+        if approval.options.edit_args.is_some() {
+            spans.extend([key("E", Color::Yellow), Span::raw(" edit   ")]);
+        }
+        spans.extend([key("N", Color::Red), Span::raw(" deny")]);
+        Line::from(spans)
+    } else {
+        Line::from("")
+    };
+    let extended =
+        approval.editing || approval.options.remember || approval.options.edit_args.is_some();
+    let mut lines = vec![
         Line::from(Span::styled(
             "Permission required",
             Style::default()
@@ -1088,47 +1139,50 @@ pub(super) fn draw_approval(frame: &mut Frame<'_>, area: Rect, approval: &Pendin
             ),
         ]),
         Line::from(""),
-        Line::from(crate::text::truncate(&approval.detail, 500, "…")),
-        Line::from(""),
-        if approval.enables_agent_mode {
-            Line::from(vec![
-                Span::styled(
-                    "Y",
-                    Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(" enable for session   "),
-                Span::styled(
-                    "N",
-                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(" cancel"),
-            ])
-        } else {
-            Line::from(vec![
-                Span::styled(
-                    "Y",
-                    Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(" allow once   "),
-                Span::styled(
-                    "T",
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(" trust session   "),
-                Span::styled(
-                    "N",
-                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(" deny"),
-            ])
-        },
-    ]);
+    ];
+    lines.extend(detail_lines);
+    lines.push(Line::from(""));
+    lines.push(if extended {
+        answers
+    } else if approval.enables_agent_mode {
+        Line::from(vec![
+            Span::styled(
+                "Y",
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" enable for session   "),
+            Span::styled(
+                "N",
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" cancel"),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(
+                "Y",
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" allow once   "),
+            Span::styled(
+                "T",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" trust session   "),
+            Span::styled(
+                "N",
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" deny"),
+        ])
+    });
+    let text = Text::from(lines);
     frame.render_widget(
         Paragraph::new(text)
             .wrap(Wrap { trim: false })

@@ -74,6 +74,8 @@ pub enum ChatCommand {
     Freeze(String),
     Unfreeze,
     Trust(String),
+    Permissions(String),
+    Mode(String),
     Undo,
 }
 
@@ -157,6 +159,8 @@ pub fn parse_chat_command(input: &str) -> ParsedChatCommand {
         Kind::Freeze => ParsedChatCommand::Command(ChatCommand::Freeze(arg.to_string())),
         Kind::Unfreeze => ParsedChatCommand::Command(ChatCommand::Unfreeze),
         Kind::Trust => ParsedChatCommand::Command(ChatCommand::Trust(arg.to_string())),
+        Kind::Permissions => ParsedChatCommand::Command(ChatCommand::Permissions(arg.to_string())),
+        Kind::Mode => ParsedChatCommand::Command(ChatCommand::Mode(arg.to_string())),
         Kind::Undo => ParsedChatCommand::Command(ChatCommand::Undo),
         Kind::Provider => {
             required_argument(spec, arg, |value| ChatCommand::Provider(value.to_string()))
@@ -175,7 +179,6 @@ pub fn parse_chat_command(input: &str) -> ParsedChatCommand {
         )),
         Kind::Models => ParsedChatCommand::Command(ChatCommand::Models),
         Kind::Clear
-        | Kind::Mode
         | Kind::Shell
         | Kind::Copy
         | Kind::Mouse
@@ -1540,14 +1543,76 @@ pub async fn dispatch_chat_command(
             }
             Ok(ChatCommandAction::Continue)
         }
+        #[cfg(feature = "governed-core")]
+        ChatCommand::Allow(pattern) => {
+            println!(
+                "{}",
+                crate::governed::rules::command(cfg, &format!("allow-session {pattern}")).await
+            );
+            Ok(ChatCommandAction::Continue)
+        }
+        #[cfg(feature = "governed-core")]
+        ChatCommand::Deny(pattern) => {
+            println!(
+                "{}",
+                crate::governed::rules::command(cfg, &format!("deny {pattern}")).await
+            );
+            Ok(ChatCommandAction::Continue)
+        }
+        #[cfg(not(feature = "governed-core"))]
         ChatCommand::Allow(pattern) => {
             crate::tools::confirming::trust_tool(&pattern);
             println!("Session rule added: always allow '{pattern}'");
             Ok(ChatCommandAction::Continue)
         }
+        #[cfg(not(feature = "governed-core"))]
         ChatCommand::Deny(pattern) => {
             crate::tools::confirming::deny_tool(&pattern);
             println!("Session rule added: always deny '{pattern}'");
+            Ok(ChatCommandAction::Continue)
+        }
+        ChatCommand::Permissions(argument) => {
+            #[cfg(feature = "governed-core")]
+            println!("{}", crate::governed::rules::command(cfg, &argument).await);
+            #[cfg(not(feature = "governed-core"))]
+            {
+                let _ = argument;
+                println!("{}", crate::governance::PERMISSIONS_NEED_GOVERNED_CORE);
+            }
+            Ok(ChatCommandAction::Continue)
+        }
+        ChatCommand::Mode(argument) => {
+            #[cfg(feature = "governed-core")]
+            {
+                let argument = argument.trim();
+                if argument.is_empty() {
+                    let mode = crate::governed::session_mode(cfg).await;
+                    println!(
+                        "Mode: {} (`/mode build|plan|auto|read-only` changes it)",
+                        mode.label()
+                    );
+                } else if let Some(mode) = crate::governance::WorkMode::parse(argument) {
+                    match crate::governed::set_session_mode(cfg, mode).await {
+                        Ok(()) => {
+                            cfg.mode = Some(mode);
+                            println!("Mode is now {}.", mode.label());
+                        }
+                        Err(error) => {
+                            eprintln!("{}", format_cli_error(&error, cfg.show_sensitive_config))
+                        }
+                    }
+                } else {
+                    println!("Usage: /mode build|plan|auto|read-only");
+                }
+            }
+            #[cfg(not(feature = "governed-core"))]
+            {
+                let _ = argument;
+                println!(
+                    "The classic chat has no modes in this build; the Workspace has BUILD and \
+                     PLAN, and a build with the governed core adds modes here too."
+                );
+            }
             Ok(ChatCommandAction::Continue)
         }
         ChatCommand::Freeze(reason) => {
@@ -1620,6 +1685,11 @@ async fn run_chat_classic(
     telemetry: &TelemetrySink,
 ) -> Result<()> {
     let session_service = build_session_service(&cfg).await?;
+    // Runs the chat starts begin in the session's mode.
+    #[cfg(feature = "governed-core")]
+    {
+        cfg.mode = Some(crate::governed::session_mode(&cfg).await);
+    }
     let (mut runner, mut resolved_provider, mut model_name) = build_single_runner_for_chat(
         &cfg,
         session_service.clone(),
