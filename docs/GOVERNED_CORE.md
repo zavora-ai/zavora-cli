@@ -29,7 +29,7 @@ answers that those modes need the governed core.
 |---|---|---|
 | Worker | Zavora's agent | ADK-Rust harness agent at the root of Zavora's runner |
 | File tools | `fs_read`, `fs_write`, `file_edit`, `glob`, `grep` | `read_file`, `write_file`, `edit_file`, `apply_patch`, `glob`, `grep` |
-| Shell | `execute_bash` | `bash`, `shell_output`, `shell_kill` (on the host; the OS sandbox arrives later) |
+| Shell | `execute_bash` on the host, behind a read-only command list | `bash`, `shell_output`, `shell_kill` in the OS sandbox ([`SANDBOX.md`](SANDBOX.md)) |
 | Modes | BUILD and PLAN | READ-ONLY, PLAN, BUILD (ask) and AUTO; see [`MODES.md`](MODES.md) |
 | What asks | Each tool's own confirmation wrapper | The harness's mode table, answered by the same approvals |
 | PLAN | Zavora's tool wrappers refuse changes | The harness refuses edits, commands and tools with effects; `exit_plan_mode` asks to leave |
@@ -85,8 +85,9 @@ instead.
 | Hook exit codes | Unchanged: exit code 2 blocks a call. A hook that crashes or times out lets the call proceed, as before | None |
 | `fs_write` `append` and `patch` modes | Not offered by the harness | The model uses `edit_file` or `apply_patch` |
 | ripgrep options of `grep` | The harness `grep` takes a pattern, a path and globs | None for typical use |
-| PLAN and shell commands | PLAN refuses every shell command while the shell runs on the host; read-only commands (`git status`) ran in PLAN before | Switch to BUILD for commands until the sandboxed shell lands |
-| A project `.adk/harness.toml` with `sandbox = true` | The shell is turned off (the OS sandbox is not in this build); with `fail_if_unavailable = true` the worker refuses to start | Remove the keys, or wait for the sandboxed shell |
+| Where commands run | In the OS sandbox: no network, nothing outside the workspace writable, protected paths read-only | `--add-dir`, `--allow-host`, `[sandbox]` ([`SANDBOX.md`](SANDBOX.md#granting-more-access)) |
+| Machines without a sandbox (Linux without bubblewrap) | The worker has no `bash` | Install bubblewrap, or `--no-sandbox` |
+| Stage 1's read-only command list | Gone: sandboxed commands run unasked in BUILD; with `--no-sandbox` every command asks | None |
 | `bash` environment | Commands get `PATH`, `HOME`, `LANG`, `LC_ALL`, `TMPDIR`, `TERM`, `USER` and `SHELL` only; the caller's other variables, provider keys included, are not passed on | Set what a command needs in the command itself, or in a project script |
 | `tool_confirmation_mode = "always"` | Starts sessions in BUILD and adds `always_ask = ["*"]`: every call asks, reads included, and no standing rule answers | Use `mcp-only` and standing rules to ask less |
 | Old tool names in configuration | Work, with one note per process naming the new names | Rename them; the old names stop working in Zavora 3.0 |
@@ -104,7 +105,7 @@ rule or an ask rule, which are decided first:
 | Profile `permission_rules.always_allow` | Matching calls the mode holds, as standing rules; never an `always_ask` rule |
 | `A`, `/permissions allow` | Standing rules kept in `~/.zavora/rules/` |
 | `T`, `/allow` | Standing rules for this session |
-| Read-only shell commands (`git status`, `ls`) | Run without a prompt in BUILD and AUTO, as before |
+| The OS sandbox | Sandboxed commands run without a prompt in BUILD and AUTO ([`SANDBOX.md`](SANDBOX.md)); a retry on the host is answered only on its own card, or by `--allow-unsandboxed` with an approval flag |
 
 One prompter answers for every surface: the Workspace card (`Y`, `T`, `A`, `E`,
 `N`), the classic `[y/n/t/a/e]` prompt, and, for a run with nobody to ask

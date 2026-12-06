@@ -259,6 +259,12 @@ pub(super) async fn dispatch_tui_command(
                 "Session rule added: always deny `{pattern}`. Deny rules override allow rules."
             ));
         }
+        ChatCommand::Sandbox => {
+            #[cfg(feature = "governed-core")]
+            app.push_system(crate::governed::sandbox::describe(cfg));
+            #[cfg(not(feature = "governed-core"))]
+            app.push_system(crate::governance::SANDBOX_NEEDS_GOVERNED_CORE);
+        }
         ChatCommand::Permissions(argument) => {
             #[cfg(feature = "governed-core")]
             app.push_system(crate::governed::rules::command(cfg, &argument).await);

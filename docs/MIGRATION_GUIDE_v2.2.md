@@ -196,7 +196,9 @@ always_deny = ["bash:rm -rf*"]
 | 2.1 | 2.2 with the governed core |
 |---|---|
 | `/agent` trusts `fs_read`, `fs_write` and `execute_bash` for the session | `/agent` is `/mode auto`: edits run, commands still ask |
-| PLAN runs read-only shell commands | PLAN refuses every shell command until the sandboxed shell lands |
+| `execute_bash` runs on the host; read-only commands skip approval | `bash` runs in the OS sandbox and runs unasked in BUILD; nothing outside the workspace is writable and there is no network unless you allow it (`--add-dir`, `--allow-host`, `[sandbox]`) |
+| PLAN runs read-only shell commands | PLAN runs any command in the sandbox with the workspace read-only |
+| Linux without bubblewrap runs commands | The worker has no `bash` until bubblewrap is installed, or with `--no-sandbox` |
 | `execute_bash` inherits your environment | `bash` gets a minimal environment; your API keys are not visible to commands |
 | Hook scripts see `fs_write` arguments | They see `write_file` arguments; `tool_name` still says `fs_write`, `harness_tool_name` says `write_file` |
 | A rule on `fs_write:path*` | Also covers every `apply_patch`, which names its files in its body |

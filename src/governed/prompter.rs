@@ -7,8 +7,8 @@
 //! | Classic chat | The same answers on a `[y/n/t/a/e]` prompt |
 //! | Headless, `server serve` | No one to ask: refused with a message naming `--approve-tool`, `--always-approve` and a mode that allows the call |
 //!
-//! Before a person is asked, `--always-approve`, `--approve-tool` and Stage 1's
-//! read-only shell commands answer. `A` remembers the rule the harness offers
+//! Before a person is asked, `--always-approve` and `--approve-tool` answer;
+//! a retry on the host (`unsandboxed: true`) is never answered by a flag alone. `A` remembers the rule the harness offers
 //! for the call, with the harness's scope (every session for commands and
 //! tools; this session for edits); `T` remembers the same rule for this
 //! session only ([`super::rules`]). A rule never answers a deny or a permission
@@ -22,10 +22,9 @@ use adk_harness::{
 };
 use adk_rust::SubjectKind;
 use adk_rust::principal::SubjectRef;
-use adk_rust::{PolicyDecision, ToolPolicyRequest};
 use serde_json::Value;
 
-use crate::governance::rules::{PermissionPolicy, is_shell_tool, legacy_tool_name};
+use crate::governance::rules::{PermissionPolicy, legacy_tool_name};
 use crate::tool_policy::ToolPattern;
 use crate::tools::confirming::{self, ApprovalDecision, CardOptions};
 
@@ -38,6 +37,8 @@ pub struct ZavoraPrompter {
     person: Option<bool>,
     /// Where `T` writes its session rule, and for which session.
     session_rules: Option<(Arc<dyn StandingRuleStore>, RuleOwner)>,
+    /// `--allow-unsandboxed`.
+    allow_unsandboxed: bool,
 }
 
 impl ZavoraPrompter {
@@ -54,7 +55,16 @@ impl ZavoraPrompter {
             always_approve: None,
             person: None,
             session_rules: None,
+            allow_unsandboxed: false,
         }
+    }
+
+    /// `--allow-unsandboxed`: with an approval flag, a run with nobody to ask
+    /// may retry a command on the host.
+    #[must_use]
+    pub fn with_unsandboxed(mut self, allowed: bool) -> Self {
+        self.allow_unsandboxed = allowed;
+        self
     }
 
     /// Writes `T` answers to `store` as rules of `cfg`'s session.
@@ -114,21 +124,54 @@ impl ZavoraPrompter {
                     .any(|name| pattern.matches(name, content.as_deref()))
             })
         };
-        if self.always_approve() || matches(&self.approve_tools) {
-            return Some(PromptAnswer::ApproveOnce);
+        // Stage 1's read-only command shortcut is gone: in the sandbox such
+        // commands run unasked anyway, and on the host every command asks.
+        (self.always_approve() || matches(&self.approve_tools)).then_some(PromptAnswer::ApproveOnce)
+    }
+
+    /// The answer for a retry on the host (`bash` with `unsandboxed: true`):
+    /// never a flag alone. A person sees it on its own card; a run with nobody
+    /// to ask needs `--allow-unsandboxed` and an approval flag together.
+    async fn unsandboxed_answer(&self, prompt: &ApprovalPrompt, tool: &str) -> PromptAnswer {
+        let args = &prompt.request.args;
+        let reason = args
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("(no reason given)");
+        let command = args.get("command").and_then(Value::as_str).unwrap_or("");
+        if !self.can_ask() {
+            if self.allow_unsandboxed && self.flag_answer(tool, args).is_some() {
+                return PromptAnswer::ApproveOnce;
+            }
+            return PromptAnswer::Deny {
+                message: Some(format!(
+                    "'{command}' asked to run outside the sandbox, on the host, and this run has \
+                     no one to ask; a retry on the host needs --allow-unsandboxed together with \
+                     --approve-tool bash or --always-approve"
+                )),
+            };
         }
-        // A permission rule's ask is answered by a person or a flag, never by
-        // the read-only shortcut.
-        let ask_rule = matches!(
-            self.policy
-                .decide(&ToolPolicyRequest::new(tool, args.clone())),
-            PolicyDecision::RequireApproval { .. }
+        let agent = crate::governance::approvals::agent_label(&prompt.request);
+        let detail = format!(
+            "OUTSIDE THE SANDBOX: runs on the host with your full permissions and network.\n\
+             $ {command}\nWhy: {reason}"
         );
-        let read_only_command = is_shell_tool(tool)
-            && content
-                .as_deref()
-                .is_some_and(crate::tools::execute_bash::is_read_only_command);
-        (!ask_rule && read_only_command).then_some(PromptAnswer::ApproveOnce)
+        let options = CardOptions {
+            full_detail: true,
+            ..CardOptions::default()
+        };
+        let answer =
+            confirming::ask_person_card(&agent, "bash on the host", &detail, options).await;
+        match answer.decision {
+            ApprovalDecision::AllowOnce => PromptAnswer::ApproveOnce,
+            // Only once: a retry on the host is never remembered.
+            ApprovalDecision::TrustSession
+            | ApprovalDecision::RememberUser
+            | ApprovalDecision::EditArgs
+            | ApprovalDecision::Deny => PromptAnswer::Deny {
+                message: Some("the retry on the host was not approved".to_string()),
+            },
+        }
     }
 }
 
@@ -169,6 +212,11 @@ impl ApprovalPrompter for ZavoraPrompter {
             .canonical_name(&prompt.request.tool_name)
             .to_string();
         let args = prompt.request.args.clone();
+        if crate::governance::rules::is_shell_tool(&tool)
+            && args.get("unsandboxed").and_then(Value::as_bool) == Some(true)
+        {
+            return Ok(self.unsandboxed_answer(&prompt, &tool).await);
+        }
         if tool != "exit_plan_mode"
             && let Some(answer) = self.flag_answer(&tool, &args)
         {

@@ -36,7 +36,7 @@ lsp = ["dep:lsp-types"]
 # Stage 2 governed core: the worker is ADK-Rust's harness agent (modes, the
 # harness file and shell tools, the mode table) inside Zavora's runner. Off by
 # default while it is reviewed; see docs/GOVERNED_CORE.md.
-governed-core = ["dep:adk-harness", "dep:adk-devtools"]
+governed-core = ["dep:adk-harness", "dep:adk-devtools", "adk-harness/sandbox", "dep:adk-sandbox", "adk-sandbox/sandbox-native"]
 
 [dependencies]
 # ADK-Rust 3.0 from crates.io. `make local-adk` patches every adk-* crate to a
@@ -52,8 +52,9 @@ adk-guardrail = { version = "3.0.0" }
 adk-browser = { version = "3.0.0", optional = true }
 adk-sandbox = { version = "3.0.0", optional = true }
 adk-rag = { version = "3.0.0", optional = true }
-# The governed core uses the harness agent, its runner glue and its hooks; the
-# packs, memory, team, graph, auth and sandbox layers stay off.
+# The governed core uses the harness agent, its runner glue, its hooks and (through
+# the feature) its OS-sandboxed shell; the packs, memory, team, graph and auth
+# layers stay off.
 adk-harness = { version = "3.0.0", optional = true, default-features = false, features = ["runner", "hooks"] }
 adk-devtools = { version = "3.0.0", optional = true }
 adk-tool = { version = "3.0.0", features = ["http-transport"] }

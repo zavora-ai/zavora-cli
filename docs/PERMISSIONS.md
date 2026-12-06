@@ -107,9 +107,10 @@ above: the harness's mode table. The order becomes:
    approval.
 3. Standing rules answer a held call: `always_allow` from your configuration,
    rules granted with `A`, `T`, `/allow` and `/permissions allow`. Then the
-   prompter: `--always-approve`, `--approve-tool`, the read-only shell commands
-   below, and otherwise the person (`Y`, `T`, `A`, `E`, `N`). None of them
-   answers step 1. See [`MODES.md`](MODES.md#standing-approvals).
+   prompter: `--always-approve`, `--approve-tool`, and otherwise the person
+   (`Y`, `T`, `A`, `E`, `N`). Sandboxed commands need none of them in BUILD; a
+   retry on the host needs a person or `--allow-unsandboxed` with a flag
+   ([`SANDBOX.md`](SANDBOX.md)). None of them answers step 1. See [`MODES.md`](MODES.md#standing-approvals).
 
 Rules, approvals, session rules and agent tool lists may name a tool by Zavora's
 name or the harness's (`execute_bash` or `bash`); each is enforced on both. A
@@ -181,6 +182,10 @@ always_ask = ["file_edit"]
 
 ## Shell commands that need no approval
 
+> **Note:** with the governed core this list does not apply: `bash` runs in the
+> OS sandbox, where commands run without asking in BUILD, and with the sandbox
+> turned off every command asks ([`SANDBOX.md`](SANDBOX.md)).
+
 `execute_bash` (with the governed core, `bash`) runs a command without asking
 only when every part of it is a plain read inside the workspace. Anything the check cannot read with certainty
 needs approval, in every mode, including headless runs.
@@ -206,8 +211,8 @@ shell commands, MCP tools that do not declare themselves read-only, and
 background agents are refused even when they are approved. Switch back with `Shift+Tab` or `/mode build`.
 
 With the governed core, the harness enforces PLAN and the other modes for the
-worker, every specialist and every subagent, and PLAN refuses every shell
-command while the shell runs on the host ([`MODES.md`](MODES.md)).
+worker, every specialist and every subagent; PLAN runs `bash` in the OS
+sandbox with the workspace read-only ([`MODES.md`](MODES.md), [`SANDBOX.md`](SANDBOX.md)).
 
 ## Runs with nobody to ask
 

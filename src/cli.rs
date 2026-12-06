@@ -790,6 +790,27 @@ pub struct Cli {
     #[arg(long, env = "ZAVORA_MODE", value_parser = parse_work_mode)]
     pub mode: Option<crate::governance::WorkMode>,
 
+    /// Make PATH writable inside the OS sandbox for this run, as the workspace
+    /// is (governed core). May be repeated. See docs/SANDBOX.md.
+    #[arg(long = "add-dir", value_name = "PATH")]
+    pub add_dir: Vec<String>,
+
+    /// Let sandboxed commands reach HOST:PORT through a proxy for this run
+    /// (governed core). May be repeated; `*.example.com` matches subdomains.
+    #[arg(long = "allow-host", value_name = "HOST:PORT")]
+    pub allow_host: Vec<String>,
+
+    /// Run `bash` on the host instead of the OS sandbox (governed core); every
+    /// command then asks. Also the way to use the shell where no sandbox works.
+    #[arg(long = "no-sandbox")]
+    pub no_sandbox: bool,
+
+    /// Let a run with nobody to ask retry a failed command on the host when an
+    /// approval flag (`--always-approve` or a matching `--approve-tool`) also
+    /// allows it (governed core).
+    #[arg(long = "allow-unsandboxed")]
+    pub allow_unsandboxed: bool,
+
     /// Tool pattern that asks before every matching call, like
     /// `permission_rules.always_ask` (`execute_bash:git push*`). Content may end in
     /// one `*`; a `*` elsewhere in it is refused. May be repeated.

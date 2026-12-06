@@ -46,7 +46,7 @@ folder. Answer `y` to load it, or `n` to work without it; `zavora-cli trust show
 shows the same list later. In CI, pass `--trust` or set `ZAVORA_TRUST_WORKSPACE=1`
 ([`docs/FOLDER_TRUST.md`](docs/FOLDER_TRUST.md)).
 
-Zavora streams Markdown and tool activity as it works. File writes, shell commands, GitHub changes, and external MCP tools ask before they run; plain reads inside the workspace do not. `Shift+Tab` switches to PLAN, which refuses changes until you switch back; a build with the governed core adds AUTO and READ-ONLY ([`docs/MODES.md`](docs/MODES.md)). [`docs/PERMISSIONS.md`](docs/PERMISSIONS.md) explains approvals, `Esc` cancels a running turn, and `/freeze` stops every tool and model call until `/unfreeze` ([`docs/KILL_SWITCH.md`](docs/KILL_SWITCH.md)).
+Zavora streams Markdown and tool activity as it works. File writes, shell commands, GitHub changes, and external MCP tools ask before they run; plain reads inside the workspace do not. `Shift+Tab` switches to PLAN, which refuses changes until you switch back; a build with the governed core adds AUTO and READ-ONLY ([`docs/MODES.md`](docs/MODES.md)) and runs commands in the OS sandbox ([`docs/SANDBOX.md`](docs/SANDBOX.md); on Linux install bubblewrap). [`docs/PERMISSIONS.md`](docs/PERMISSIONS.md) explains approvals, `Esc` cancels a running turn, and `/freeze` stops every tool and model call until `/unfreeze` ([`docs/KILL_SWITCH.md`](docs/KILL_SWITCH.md)).
 
 ## 4. Control the two roles
 

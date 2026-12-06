@@ -36,6 +36,7 @@ use crate::tool_policy::{any_pattern_matches, matches_wildcard};
 
 pub mod prompter;
 pub mod rules;
+pub mod sandbox;
 
 #[cfg(test)]
 mod tests;
@@ -332,7 +333,13 @@ fn hook_specs(
             HookSpec::new(event, command.clone())
                 .matching(tool)
                 .timeout(Duration::from_millis(hook.timeout_ms.max(1)))
-                .isolation(HookIsolation::Host)
+                // Your own hooks run on the host, as you wrote them; a
+                // repository's hooks run inside the sandbox, as its commands do.
+                .isolation(if source == HookSource::Workspace {
+                    HookIsolation::Inherit
+                } else {
+                    HookIsolation::Host
+                })
                 .source(source)
                 // Zavora's contract: only exit code 2 blocks, which the shim
                 // reports as a deny; a crash or timeout lets the call proceed.
@@ -429,6 +436,8 @@ pub struct WorkerParts {
     pub max_turns: Option<u32>,
     /// Who answers held calls; `None` is the surface's [`prompter::ZavoraPrompter`].
     pub prompter: Option<Arc<dyn adk_harness::ApprovalPrompter>>,
+    /// The sandbox enforcer; `None` is this machine's.
+    pub sandbox_enforcer: Option<Arc<dyn adk_sandbox::sandbox::SandboxEnforcer>>,
 }
 
 /// Builds the worker as a harness agent, for the root of Zavora's runner.
@@ -439,6 +448,82 @@ pub struct WorkerParts {
 /// tool whose name collides with a harness tool after aliasing, or a project
 /// `.adk/harness.toml` that requires the OS sandbox.
 pub fn build_worker(cfg: Option<&RuntimeConfig>, parts: WorkerParts) -> Result<Arc<dyn Agent>> {
+    let trusted = crate::governance::trust::project_inputs_allowed();
+    let harness_config = if trusted {
+        Some(HarnessConfig::discover(&parts.workspace).map_err(|error| anyhow!("{error}"))?)
+    } else {
+        None
+    };
+    if let Some(cfg) = cfg {
+        warn_legacy_names(cfg);
+    }
+    // The sandbox is required unless the person turned it off: without an
+    // enforcer `bash` is not offered, rather than run on the host.
+    let mut plan = sandbox::initial_plan(cfg);
+    loop {
+        let builder = assemble(cfg, &parts, &plan, harness_config.clone(), trusted)?;
+        match builder.build() {
+            Ok(worker) => {
+                let status = match &plan {
+                    sandbox::ShellPlan::Off(reason) => format!("bash is off: {reason}"),
+                    _ => match worker.info().shell() {
+                        Some(isolation) => format!("bash runs on {isolation}"),
+                        None => "bash is off".to_string(),
+                    },
+                };
+                sandbox::record_status(status);
+                return Ok(match worker.runtime().confirmation_handler().cloned() {
+                    Some(handler) => Arc::new(GovernedWorker {
+                        inner: worker.agent(),
+                        handler,
+                    }),
+                    None => worker.agent(),
+                });
+            }
+            Err(error)
+                if error.code == "harness.sandbox_unavailable"
+                    && matches!(plan, sandbox::ShellPlan::Sandbox { .. }) =>
+            {
+                tracing::warn!(%error, "no OS sandbox; bash is off");
+                warn_no_sandbox(&error.message);
+                plan = sandbox::ShellPlan::Off(format!(
+                    "no OS sandbox works here ({}); --no-sandbox runs commands on the host, \
+                     each asking",
+                    error.message
+                ));
+            }
+            Err(error)
+                if error.code == adk_harness::AUTO_ALLOW_UNAVAILABLE_CODE
+                    && plan == (sandbox::ShellPlan::Sandbox { auto_allow: true }) =>
+            {
+                tracing::info!(%error, "sandboxed commands will ask");
+                plan = sandbox::ShellPlan::Sandbox { auto_allow: false };
+            }
+            Err(error) => return Err(anyhow!("failed to build the governed worker: {error}")),
+        }
+    }
+}
+
+/// One note per process when the sandbox is unavailable.
+fn warn_no_sandbox(reason: &str) {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        eprintln!(
+            "note: no OS sandbox works on this machine ({reason}), so the worker has no bash \
+             tool. Install the sandbox (docs/SANDBOX.md), or run with --no-sandbox to run \
+             commands on the host, each asking."
+        );
+    });
+}
+
+/// The harness builder for one attempt at `plan`.
+fn assemble(
+    cfg: Option<&RuntimeConfig>,
+    parts: &WorkerParts,
+    plan: &sandbox::ShellPlan,
+    harness_config: Option<HarnessConfig>,
+    trusted: bool,
+) -> Result<adk_harness::HarnessAgentBuilder> {
     let root = parts.workspace.clone();
     // Zavora loads the project's instruction files itself, under folder trust;
     // the harness reads only `.adk/harness.toml`.
@@ -449,48 +534,17 @@ pub fn build_worker(cfg: Option<&RuntimeConfig>, parts: WorkerParts) -> Result<A
         nested_index: false,
         ..InstructionsConfig::default()
     };
-    let trusted = crate::governance::trust::project_inputs_allowed();
     let default_mode = cfg.map_or(WorkMode::Ask, RuntimeConfig::default_mode);
-
-    // The shell is on unless a permission rule denies it outright or a trusted
-    // project asks for the OS sandbox this build does not have.
-    let mut shell = cfg.is_none_or(|cfg| {
-        let rules = &cfg.permission_rules;
-        !(rules.denies_tool(crate::tools::EXECUTE_BASH_TOOL_NAME) || rules.denies_tool("bash"))
-    });
-    let harness_config = if trusted {
-        let mut config = HarnessConfig::discover(&root).map_err(|error| anyhow!("{error}"))?;
-        if config.sandbox {
-            if config.fail_if_unavailable {
-                return Err(anyhow!(
-                    "{} requires the OS sandbox for bash, which this build of Zavora does not \
-                     provide yet; remove `fail_if_unavailable` to run without bash",
-                    root.join(adk_harness::HARNESS_CONFIG_FILE).display()
-                ));
-            }
-            tracing::warn!(
-                "{} asks for the OS sandbox, which this build does not provide yet; bash is off",
-                adk_harness::HARNESS_CONFIG_FILE
-            );
-            config.sandbox = false;
-            config.network_allow = None;
-            shell = false;
-        }
-        Some(config)
-    } else {
-        None
-    };
-
+    let shell = !matches!(plan, sandbox::ShellPlan::Off(_));
     // `bash` runs in the workspace root with a minimal environment: the
     // caller's variables, API keys included, are not passed on.
     let workspace = adk_devtools::Workspace::new(&root)
         .allow_bash(shell)
         .bash_timeout(parts.tool_timeout);
-    let delegates = parts.delegates.clone();
-    let mut builder = HarnessAgent::builder(parts.name)
-        .description(parts.description)
-        .base_prompt(parts.prompt)
-        .model(parts.model)
+    let mut builder = HarnessAgent::builder(parts.name.clone())
+        .description(parts.description.clone())
+        .base_prompt(parts.prompt.clone())
+        .model(parts.model.clone())
         .workspace(workspace)
         .workspace_trust(Arc::new(FolderTrust::new(&root, &instructions, trusted)))
         .project_instructions(instructions)
@@ -502,15 +556,35 @@ pub fn build_worker(cfg: Option<&RuntimeConfig>, parts: WorkerParts) -> Result<A
         .without_intra_compaction()
         .without_context_caching()
         .tool_timeout(parts.tool_timeout)
-        .team_delegates(delegates)
+        .team_delegates(parts.delegates.clone())
+        .add_operator_policy(Arc::new(sandbox::ProtectedPaths::new(&root)))
         .customize_llm(|builder| {
             builder.tool_execution_strategy(adk_rust::ToolExecutionStrategy::Auto)
         });
+    match plan {
+        sandbox::ShellPlan::Sandbox { auto_allow } => {
+            let config = sandbox::with_enforcer(
+                sandbox::os_sandbox_config(cfg, &root),
+                parts.sandbox_enforcer.clone(),
+            );
+            builder = builder
+                .shell(adk_harness::ShellIsolation::OsSandbox(config))
+                .fail_if_unavailable()
+                .allow_unsandboxed_retry(
+                    cfg.is_none_or(|cfg| cfg.sandbox.allow_unsandboxed_retry()),
+                );
+            if *auto_allow {
+                builder = builder.auto_allow_sandboxed();
+            }
+        }
+        sandbox::ShellPlan::Host => {}
+        sandbox::ShellPlan::Off(_) => builder = builder.without_shell(),
+    }
     if let Some(turns) = parts.max_turns {
         builder = builder.max_iterations(turns.max(1));
     }
-    for tool in parts.tools {
-        builder = builder.tool(tool);
+    for tool in &parts.tools {
+        builder = builder.tool(tool.clone());
     }
     if let Some(cfg) = cfg {
         if let Some(policy) = agent_tool_policy(cfg) {
@@ -520,16 +594,16 @@ pub fn build_worker(cfg: Option<&RuntimeConfig>, parts: WorkerParts) -> Result<A
             builder = builder.hooks(hooks);
         }
     }
-    if let Some(config) = harness_config {
+    // A trusted project's `.adk/harness.toml` may only tighten: a stricter
+    // mode, the sandbox on, a narrower network allowlist.
+    if let Some(config) = harness_config
+        && shell
+    {
         builder = builder.config(config);
-    }
-    if !shell {
-        builder = builder.without_shell();
     }
     // Held calls go to the surface's person through one prompter; standing
     // rules (configuration first, then grants) answer the harness's approvals.
     if let Some(cfg) = cfg {
-        warn_legacy_names(cfg);
         let rules = crate::tool_surface::effective_permission_rules(cfg);
         let policy = crate::governance::rules::PermissionPolicy::from_rules(&rules).unwrap_or_else(
             |error| crate::governance::rules::PermissionPolicy::fail_closed(error.to_string()),
@@ -539,21 +613,13 @@ pub fn build_worker(cfg: Option<&RuntimeConfig>, parts: WorkerParts) -> Result<A
         let prompter = parts.prompter.clone().unwrap_or_else(|| {
             Arc::new(
                 prompter::ZavoraPrompter::new(Arc::new(policy), &cfg.approve_tool)
-                    .with_session_rules(store.clone(), cfg),
+                    .with_session_rules(store.clone(), cfg)
+                    .with_unsandboxed(cfg.allow_unsandboxed),
             )
         });
         builder = builder.prompter(prompter).standing_rules(store);
     }
-    let worker = builder
-        .build()
-        .map_err(|error| anyhow!("failed to build the governed worker: {error}"))?;
-    Ok(match worker.runtime().confirmation_handler().cloned() {
-        Some(handler) => Arc::new(GovernedWorker {
-            inner: worker.agent(),
-            handler,
-        }),
-        None => worker.agent(),
-    })
+    Ok(builder)
 }
 
 /// Zavora's old tool names in `cfg`, as configuration names them.

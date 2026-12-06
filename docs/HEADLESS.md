@@ -146,9 +146,17 @@ for the run with `--mode`; the same approval flags answer what the mode holds:
 
 | Run | Edits | Shell commands |
 |---|---|---|
-| `--mode plan` or `--mode read-only` | Refused | Refused |
-| `--mode ask` (the default) | Refused unless approved | Read-only commands run; others refused unless approved |
-| `--mode auto` | Run | Read-only commands run; others refused unless approved |
+| `--mode read-only` | Refused | Refused |
+| `--mode plan` | Refused | Run in the OS sandbox, workspace read-only |
+| `--mode ask` (the default) | Refused unless approved | Run in the OS sandbox |
+| `--mode auto` | Run | Run in the OS sandbox |
+
+A command that needs the host is refused unless the run passes
+`--allow-unsandboxed` together with `--always-approve` or `--approve-tool bash`;
+`--add-dir PATH` and `--allow-host HOST:PORT` grant the sandbox more for the run
+([`SANDBOX.md`](SANDBOX.md)). On a machine with no working sandbox the worker has
+no `bash`; `--no-sandbox` runs commands on the host, where each one needs an
+approval flag.
 
 ```bash
 zavora-cli --mode plan ask "Review src/ and propose a refactoring order"

@@ -16,6 +16,7 @@
 pub mod approvals;
 pub mod mode;
 pub mod rules;
+pub mod sandbox;
 pub mod trust;
 
 pub use mode::WorkMode;
@@ -24,6 +25,11 @@ pub use mode::WorkMode;
 /// agent and the modes are enforced by its policy (cargo feature
 /// `governed-core`, off by default).
 pub const GOVERNED_CORE: bool = cfg!(feature = "governed-core");
+
+/// What `/sandbox` answers in a build without the governed core.
+pub const SANDBOX_NEEDS_GOVERNED_CORE: &str = "The OS sandbox for shell commands needs the \
+     governed core (a build with `--features governed-core`); this build runs execute_bash \
+     on the host behind its own approval checks.";
 
 /// What `/permissions` answers in a build without the governed core.
 pub const PERMISSIONS_NEED_GOVERNED_CORE: &str = "Standing approvals need the governed core (a \
