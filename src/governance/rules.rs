@@ -64,9 +64,10 @@ impl std::fmt::Display for RuleError {
                 write!(
                     f,
                     "invalid permission rule '{pattern}' in {}: '{tool}' has no argument a \
-                     content pattern can match. Content patterns apply to execute_bash (the \
-                     command), fs_read and fs_write (the path) and file_edit (the file_path); \
-                     name the tool alone to cover all of its calls.",
+                     content pattern can match. Content patterns apply to execute_bash or bash \
+                     (the command), fs_read, read_file, fs_write, write_file and edit_file (the \
+                     path) and file_edit (the file_path); name the tool alone to cover all of \
+                     its calls.",
                     list.key()
                 )
             }
@@ -76,14 +77,116 @@ impl std::fmt::Display for RuleError {
 
 impl std::error::Error for RuleError {}
 
+/// Zavora's file and shell tools and the governed core's harness tools that
+/// replace them. A rule may name either; it is enforced on both.
+pub const TOOL_RENAMES: &[(&str, &str)] = &[
+    (crate::tools::FS_READ_TOOL_NAME, "read_file"),
+    (crate::tools::FS_WRITE_TOOL_NAME, "write_file"),
+    (crate::tools::FILE_EDIT_TOOL_NAME, "edit_file"),
+    (crate::tools::EXECUTE_BASH_TOOL_NAME, "bash"),
+];
+
+/// The harness tool that writes several files from one patch.
+pub const APPLY_PATCH_TOOL_NAME: &str = "apply_patch";
+
+/// The tools the governed worker gets from the harness (`governed-core`).
+pub const HARNESS_TOOL_NAMES: &[&str] = &[
+    "read_file",
+    "glob",
+    "grep",
+    "harness_help",
+    "write_file",
+    "edit_file",
+    APPLY_PATCH_TOOL_NAME,
+    "bash",
+    "shell_output",
+    "shell_kill",
+    "exit_plan_mode",
+];
+
+/// Every tool name ADK-Rust 3.0's harness reserves, whether or not this build
+/// enables the tool: another tool may not use one.
+pub const HARNESS_RESERVED_NAMES: &[&str] = &[
+    "read_file",
+    "glob",
+    "grep",
+    "harness_help",
+    "write_file",
+    "edit_file",
+    APPLY_PATCH_TOOL_NAME,
+    "bash",
+    "shell_output",
+    "shell_kill",
+    "write_todos",
+    "update_todo",
+    "exit_plan_mode",
+    "list_skills",
+    "load_skill",
+    "load_skill_resource",
+    "search_skills",
+    "memory_read",
+    "memory_write",
+    "memory_delete",
+    "memory_search",
+    "memory_remember",
+    "web_fetch",
+    "web_search",
+    "mcp_list_resources",
+    "mcp_read_resource",
+];
+
+/// Zavora's name for a harness tool that replaces one of its own
+/// (`execute_bash` for `bash`).
+pub fn legacy_tool_name(harness: &str) -> Option<&'static str> {
+    TOOL_RENAMES
+        .iter()
+        .find(|(_, renamed)| *renamed == harness)
+        .map(|(legacy, _)| *legacy)
+}
+
+/// Whether `tool` is the shell under either name.
+pub fn is_shell_tool(tool: &str) -> bool {
+    tool == crate::tools::EXECUTE_BASH_TOOL_NAME || tool == "bash"
+}
+
+fn writes_files(tool: &str) -> bool {
+    matches!(
+        tool,
+        crate::tools::FS_WRITE_TOOL_NAME
+            | crate::tools::FILE_EDIT_TOOL_NAME
+            | "write_file"
+            | "edit_file"
+    )
+}
+
 /// JSON pointer of the argument a `tool:content` pattern matches.
 pub fn content_pointer(tool: &str) -> Option<&'static str> {
     match tool {
-        crate::tools::EXECUTE_BASH_TOOL_NAME => Some("/command"),
-        crate::tools::FS_READ_TOOL_NAME | crate::tools::FS_WRITE_TOOL_NAME => Some("/path"),
+        crate::tools::EXECUTE_BASH_TOOL_NAME | "bash" => Some("/command"),
+        crate::tools::FS_READ_TOOL_NAME
+        | crate::tools::FS_WRITE_TOOL_NAME
+        | "read_file"
+        | "write_file"
+        | "edit_file" => Some("/path"),
         crate::tools::FILE_EDIT_TOOL_NAME => Some("/file_path"),
         _ => None,
     }
+}
+
+/// The tool names a rule's tool pattern is enforced on: the pattern itself and
+/// the other name of each renamed tool it covers (`execute_bash` and `bash`).
+pub fn enforced_tool_names(tool: &str) -> Vec<String> {
+    let mut names = vec![tool.to_string()];
+    for (legacy, renamed) in TOOL_RENAMES {
+        let covers_legacy = crate::tool_policy::matches_wildcard(tool, legacy);
+        let covers_renamed = crate::tool_policy::matches_wildcard(tool, renamed);
+        if covers_legacy && !covers_renamed {
+            names.push((*renamed).to_string());
+        } else if covers_renamed && !covers_legacy {
+            names.push((*legacy).to_string());
+        }
+    }
+    names
 }
 
 /// Splits a pattern into its tool glob and optional content.
@@ -100,34 +203,57 @@ pub fn split_pattern(pattern: &str) -> (&str, Option<&str>) {
     }
 }
 
-fn translate(
-    list: RuleList,
-    pattern: &ToolPattern,
-    decision: PolicyDecision,
-) -> Result<PolicyRule, RuleError> {
+fn translate(list: RuleList, pattern: &ToolPattern) -> Result<Vec<PolicyRule>, RuleError> {
     let raw = pattern.0.trim();
+    let decision = |reason: String| match list {
+        RuleList::AlwaysDeny => PolicyDecision::deny(reason),
+        RuleList::AlwaysAsk => PolicyDecision::require_approval(reason),
+    };
+    let reason = match list {
+        RuleList::AlwaysDeny => format!("denied by permission rule '{raw}'"),
+        RuleList::AlwaysAsk => format!("permission rule '{raw}' asks before this call"),
+    };
     let (tool, content) = split_pattern(raw);
-    let mut rule = PolicyRule::new(tool, decision);
-    if let Some(content) = content {
-        let pointer = content_pointer(tool).ok_or_else(|| RuleError::NoContentArgument {
-            list,
-            pattern: raw.to_string(),
-        })?;
-        let predicate = match content.find('*') {
-            None => ArgPredicate::equals(pointer, Value::String(content.to_string())),
-            Some(star) if star + 1 == content.len() => {
-                ArgPredicate::starts_with(pointer, &content[..star])
-            }
-            Some(_) => {
-                return Err(RuleError::UnsupportedContentGlob {
-                    list,
-                    pattern: raw.to_string(),
-                });
-            }
-        };
-        rule = rule.when(predicate);
+    let names = enforced_tool_names(tool);
+    let mut rules = Vec::with_capacity(names.len() + 1);
+    for name in &names {
+        let mut rule = PolicyRule::new(name.as_str(), decision(reason.clone()));
+        if let Some(content) = content {
+            let pointer = content_pointer(name).ok_or_else(|| RuleError::NoContentArgument {
+                list,
+                pattern: raw.to_string(),
+            })?;
+            let predicate = match content.find('*') {
+                None => ArgPredicate::equals(pointer, Value::String(content.to_string())),
+                Some(star) if star + 1 == content.len() => {
+                    ArgPredicate::starts_with(pointer, &content[..star])
+                }
+                Some(_) => {
+                    return Err(RuleError::UnsupportedContentGlob {
+                        list,
+                        pattern: raw.to_string(),
+                    });
+                }
+            };
+            rule = rule.when(predicate);
+        }
+        rules.push(rule);
     }
-    Ok(rule)
+    // A patch names its files inside its body, which no argument pattern can
+    // match: a rule on writes or edits covers every patch.
+    if names.iter().any(|name| writes_files(name))
+        && !crate::tool_policy::matches_wildcard(tool, APPLY_PATCH_TOOL_NAME)
+    {
+        let reason = match content {
+            None => reason,
+            Some(_) => format!(
+                "{reason}; apply_patch cannot be matched against a path, so the rule covers \
+                 every patch (use edit_file or write_file)"
+            ),
+        };
+        rules.push(PolicyRule::new(APPLY_PATCH_TOOL_NAME, decision(reason)));
+    }
+    Ok(rules)
 }
 
 /// Checks that every `always_deny` and `always_ask` pattern can be enforced.
@@ -162,22 +288,15 @@ impl PermissionPolicy {
     /// Returns the first pattern the policy grammar cannot express.
     pub fn from_rules(rules: &PermissionRules) -> Result<Self, RuleError> {
         let mut builder = DeclarativePolicy::builder().name(PERMISSION_POLICY_REF);
-        for pattern in &rules.always_deny {
-            builder = builder.rule(translate(
-                RuleList::AlwaysDeny,
-                pattern,
-                PolicyDecision::deny(format!("denied by permission rule '{}'", pattern.0.trim())),
-            )?);
-        }
-        for pattern in &rules.always_ask {
-            builder = builder.rule(translate(
-                RuleList::AlwaysAsk,
-                pattern,
-                PolicyDecision::require_approval(format!(
-                    "permission rule '{}' asks before this call",
-                    pattern.0.trim()
-                )),
-            )?);
+        for (list, patterns) in [
+            (RuleList::AlwaysDeny, &rules.always_deny),
+            (RuleList::AlwaysAsk, &rules.always_ask),
+        ] {
+            for pattern in patterns {
+                for rule in translate(list, pattern)? {
+                    builder = builder.rule(rule);
+                }
+            }
         }
         Ok(Self {
             rules: Arc::new(builder.default_decision(PolicyDecision::Allow).build()),
@@ -220,7 +339,7 @@ impl PermissionPolicy {
         let mut request = request.clone();
         request.tool_name = self.canonical_name(&request.tool_name).to_string();
         let mut decision = self.rules.decide(&request);
-        if request.tool_name == crate::tools::EXECUTE_BASH_TOOL_NAME
+        if is_shell_tool(&request.tool_name)
             && let Some(command) = request.args.get("command").and_then(Value::as_str)
         {
             for candidate in shell_rule_candidates(command) {

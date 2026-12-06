@@ -89,6 +89,7 @@ The output and input options (`-o`, `-f`, `--stdin`, `--no-stdin`,
 | `--retrieval-backend disabled\|local\|semantic` | `ZAVORA_RETRIEVAL_BACKEND` | `retrieval_backend` | `disabled` |
 | `--retrieval-doc-path`, `--retrieval-max-chunks`, `--retrieval-max-chars`, `--retrieval-min-score` | `ZAVORA_RETRIEVAL_*` | `retrieval_doc_path`, `retrieval_max_chunks`, `retrieval_max_chars`, `retrieval_min_score` | —, 3, 4000, 1 |
 | `--tool-confirmation-mode never\|mcp-only\|always` | `ZAVORA_TOOL_CONFIRMATION_MODE` | `tool_confirmation_mode` | `mcp-only` |
+| `--mode read-only\|plan\|ask\|auto` (`build` = `ask`) | `ZAVORA_MODE` | `mode` | from `tool_confirmation_mode`: `never` is `auto`, else `ask`. Enforced with the [governed core](GOVERNED_CORE.md); see [`MODES.md`](MODES.md) |
 | `--approve-tool PATTERN` (repeatable) | `ZAVORA_APPROVE_TOOL` | `approve_tool` | — |
 | `--require-confirm-tool PATTERN` (repeatable) | `ZAVORA_REQUIRE_CONFIRM_TOOL` | `require_confirm_tool` | — |
 | `--tool-timeout-secs N` | `ZAVORA_TOOL_TIMEOUT_SECS` | `tool_timeout_secs` | 45 |
@@ -124,7 +125,7 @@ At the top level of `~/.zavora/config.toml` (ignored in a project's file):
 
 A trusted project's `.zavora/config.toml` cannot set `approve_tool`,
 `permission_rules.always_allow`, `api_key`, `ollama_host`, `trusted_folders`, or
-an MCP server's `auth_bearer_env`/`oauth`; can set `tool_confirmation_mode` and the
+an MCP server's `auth_bearer_env`/`oauth`; can set `tool_confirmation_mode`, `mode` and the
 guardrail modes only to something stricter, and `session_db_url`,
 `telemetry_path` and `retrieval_doc_path` only inside the project. The full
 table is in [`FOLDER_TRUST.md`](FOLDER_TRUST.md#a-trusted-folders-configuration-only-tightens).
@@ -198,13 +199,13 @@ Workspace) lists them with usage.
 
 | Group | Commands |
 |---|---|
-| Workspace | `/help`, `/status`, `/clear`, `/mode build\|plan`, `/shell` (or `!command`), `/exit` |
+| Workspace | `/help`, `/status`, `/clear`, `/mode build\|plan\|auto\|read-only` (`auto` and `read-only` with the [governed core](GOVERNED_CORE.md)), `/shell` (or `!command`), `/exit` |
 | Runtime | `/tools`, `/capabilities`, `/essentials`, `/mcp` (alias `/mcps`), `/skills`, `/plugins` (alias `/extensions`), `/instructions` (alias `/context`), `/agents`, `/inspect`, `/doctor` |
 | Session | `/usage`, `/sessions [list\|switch ID]` (aliases `/resume`, `/continue`), `/new [ID]`, `/copy [all]`, `/mouse [speed N]`, `/export [path.md]`, `/compact`, `/checkpoint save\|list\|restore`, `/tangent [tail]`, `/undo` |
 | Work | `/teams`, `/todos`, `/delegate`, `/parallel`, `/spawn`, `/runs`, `/send`, `/cancel`, `/ralph` |
 | Models | `/models`, `/provider`, `/model`, `/worker`, `/planner-provider`, `/planner` |
 | Settings | `/width`, `/activity`, `/keys`, `/autocompact` |
-| Safety | `/allow PATTERN`, `/deny PATTERN`, `/agent`, `/freeze [reason]`, `/unfreeze` ([kill switch](KILL_SWITCH.md)), `/trust [grant\|revoke]` ([folder trust](FOLDER_TRUST.md)) |
+| Safety | `/allow PATTERN`, `/deny PATTERN`, `/agent` (`/mode auto` with the governed core), `/freeze [reason]`, `/unfreeze` ([kill switch](KILL_SWITCH.md)), `/trust [grant\|revoke]` ([folder trust](FOLDER_TRUST.md)) |
 | Utilities | `/memory recall\|remember\|forget`, `/time [expression]` |
 
 `/clear`, `/mode`, `/shell`, `/copy`, `/mouse`, `/export`, `/width`, `/activity`,

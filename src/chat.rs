@@ -1427,6 +1427,18 @@ pub async fn dispatch_chat_command(
             }
             Ok(ChatCommandAction::Continue)
         }
+        #[cfg(feature = "governed-core")]
+        ChatCommand::Agent => {
+            match crate::governed::set_session_mode(cfg, crate::governance::WorkMode::Auto).await {
+                Ok(()) => println!(
+                    "  {DIM}Mode is now AUTO (`/agent` is `--mode auto` with the governed core): \
+                     edits run without asking; commands and tools with effects still ask.{RESET}"
+                ),
+                Err(error) => eprintln!("{}", format_cli_error(&error, cfg.show_sensitive_config)),
+            }
+            Ok(ChatCommandAction::Continue)
+        }
+        #[cfg(not(feature = "governed-core"))]
         ChatCommand::Agent => {
             use crate::tools::confirming::{is_agent_mode, trust_tool};
             if is_agent_mode() {

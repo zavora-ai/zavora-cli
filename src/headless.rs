@@ -348,6 +348,8 @@ fn emit_ui_event<W: Write>(
             json!({"call_id": call_id, "name": name, "success": success, "detail": detail}),
         ),
         UiEvent::Error(message) => ("error", json!({"fatal": false, "message": message})),
+        // A `system` event keeps the stream schema unchanged.
+        UiEvent::ModeChanged(mode) => ("system", json!({"message": format!("mode is now {mode}")})),
         UiEvent::Completed(_) => return Ok(false),
     };
     write_event(writer, sequence, kind, metadata, data)?;

@@ -55,6 +55,9 @@ pub struct RuntimeConfig {
     pub retrieval_max_chars: usize,
     pub retrieval_min_score: usize,
     pub tool_confirmation_mode: ToolConfirmationMode,
+    /// The mode a session starts in under the governed core: `--mode`, else the
+    /// profile's `mode`. `None` derives it from `tool_confirmation_mode`.
+    pub mode: Option<crate::governance::WorkMode>,
     pub require_confirm_tool: Vec<String>,
     pub approve_tool: Vec<String>,
     pub tool_timeout_secs: u64,
@@ -112,6 +115,9 @@ pub struct ProfileConfig {
     pub retrieval_max_chars: Option<usize>,
     pub retrieval_min_score: Option<usize>,
     pub tool_confirmation_mode: Option<ToolConfirmationMode>,
+    /// The mode sessions start in under the governed core (`read_only`, `plan`,
+    /// `ask`, `auto`).
+    pub mode: Option<crate::governance::WorkMode>,
     #[serde(default)]
     pub require_confirm_tool: Vec<String>,
     #[serde(default)]
@@ -474,6 +480,16 @@ pub fn reload_mcp_servers(cfg: &mut RuntimeConfig) -> Result<usize> {
     Ok(cfg.mcp_servers.len())
 }
 
+impl RuntimeConfig {
+    /// The mode a session without a recorded mode starts in: `mode`, else
+    /// `auto` for `tool_confirmation_mode = "never"` and `ask` otherwise.
+    pub fn default_mode(&self) -> crate::governance::WorkMode {
+        self.mode.unwrap_or_else(|| {
+            crate::governance::WorkMode::from_confirmation_mode(self.tool_confirmation_mode)
+        })
+    }
+}
+
 /// The user configuration file, `~/.zavora/config.toml`.
 pub fn user_config_path() -> Option<PathBuf> {
     // Crate unit tests never read the developer's own configuration.
@@ -658,7 +674,7 @@ fn sqlite_url_stays_inside(url: &str, workspace: &Path) -> bool {
 /// | `approve_tool`, `permission_rules.always_allow`, `api_key`, `ollama_host` | Ignored |
 /// | `mcp_servers[].auth_bearer_env`, `mcp_servers[].oauth` | Ignored; the server itself is kept |
 /// | An MCP server with the name of a user server | Ignored; the user's definition stays |
-/// | `tool_confirmation_mode`, `guardrail_input_mode`, `guardrail_output_mode` | Only when stricter than the user's |
+/// | `tool_confirmation_mode`, `mode`, `guardrail_input_mode`, `guardrail_output_mode` | Only when stricter than the user's |
 /// | `session_db_url`, `telemetry_path`, `retrieval_doc_path` | Only when the path stays inside the project |
 /// | `permission_rules.always_deny`/`always_ask`, `require_confirm_tool`, `guardrail_terms`, new `mcp_servers` | Added to the user's |
 /// | Everything else (models, providers, budgets, timeouts, retrieval sizes, compaction) | The project's value |
@@ -691,6 +707,7 @@ pub fn tighten_project_profile(
         retrieval_max_chars,
         retrieval_min_score,
         tool_confirmation_mode,
+        mode,
         require_confirm_tool,
         approve_tool,
         tool_timeout_secs,
@@ -761,8 +778,29 @@ pub fn tighten_project_profile(
             .unwrap_or(ToolConfirmationMode::McpOnly);
         if confirmation_rank(mode) >= confirmation_rank(current) {
             base.tool_confirmation_mode = Some(mode);
+            // A stricter confirmation mode also floors an explicit `mode`.
+            let floor = crate::governance::WorkMode::from_confirmation_mode(mode);
+            if base
+                .mode
+                .is_some_and(|current| !current.is_at_least_as_strict_as(floor))
+            {
+                base.mode = Some(floor);
+            }
         } else {
             ignored.push("tool_confirmation_mode".to_string());
+        }
+    }
+    if let Some(mode) = mode {
+        let current = base.mode.unwrap_or_else(|| {
+            crate::governance::WorkMode::from_confirmation_mode(
+                base.tool_confirmation_mode
+                    .unwrap_or(ToolConfirmationMode::McpOnly),
+            )
+        });
+        if mode.is_at_least_as_strict_as(current) {
+            base.mode = Some(mode);
+        } else {
+            ignored.push("mode".to_string());
         }
     }
     for (key, project_mode, base_mode) in [
@@ -1382,6 +1420,7 @@ pub fn resolve_runtime_config_with_agents(
             ))
             .or(profile.tool_confirmation_mode)
             .unwrap_or(ToolConfirmationMode::McpOnly),
+        mode: cli.mode.or(profile.mode),
         require_confirm_tool,
         approve_tool,
         tool_timeout_secs: cli

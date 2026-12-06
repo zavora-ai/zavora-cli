@@ -48,17 +48,50 @@ struct PaletteState {
     selected: usize,
 }
 
+/// The Workspace's mode. BUILD and PLAN exist in every build; the governed
+/// core (`governed-core`) adds AUTO and READ-ONLY and enforces all four through
+/// the harness's mode table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Build,
     Plan,
+    Auto,
+    ReadOnly,
 }
 
 impl Mode {
     fn label(self) -> &'static str {
+        self.work().label()
+    }
+
+    fn work(self) -> crate::governance::WorkMode {
+        use crate::governance::WorkMode;
         match self {
-            Self::Build => "BUILD",
-            Self::Plan => "PLAN",
+            Self::Build => WorkMode::Ask,
+            Self::Plan => WorkMode::Plan,
+            Self::Auto => WorkMode::Auto,
+            Self::ReadOnly => WorkMode::ReadOnly,
+        }
+    }
+
+    fn from_work(mode: crate::governance::WorkMode) -> Self {
+        use crate::governance::WorkMode;
+        match mode {
+            WorkMode::Ask => Self::Build,
+            WorkMode::Plan => Self::Plan,
+            WorkMode::Auto => Self::Auto,
+            WorkMode::ReadOnly => Self::ReadOnly,
+        }
+    }
+
+    /// Shift+Tab: BUILD and PLAN; with the governed core, BUILD, PLAN, AUTO.
+    fn next(self) -> Self {
+        if crate::governance::GOVERNED_CORE {
+            Self::from_work(self.work().next())
+        } else if self == Self::Build {
+            Self::Plan
+        } else {
+            Self::Build
         }
     }
 }
@@ -678,6 +711,10 @@ impl App {
                 }
             }
             UiEvent::Error(error) => self.push_system(format!("Runtime error: {error}")),
+            UiEvent::ModeChanged(mode) => {
+                self.mode = Mode::from_work(mode);
+                self.push_system(format!("Mode is now {}.", mode.label()));
+            }
             UiEvent::Completed(_) => {
                 self.busy = false;
                 self.current_assistant = None;
@@ -789,6 +826,10 @@ pub async fn run_tui_chat(
         }
     };
     let mut app = App::new();
+    #[cfg(feature = "governed-core")]
+    {
+        app.mode = Mode::from_work(crate::governed::session_mode(&cfg).await);
+    }
     // Mirrors the terminal's actual mouse-reporting state so the loop only
     // issues a control sequence when it genuinely changes. Matches both
     // `App::new()` and the sequence issued above.

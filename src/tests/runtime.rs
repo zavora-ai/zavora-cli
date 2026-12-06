@@ -325,15 +325,29 @@ async fn coding_requests_always_carry_the_core_tools() {
             .await
             .expect("prompt should run");
         let declared = seen.lock().unwrap().last().cloned().unwrap_or_default();
-        for core in [
-            "fs_read",
-            "fs_write",
-            "file_edit",
-            "glob",
-            "grep",
-            "execute_bash",
-            "todo_list",
-        ] {
+        let core_tools: &[&str] = if crate::governance::GOVERNED_CORE {
+            &[
+                "read_file",
+                "write_file",
+                "edit_file",
+                "apply_patch",
+                "glob",
+                "grep",
+                "bash",
+                "todo_list",
+            ]
+        } else {
+            &[
+                "fs_read",
+                "fs_write",
+                "file_edit",
+                "glob",
+                "grep",
+                "execute_bash",
+                "todo_list",
+            ]
+        };
+        for core in core_tools {
             assert!(
                 declared.iter().any(|name| name == core),
                 "'{prompt}' was sent without {core}: {declared:?}"

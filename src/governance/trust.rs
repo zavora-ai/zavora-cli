@@ -49,6 +49,9 @@ const FINGERPRINT_GROUPS: &[&str] = &["hooks", "mcp_servers", "plugins", "langua
 
 static PROJECT_TRUST: OnceLock<ProjectTrust> = OnceLock::new();
 
+/// The governed core's per-project settings file, relative to the folder.
+pub const HARNESS_FILE: &str = ".adk/harness.toml";
+
 /// Record this process's decision. Set once, at startup, before anything
 /// loads project configuration.
 pub fn install(trust: ProjectTrust) {
@@ -208,6 +211,9 @@ pub struct Inventory {
     pub root: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_file: Option<PathBuf>,
+    /// The governed core's `.adk/harness.toml` (mode, sandbox, hooks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_file: Option<PathBuf>,
     pub agents: Vec<String>,
     pub hooks: Vec<HookEntry>,
     pub mcp_servers: Vec<McpEntry>,
@@ -231,6 +237,7 @@ pub struct Inventory {
 impl Inventory {
     pub fn is_empty(&self) -> bool {
         self.config_file.is_none()
+            && self.harness_file.is_none()
             && self.agents.is_empty()
             && self.hooks.is_empty()
             && self.mcp_servers.is_empty()
@@ -254,6 +261,11 @@ impl Inventory {
             usize::from(self.config_file.is_some()),
             "config file",
             "config files",
+        );
+        push(
+            usize::from(self.harness_file.is_some()),
+            "harness file",
+            "harness files",
         );
         push(self.hooks.len(), "hook", "hooks");
         push(self.mcp_servers.len(), "MCP server", "MCP servers");
@@ -328,6 +340,12 @@ impl Inventory {
                 config.display(),
                 self.deny_rules,
                 self.ask_rules
+            ));
+        }
+        if let Some(harness) = &self.harness_file {
+            out.push_str(&format!(
+                "  Governed core settings: {} (mode may only tighten; hooks run only when trusted)\n",
+                harness.display()
             ));
         }
         if !self.restricted_keys.is_empty() {
@@ -491,6 +509,52 @@ pub fn inventory(cwd: &Path, config_path: Option<&Path>, user_config: Option<&Pa
             Err(error) => inventory.errors.push(format!("{error:#}")),
         }
     }
+    // The governed core's settings file. Its hooks run as workspace hooks, so
+    // any change to the file asks again.
+    let harness_file = cwd.join(HARNESS_FILE);
+    if harness_file.is_file() {
+        inventory.harness_file = Some(harness_file.clone());
+        match std::fs::read_to_string(&harness_file)
+            .map_err(|error| error.to_string())
+            .and_then(|text| {
+                toml::from_str::<toml::Value>(&text)
+                    .map_err(|error| error.to_string())
+                    .map(|value| (text, value))
+            }) {
+            Ok((text, value)) => {
+                let hooks = value.get("hooks").and_then(toml::Value::as_array);
+                for hook in hooks.into_iter().flatten() {
+                    let field = |key: &str| hook.get(key).and_then(toml::Value::as_str);
+                    inventory.hooks.push(HookEntry {
+                        source: HARNESS_FILE.to_string(),
+                        point: field("event").unwrap_or("?").to_string(),
+                        command: field("command").unwrap_or_default().to_string(),
+                        matcher: field("matcher").map(str::to_string),
+                    });
+                }
+                if value
+                    .get("mode")
+                    .and_then(toml::Value::as_str)
+                    .and_then(crate::governance::WorkMode::parse)
+                    .is_some_and(|mode| {
+                        !mode.is_at_least_as_strict_as(crate::governance::WorkMode::Ask)
+                    })
+                {
+                    inventory
+                        .restricted_keys
+                        .push(format!("{HARNESS_FILE}: mode"));
+                }
+                hook_fingerprint.push(json!({
+                    "file": HARNESS_FILE,
+                    "digest": digest(&Value::String(text)),
+                }));
+            }
+            Err(error) => inventory
+                .errors
+                .push(format!("{}: {error}", harness_file.display())),
+        }
+    }
+
     let selection = cwd.join(".zavora/agent-selection.toml");
     if selection.is_file() {
         inventory.agents.push(format!(

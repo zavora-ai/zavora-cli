@@ -43,6 +43,7 @@ pub(crate) fn base_cfg() -> RuntimeConfig {
         retrieval_max_chars: 4000,
         retrieval_min_score: 1,
         tool_confirmation_mode: ToolConfirmationMode::McpOnly,
+        mode: None,
         require_confirm_tool: Vec::new(),
         approve_tool: Vec::new(),
         tool_timeout_secs: 45,

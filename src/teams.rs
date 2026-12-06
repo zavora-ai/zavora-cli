@@ -20,7 +20,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{AgentSource, ResolvedAgent, RuntimeConfig};
-use crate::runner::{ResolvedRuntimeTools, build_single_agent_with_tools};
+use crate::runner::{ResolvedRuntimeTools, build_team_member_agent};
 
 pub const TEAM_API_VERSION: &str = "zavora.ai/v1alpha1";
 
@@ -642,7 +642,7 @@ pub async fn build_team(
         );
         let confirmation =
             crate::runner::resolve_tool_confirmation_settings(&member_cfg, runtime_tools);
-        let agent = build_single_agent_with_tools(
+        let agent = build_team_member_agent(
             model,
             &scoped_tools,
             confirmation.policy,

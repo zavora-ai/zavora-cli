@@ -6,6 +6,13 @@
 //! such as a governed team relationship. This handler answers both, through
 //! the same Workspace card, classic prompt and headless refusal the
 //! confirmation wrapper uses.
+//!
+//! With the governed core (`governed-core`) a third kind arrives: a call the
+//! harness's mode table holds, such as an edit or a command in BUILD. The
+//! approvals that answered a tool's own prompt before answer it: `--always-approve`,
+//! `--approve-tool`, profile `always_allow`, session trust, and the read-only
+//! shell commands that never asked. None of them can answer a deny or a
+//! permission rule's ask, which are decided before.
 
 use std::sync::Arc;
 
@@ -24,6 +31,8 @@ pub struct ApprovalHandler {
     policy: Arc<PermissionPolicy>,
     /// `--approve-tool`, `ZAVORA_APPROVE_TOOL` and profile `approve_tool`.
     approve_tools: Vec<ToolPattern>,
+    /// Profile `always_allow`, which answers mode holds only.
+    always_allow: Vec<ToolPattern>,
     /// `--always-approve`; `None` reads the process setting at decision time.
     always_approve: Option<bool>,
     /// Whether a person can be asked; `None` reads the process's headless
@@ -41,9 +50,22 @@ impl ApprovalHandler {
                 .filter(|pattern| !pattern.is_empty())
                 .map(|pattern| ToolPattern(pattern.to_string()))
                 .collect(),
+            always_allow: Vec::new(),
             always_approve: None,
             person: None,
         }
+    }
+
+    /// Profile `always_allow` patterns, which answer a call the governed core's
+    /// mode table holds and never a permission rule's ask.
+    #[must_use]
+    pub fn with_always_allow(mut self, patterns: &[ToolPattern]) -> Self {
+        self.always_allow = patterns
+            .iter()
+            .filter(|pattern| !pattern.0.trim().is_empty())
+            .cloned()
+            .collect();
+        self
     }
 
     /// Never asks a person: `mcp serve`, where the client is not one.
@@ -83,6 +105,75 @@ impl ApprovalHandler {
     }
 }
 
+impl ApprovalHandler {
+    /// A call the governed core's mode table holds.
+    async fn decide_mode_hold(
+        &self,
+        request: &ToolConfirmationRequest,
+        agent: &str,
+    ) -> ToolApproval {
+        let tool = self.policy.canonical_name(&request.tool_name).to_string();
+        let mut names = vec![tool.as_str()];
+        if let Some(legacy) = super::rules::legacy_tool_name(&tool) {
+            names.push(legacy);
+        }
+        let content = names
+            .iter()
+            .find_map(|name| confirming::policy_content(name, &request.args));
+        let matches_any = |patterns: &[ToolPattern]| {
+            patterns.iter().any(|pattern| {
+                names
+                    .iter()
+                    .any(|name| pattern.matches(name, content.as_deref()))
+            })
+        };
+        // Stage 1's read-only commands (`git status`, `ls`) still run without a prompt.
+        let read_only_command = super::rules::is_shell_tool(&tool)
+            && content
+                .as_deref()
+                .is_some_and(crate::tools::execute_bash::is_read_only_command);
+        let approved = self.always_approve()
+            || matches_any(&self.approve_tools)
+            || matches_any(&self.always_allow)
+            || read_only_command;
+        let decision = if approved {
+            ApprovalDecision::AllowOnce
+        } else if let Some(answer) = confirming::session_answer(agent, &names, content.as_deref()) {
+            answer
+        } else if !self.can_ask() {
+            return ToolApproval::deny().with_message(format!(
+                "Tool '{tool}' needs approval in this mode, and this run has no one to ask \
+                 (headless, server, or MCP serve mode); start it with --approve-tool {tool} or \
+                 --always-approve, or set a mode that allows it"
+            ));
+        } else {
+            let detail = content
+                .clone()
+                .unwrap_or_else(|| crate::text::truncate(&request.args.to_string(), 300, "…"));
+            let answer = confirming::ask_person(agent, &tool, &detail).await;
+            if answer == ApprovalDecision::TrustSession {
+                confirming::trust_tool_for(agent, &tool);
+            }
+            answer
+        };
+        match decision {
+            ApprovalDecision::AllowOnce | ApprovalDecision::TrustSession => {
+                // Zavora's own tools still carry the confirmation wrapper, which
+                // must not ask again; the harness tools do not.
+                if !super::rules::HARNESS_TOOL_NAMES.contains(&tool.as_str())
+                    && let Some(id) = request.function_call_id.as_deref()
+                {
+                    confirming::record_upstream_approval(id);
+                }
+                ToolApproval::approve()
+            }
+            ApprovalDecision::Deny => {
+                ToolApproval::deny().with_message(format!("Tool '{tool}' was denied"))
+            }
+        }
+    }
+}
+
 /// The acting agent's short name, for the approval card.
 fn agent_label(request: &ToolConfirmationRequest) -> String {
     request
@@ -109,6 +200,9 @@ impl adk_rust::ToolConfirmationHandler for ApprovalHandler {
     ) -> adk_rust::Result<ToolApproval> {
         let agent = agent_label(request);
         let Some((tool, reason)) = self.rule_hold(request) else {
+            if super::GOVERNED_CORE {
+                return Ok(self.decide_mode_hold(request, &agent).await);
+            }
             // A governed team relationship or another agent-level confirmation:
             // unchanged from before the governed path took over the rules.
             let detail = format!(

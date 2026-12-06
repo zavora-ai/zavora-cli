@@ -82,6 +82,11 @@ fn init_tracing(log_filter: &str, terminal_ui: bool) -> Result<()> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    // A hook process the governed core starts: no configuration, trust or
+    // telemetry, only the hook.
+    if let Some(Commands::HookShim { point, command }) = cli.command.as_ref() {
+        return run_hook_shim(point, command).await;
+    }
     let show_sensitive_config = cli.show_sensitive_config;
     let output_format = cli.output_format;
     if let Err(err) = run_cli(cli).await {
@@ -104,6 +109,20 @@ async fn main() -> Result<()> {
 
     adk_telemetry::shutdown_telemetry();
     Ok(())
+}
+
+async fn run_hook_shim(point: &str, command: &str) -> Result<()> {
+    #[cfg(feature = "governed-core")]
+    {
+        zavora_cli::governed::run_hook_shim(point, command).await
+    }
+    #[cfg(not(feature = "governed-core"))]
+    {
+        let _ = (point, command);
+        anyhow::bail!(
+            "hook-shim runs hooks for the governed core; build with --features governed-core"
+        )
+    }
 }
 
 async fn run_cli(mut cli: Cli) -> Result<()> {
@@ -1188,6 +1207,8 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
             }
             PluginCommands::Doctor { json } => run_plugin_doctor(json),
         },
+        // Handled before anything else runs.
+        Commands::HookShim { point, command } => run_hook_shim(&point, &command).await,
         // Handled before any project configuration loads.
         Commands::Trust { command } => {
             zavora_cli::governance::trust::run_trust_command(&command, project_config.as_deref())
