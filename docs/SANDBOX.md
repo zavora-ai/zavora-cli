@@ -17,11 +17,11 @@ yourself (`!command` in the Workspace) are yours and run on the host.
 | Reads outside the workspace | Denied, except the system runtime and your toolchains (`~/.cargo`, `~/.rustup`, pyenv, nvm, `PATH`) | Only mounted paths exist | **Not confined** |
 | Network | Denied, or only the hosts you allow | Denied (`--unshare-net`), or only the hosts you allow | **Open** |
 | Background processes | Killed with the command's process group | Ended with the PID namespace | Ended with the Job Object |
-| Commands in BUILD | Run without asking | Run without asking while every top-level protected path exists; otherwise ask | Ask |
+| Commands in BUILD | Run without asking | Run without asking once every top-level protected path exists; until then they ask ([below](#on-linux-why-commands-ask-in-a-new-project)) | Ask |
 
 Protected paths are the harness's (`.git` hooks, config and info, `.adk`,
-`.skills`, `.claude`, `.cargo`, `AGENTS.md`, `CLAUDE.md`, `MEMORY.md`,
-`.envrc`, `lefthook.yml`) and Zavora's own: `.zavora/`, `.agents/` and
+`.skills`, `.claude`, `.cargo`, `AGENTS.md`, `AGENT.md`, `CLAUDE.md`,
+`MEMORY.md`, `.envrc`, `lefthook.yml`, `lefthook.yaml`) and Zavora's own: `.zavora/`, `.agents/` and
 `.mcp.json` in the project, where a planted file would become an agent, a hook
 or an MCP server the next time Zavora starts. Zavora's stores under
 `~/.zavora` (configuration, folder trust, standing rules, modes) are outside
@@ -49,9 +49,32 @@ Stage 1's list of read-only commands. A command still asks when:
 |---|---|
 | You allowed network hosts or the whole network | An admitted host could receive the workspace |
 | On Windows | The restricted token leaves protected paths writable |
-| On Linux, a top-level protected path is missing | bubblewrap cannot stop a command creating it |
+| On Linux, a top-level protected path is missing | bubblewrap cannot stop a command creating it ([below](#on-linux-why-commands-ask-in-a-new-project)) |
 | `[sandbox] auto_allow = false` | Your choice |
 | A permission rule asks about it (`always_ask`, `require_confirm_tool`) | Ask rules ask in every mode |
+
+### On Linux: why commands ask in a new project
+
+Seatbelt can refuse to create a file that does not exist yet; bubblewrap can only
+mount what exists. So on Linux a sandboxed command could create a protected path
+the project does not have yet — an `AGENTS.md` that instructs the next session,
+an `.envrc` direnv runs, a `lefthook.yml` that runs at the next commit, a
+`.cargo/config.toml` cargo obeys. ADK-Rust's harness therefore runs sandboxed
+commands without asking only when every top-level protected path exists; until
+then each command asks, and the containment is unchanged. Zavora does not create
+the paths for you, because they would appear in your repository.
+
+`/sandbox` and `zavora-cli doctor` name the missing paths and the command that
+creates them, for example:
+
+```bash
+mkdir -p .adk .skills .claude .cargo && touch AGENT.md MEMORY.md .envrc lefthook.yml lefthook.yaml
+```
+
+Run it once in the project (empty files are enough; commit them or list them in
+`.git/info/exclude`), and sandboxed commands run unasked from the next start.
+Alternatively remember the commands you trust: `A` on the approval card, or
+`/permissions allow bash:cargo test*`.
 
 | Mode | `bash` |
 |---|---|

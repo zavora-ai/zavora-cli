@@ -144,11 +144,70 @@ pub fn describe(cfg: &RuntimeConfig) -> String {
         lines.push(format!("this session: {status}"));
     }
     lines.extend(cfg.sandbox.describe());
+    // bubblewrap cannot keep a command from creating a protected path that
+    // does not exist yet, so the harness asks before sandboxed commands then.
+    if cfg.sandbox.auto_allow()
+        && matches!(enforcer_status(), Ok(name) if name != "seatbelt")
+        && let Ok(root) = std::env::current_dir()
+        && !missing_protected_names(&root).is_empty()
+    {
+        lines.push(format!(
+            "sandboxed commands in BUILD ask here: {}",
+            unasked_advice(&root)
+        ));
+    }
     lines.push(format!(
         "protected: {} (read-only in the sandbox; edits ask), ~/.zavora (never edited by a tool)",
         PROJECT_PROTECTED.join(", ")
     ));
     lines.join("\n")
+}
+
+/// The root-level protected paths of `root` that do not exist or are
+/// symbolic links: on bubblewrap a sandboxed command could create or replace
+/// them, so sandboxed commands ask while any is missing.
+pub fn missing_protected_names(root: &Path) -> Vec<&'static str> {
+    adk_harness::SANDBOX_PROTECTED_PATHS
+        .iter()
+        .copied()
+        .filter(|name| {
+            std::fs::symlink_metadata(root.join(name))
+                .map_or(true, |metadata| metadata.file_type().is_symlink())
+        })
+        .collect()
+}
+
+/// Whether a protected name is a file (`AGENTS.md`, `.envrc`) rather than a
+/// directory (`.skills`).
+fn names_a_file(name: &str) -> bool {
+    name == ".envrc" || name.ends_with(".md") || name.ends_with(".yml") || name.ends_with(".yaml")
+}
+
+/// Why sandboxed commands ask in `root`, and how to stop it.
+pub fn unasked_advice(root: &Path) -> String {
+    let missing = missing_protected_names(root);
+    if missing.is_empty() {
+        return "the sandbox cannot prove it keeps the protected paths read-only here; \
+                approve commands, or remember them with `A` or `/permissions allow \
+                bash:PREFIX*`"
+            .to_string();
+    }
+    let (files, dirs): (Vec<&str>, Vec<&str>) = missing.iter().partition(|name| names_a_file(name));
+    let mut create = Vec::new();
+    if !dirs.is_empty() {
+        create.push(format!("mkdir -p {}", dirs.join(" ")));
+    }
+    if !files.is_empty() {
+        create.push(format!("touch {}", files.join(" ")));
+    }
+    format!(
+        "bubblewrap cannot stop a command creating these protected paths, which do not exist \
+         in this workspace: {}. To run sandboxed commands without asking, create them once \
+         (`{}`), or remember the commands you trust with `A` or `/permissions allow \
+         bash:PREFIX*`",
+        missing.join(", "),
+        create.join(" && ")
+    )
 }
 
 /// Refuses edits to Zavora's own stores and asks before an edit to a

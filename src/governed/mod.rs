@@ -460,6 +460,8 @@ pub fn build_worker(cfg: Option<&RuntimeConfig>, parts: WorkerParts) -> Result<A
     // The sandbox is required unless the person turned it off: without an
     // enforcer `bash` is not offered, rather than run on the host.
     let mut plan = sandbox::initial_plan(cfg);
+    // Why sandboxed commands ask when they were meant to run unasked.
+    let mut asks_because: Option<String> = None;
     loop {
         let builder = assemble(cfg, &parts, &plan, harness_config.clone(), trusted)?;
         match builder.build() {
@@ -470,6 +472,10 @@ pub fn build_worker(cfg: Option<&RuntimeConfig>, parts: WorkerParts) -> Result<A
                         Some(isolation) => format!("bash runs on {isolation}"),
                         None => "bash is off".to_string(),
                     },
+                };
+                let status = match &asks_because {
+                    Some(reason) => format!("{status}; sandboxed commands ask: {reason}"),
+                    None => status,
                 };
                 sandbox::record_status(status);
                 return Ok(match worker.runtime().confirmation_handler().cloned() {
@@ -497,11 +503,24 @@ pub fn build_worker(cfg: Option<&RuntimeConfig>, parts: WorkerParts) -> Result<A
                     && plan == (sandbox::ShellPlan::Sandbox { auto_allow: true }) =>
             {
                 tracing::info!(%error, "sandboxed commands will ask");
+                let advice = if sandbox::missing_protected_names(&parts.workspace).is_empty() {
+                    error.message.clone()
+                } else {
+                    sandbox::unasked_advice(&parts.workspace)
+                };
+                warn_sandboxed_commands_ask(&advice);
+                asks_because = Some(advice);
                 plan = sandbox::ShellPlan::Sandbox { auto_allow: false };
             }
             Err(error) => return Err(anyhow!("failed to build the governed worker: {error}")),
         }
     }
+}
+
+/// One note per process when sandboxed commands have to ask.
+fn warn_sandboxed_commands_ask(advice: &str) {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| eprintln!("note: sandboxed commands will ask in BUILD: {advice}"));
 }
 
 /// One note per process when the sandbox is unavailable.

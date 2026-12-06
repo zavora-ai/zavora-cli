@@ -37,8 +37,9 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
   Linux, a partial restricted token on Windows): the workspace writable,
   `.zavora/`, `.agents/`, `.mcp.json` and the harness's protected paths
   read-only, no network unless allowed. Sandboxed commands run without asking in
-  BUILD and run read-only in PLAN; Stage 1's read-only command list no longer
-  applies. Without a working sandbox the worker has no `bash` unless
+  BUILD (on Linux once the project has every top-level protected path, which
+  `/sandbox` and `doctor` name) and run read-only in PLAN; Stage 1's read-only
+  command list no longer applies. Without a working sandbox the worker has no `bash` unless
   `--no-sandbox` or `[sandbox] enabled = false`. A retry on the host has its own
   approval card and is never answered by `--always-approve` alone
   (`--allow-unsandboxed` for headless runs). Profile `[sandbox]` (tighten-only

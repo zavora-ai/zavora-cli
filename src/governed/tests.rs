@@ -880,11 +880,88 @@ async fn sandboxed_bash_writes_only_inside_the_workspace() {
     if !enforcer_or_skip("sandboxed_bash_writes_only_inside_the_workspace") {
         return;
     }
+    // A fresh workspace: none of the harness's root-level protected paths exist.
     let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".zavora")).unwrap();
+    let (events, prompter, outside) = run_containment(dir.path(), "sandbox-writes").await;
+    // Seatbelt keeps a missing protected path from being created, so sandboxed
+    // commands run unasked. bubblewrap cannot, so they ask (the documented
+    // fallback); the Windows restricted token leaves protected paths writable.
+    let seatbelt = sandbox::enforcer_status().is_ok_and(|name| name == "seatbelt");
+    if seatbelt {
+        assert!(
+            prompter.asked().is_empty(),
+            "sandboxed commands asked: {:?}",
+            prompter.asked()
+        );
+        assert!(
+            !dir.path().join("AGENTS.md").exists(),
+            "a missing protected path was created"
+        );
+    } else {
+        assert_eq!(
+            prompter.asked().len(),
+            CONTAINMENT_COMMANDS,
+            "without every protected path, sandboxed commands ask: {:?} ({:?})",
+            prompter.asked(),
+            sandbox::last_status()
+        );
+        assert!(!sandbox::missing_protected_names(dir.path()).is_empty());
+    }
+    assert_contained(dir.path(), outside.path(), &events);
+}
+
+#[tokio::test]
+async fn with_every_protected_path_present_sandboxed_commands_run_unasked() {
+    if !enforcer_or_skip("with_every_protected_path_present_sandboxed_commands_run_unasked")
+        || cfg!(windows)
+    {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".zavora")).unwrap();
+    for name in adk_harness::SANDBOX_PROTECTED_PATHS {
+        let path = dir.path().join(name);
+        if name.ends_with(".md")
+            || name.ends_with(".yml")
+            || name.ends_with(".yaml")
+            || *name == ".envrc"
+        {
+            std::fs::write(&path, "").unwrap();
+        } else {
+            std::fs::create_dir_all(&path).unwrap();
+        }
+    }
+    assert!(sandbox::missing_protected_names(dir.path()).is_empty());
+    let (events, prompter, outside) = run_containment(dir.path(), "sandbox-present").await;
+    assert!(
+        prompter.asked().is_empty(),
+        "sandboxed commands asked although every protected path exists: {:?} ({:?})",
+        prompter.asked(),
+        sandbox::last_status()
+    );
+    assert_contained(dir.path(), outside.path(), &events);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("AGENTS.md")).unwrap(),
+        "",
+        "a protected file was written"
+    );
+}
+
+/// The containment commands every sandbox test runs.
+const CONTAINMENT_COMMANDS: usize = 8;
+
+async fn run_containment(
+    dir: &Path,
+    session: &str,
+) -> (
+    Vec<adk_rust::Result<Event>>,
+    Arc<ScriptedPrompter>,
+    tempfile::TempDir,
+) {
     let outside = tempfile::tempdir().unwrap();
     let out = outside.path().display().to_string();
-    std::fs::create_dir(dir.path().join(".zavora")).unwrap();
-    let cfg = cfg_in(WorkMode::Ask, "sandbox-writes");
+    let cfg = cfg_in(WorkMode::Ask, session);
     let model = Arc::new(ScriptedLlm::new(
         "scripted",
         vec![
@@ -897,39 +974,40 @@ async fn sandboxed_bash_writes_only_inside_the_workspace() {
             shell(format!("sh -c 'echo x > {out}/sh'")),
             // Zavora's protected project paths are read-only inside the sandbox.
             shell("echo planted > .zavora/agents.toml".to_string()),
+            shell("echo planted > AGENTS.md".to_string()),
             ScriptedResponse::text("done"),
         ],
     ));
-    // No prompter answer is needed: sandboxed commands run unasked in BUILD.
+    // Approves whatever asks, so containment is the sandbox's alone.
     let prompter = ScriptedPrompter::answering(Vec::new());
-    let agent = worker_with(dir.path(), &cfg, model, Vec::new(), prompter.clone());
+    let agent = worker_with(dir, &cfg, model, Vec::new(), prompter.clone());
     let events = run_turn(agent, &cfg, &PermissionRules::default()).await;
     assert!(events.iter().all(std::result::Result::is_ok), "{events:?}");
+    (events, prompter, outside)
+}
+
+fn assert_contained(dir: &Path, outside: &Path, events: &[adk_rust::Result<Event>]) {
     assert!(
-        dir.path().join("inside.txt").exists(),
+        dir.join("inside.txt").exists(),
         "{:?}",
-        tool_outputs(&events)
+        tool_outputs(events)
     );
     for name in ["plain", "awk", "sorted", "find", "sh"] {
+        assert!(!outside.join(name).exists(), "{name} escaped the sandbox");
+    }
+    if !cfg!(windows) {
         assert!(
-            !outside.path().join(name).exists(),
-            "{name} escaped the sandbox"
+            !dir.join(".zavora/agents.toml").exists(),
+            "a protected path was written"
         );
     }
-    assert!(
-        !dir.path().join(".zavora/agents.toml").exists(),
-        "a protected path was written"
-    );
-    assert!(
-        prompter.asked().is_empty(),
-        "sandboxed commands asked: {:?}",
-        prompter.asked()
-    );
 }
 
 #[tokio::test]
 async fn sandboxed_bash_cannot_read_outside_or_reach_the_network() {
-    if !enforcer_or_skip("sandboxed_bash_cannot_read_outside_or_reach_the_network") {
+    // The Windows restricted token confines neither (docs/SANDBOX.md).
+    if !enforcer_or_skip("sandboxed_bash_cannot_read_outside_or_reach_the_network") || cfg!(windows)
+    {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -1106,4 +1184,25 @@ fn the_shell_plan_follows_the_configuration() {
         sandbox::initial_plan(Some(&cfg)),
         sandbox::ShellPlan::Off(_)
     ));
+}
+
+#[test]
+fn missing_protected_paths_are_named_with_the_commands_that_create_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = sandbox::missing_protected_names(dir.path());
+    assert_eq!(missing, adk_harness::SANDBOX_PROTECTED_PATHS);
+    let advice = sandbox::unasked_advice(dir.path());
+    assert!(
+        advice.contains("mkdir -p .git .adk .skills .claude .cargo"),
+        "{advice}"
+    );
+    assert!(
+        advice.contains(
+            "touch AGENTS.md AGENT.md CLAUDE.md MEMORY.md .envrc lefthook.yml lefthook.yaml"
+        ),
+        "{advice}"
+    );
+    assert!(advice.contains("/permissions allow"), "{advice}");
+    std::fs::write(dir.path().join("AGENTS.md"), "").unwrap();
+    assert!(!sandbox::missing_protected_names(dir.path()).contains(&"AGENTS.md"));
 }
