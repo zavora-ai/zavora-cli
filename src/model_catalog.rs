@@ -199,6 +199,8 @@ pub fn default_model(provider: Provider, role: ModelRole) -> &'static str {
         (Provider::Deepseek, ModelRole::Planner) => "deepseek-reasoner",
         (Provider::Deepseek, _) => "deepseek-chat",
         (Provider::Groq, _) => "llama-3.3-70b-versatile",
+        (Provider::Meta, _) => "muse-spark-1.3",
+        (Provider::Baseten, _) => "meta-models/muse-spark-open-1026",
         (Provider::Ollama, ModelRole::Planner) => "qwen2.5-coder",
         (Provider::Ollama, _) => "llama4",
         (Provider::Auto, role) => default_model(Provider::Openai, role),

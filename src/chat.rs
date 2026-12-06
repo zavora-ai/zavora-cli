@@ -335,6 +335,23 @@ pub fn model_picker_options(provider: Provider) -> Vec<ModelPickerOption> {
                 description: "coding-optimized local model",
             },
         ],
+        Provider::Meta => vec![
+            ModelPickerOption {
+                id: "muse-spark-1.3",
+                context_window: "1M",
+                description: "Meta Muse Spark, agentic default",
+            },
+            ModelPickerOption {
+                id: "muse-spark-1.2",
+                context_window: "1M",
+                description: "previous Spark",
+            },
+        ],
+        Provider::Baseten => vec![ModelPickerOption {
+            id: "meta-models/muse-spark-open-1026",
+            context_window: "1M",
+            description: "Muse Spark via Baseten (Agentrix default)",
+        }],
         Provider::Auto => Vec::new(),
     }
 }

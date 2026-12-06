@@ -129,6 +129,24 @@ fn load_skill_directory(path: &Path, standard_layout: bool) -> Result<Vec<SkillD
         .skills()
         .iter()
         .filter(|skill| {
+            // Never discover skills under trashed or hidden directories
+            // (`.claude/skills/.trash/...`, editor backups, VCS internals):
+            // deleted skills must stay deleted.
+            let buried = skill
+                .path
+                .strip_prefix(path)
+                .map(|relative| {
+                    relative.components().any(|component| {
+                        component
+                            .as_os_str()
+                            .to_str()
+                            .is_some_and(|name| name == ".trash" || name.starts_with('.'))
+                    })
+                })
+                .unwrap_or(false);
+            if buried {
+                return false;
+            }
             let file_name = skill.path.file_name().and_then(|name| name.to_str());
             if standard_layout {
                 file_name.is_some_and(|name| name.eq_ignore_ascii_case("SKILL.md"))
@@ -767,6 +785,33 @@ mod tests {
         let index = load_skills_from(temp.path(), None).expect("load skills");
         assert!(index.find_by_name("spreadsheet").is_some());
         assert!(index.find_by_name("agents").is_none());
+    }
+
+    #[test]
+    fn trashed_and_hidden_skills_stay_deleted() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        std::fs::create_dir(temp.path().join(".git")).expect("git marker");
+        write_skill(temp.path(), ".agents/skills", "kept", "Kept skill");
+        write_skill(
+            temp.path(),
+            ".claude/skills/.trash/abc",
+            "docs",
+            "Trashed docs skill",
+        );
+        write_skill(
+            temp.path(),
+            ".agents/skills/.hidden",
+            "buried",
+            "Hidden skill",
+        );
+
+        let index = load_skills_from(temp.path(), None).expect("load skills");
+        assert!(index.find_by_name("kept").is_some());
+        assert!(
+            index.find_by_name("docs").is_none(),
+            "a skill under .trash must never be discovered"
+        );
+        assert!(index.find_by_name("buried").is_none());
     }
 
     #[test]

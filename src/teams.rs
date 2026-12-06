@@ -84,6 +84,7 @@ impl TeamDefinition {
                 TeamArchitectureTemplate::Supervisor { .. } => "supervisor",
                 TeamArchitectureTemplate::Router { .. } => "router",
                 TeamArchitectureTemplate::Hierarchical { .. } => "hierarchical",
+                TeamArchitectureTemplate::PerceiveReasonVerify { .. } => "perceive-reason-verify",
             },
             Self::Workflow { spec, .. } => match spec {
                 WorkflowArchitectureTemplate::Sequential { .. } => "sequential",
@@ -140,7 +141,8 @@ fn architecture_name(spec: &TeamArchitectureTemplate) -> &str {
     match spec {
         TeamArchitectureTemplate::Supervisor { name, .. }
         | TeamArchitectureTemplate::Router { name, .. }
-        | TeamArchitectureTemplate::Hierarchical { name, .. } => name,
+        | TeamArchitectureTemplate::Hierarchical { name, .. }
+        | TeamArchitectureTemplate::PerceiveReasonVerify { name, .. } => name,
     }
 }
 

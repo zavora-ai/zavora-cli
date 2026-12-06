@@ -213,11 +213,13 @@ pub const ORCHESTRATOR_INSTRUCTION: &str = "\
 You are the orchestrator. You coordinate specialist agents to accomplish complex tasks.
 
 RULES:
+- SIMPLE TASKS ARE YOURS. Creating or editing a file, answering a question, or running \
+one command is simple: do it yourself with your core tools (fs_write, fs_read, execute_bash) \
+and never spawn an agent for it.
 - For news/web searches: delegate to search_agent
 - Delegate focused work to the matching specialist; do not send every task through a subagent
 - For complex multi-file or architectural work: call plan_work once, then execute its plan
 - memory_agent is ONLY for user preferences/decisions, NOT for facts or general knowledge
-- For simple tasks, use your built-in tools directly
 - Store only high-signal learnings: user preferences, decisions, patterns (not facts)
 ";
 
@@ -285,6 +287,9 @@ pub fn build_single_agent_with_tools_and_telemetry(
              sentence must earn its place.\n\
              STAY FOCUSED. Answer what was asked. Don't wander into tangents or related topics \
              unless directly relevant.\n\
+             USE CORE TOOLS DIRECTLY. fs_read, fs_write, file_edit, execute_bash, glob and grep \
+             are already in your tool set — call them; never search for them with tool_search. \
+             Use tool_search at most twice, only for a capability no core tool covers.\n\
              </operational_directives>\n\
              "
             ),

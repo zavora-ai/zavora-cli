@@ -35,19 +35,20 @@ rag = ["dep:adk-rag"]
 lsp = ["dep:lsp-types"]
 
 [dependencies]
-# Zavora's governed team plane uses the published ADK-Rust 2.1 APIs. Run
-# `make local-adk` only when developing ADK and Zavora together locally.
-adk-rust = { version = "2.1.0", features = ["standard", "openai", "anthropic", "deepseek", "groq", "ollama", "graph"] }
-adk-session = { version = "2.1.0", features = ["database"] }
-adk-skill = { version = "2.1.0" }
-adk-memory = { version = "2.1.0", features = ["sqlite-memory"] }
+# Zavora's governed team plane uses the ADK-Rust 3.0 APIs. ADK 3.0 is
+# not published to crates.io yet, so `make local-adk` (the sibling tree)
+# is required until it ships; the 3.0.0 pins then resolve unchanged.
+adk-rust = { version = "3.0.0", features = ["standard", "openai", "anthropic", "deepseek", "groq", "ollama", "muse", "graph"] }
+adk-session = { version = "3.0.0", features = ["database"] }
+adk-skill = { version = "3.0.0" }
+adk-memory = { version = "3.0.0", features = ["sqlite-memory"] }
 sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite"] }
-adk-telemetry = { version = "2.1.0", features = ["otlp"] }
-adk-guardrail = { version = "2.1.0" }
-adk-browser = { version = "2.1.0", optional = true }
-adk-sandbox = { version = "2.1.0", optional = true }
-adk-rag = { version = "2.1.0", optional = true }
-adk-tool = { version = "2.1.0", features = ["http-transport"] }
+adk-telemetry = { version = "3.0.0", features = ["otlp"] }
+adk-guardrail = { version = "3.0.0" }
+adk-browser = { version = "3.0.0", optional = true }
+adk-sandbox = { version = "3.0.0", optional = true }
+adk-rag = { version = "3.0.0", optional = true }
+adk-tool = { version = "3.0.0", features = ["http-transport"] }
 # First-party office MCP servers are linked into the default binary. They run
 # behind Zavora's ordinary MCP client boundary, so every provider sees the same
 # tools and the existing confirmation/policy layer remains authoritative.

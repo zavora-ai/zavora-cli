@@ -34,7 +34,16 @@ pub fn guardrail_mode_label(mode: GuardrailMode) -> &'static str {
 
 /// Check text for guardrail term matches using adk-guardrail ContentFilter.
 pub fn contains_guardrail_terms(text: &str, terms: &[String]) -> Vec<String> {
-    let filter = adk_guardrail::ContentFilter::blocked_keywords(terms.to_vec());
+    let Ok(filter) = adk_guardrail::ContentFilter::blocked_keywords(terms.to_vec()) else {
+        // An unbuildable filter matches nothing; the manual scan below the
+        // guardrail call still applies to Fail results only, so fail closed
+        // by scanning directly here.
+        return terms
+            .iter()
+            .filter(|t| text.to_ascii_lowercase().contains(&t.to_ascii_lowercase()))
+            .cloned()
+            .collect();
+    };
     let content = adk_rust::Content::new("user").with_text(text);
     // Run synchronously — ContentFilter::validate is CPU-only (regex)
     let rt = tokio::runtime::Handle::try_current();
