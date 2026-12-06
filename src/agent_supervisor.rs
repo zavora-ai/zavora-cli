@@ -760,9 +760,25 @@ pub async fn launch_worker(
         &std::env::current_dir()?,
         Path::new(&options.cfg.config_path),
     );
+    // The worker continues this process's work, so it inherits this process's
+    // folder trust: an explicit config file is passed as is; a trusted folder's
+    // project file is passed as the project layer, with --trust; an untrusted
+    // folder's file is not passed, and the worker skips it as this process did.
+    let explicit_config = crate::config::config_path_is_explicit();
+    let trusted = crate::governance::trust::current().is_some_and(|trust| {
+        matches!(
+            trust.state,
+            crate::governance::trust::TrustState::Trusted(_)
+        )
+    });
     let mut command = Command::new(executable);
     command
-        .args(worker_args(&config_path, &options.cfg.profile, &run.id))
+        .args(worker_args(
+            explicit_config.then_some(config_path.as_path()),
+            trusted,
+            &options.cfg.profile,
+            &run.id,
+        ))
         .current_dir(&run.workspace)
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout))
@@ -777,6 +793,9 @@ pub async fn launch_worker(
             format!("{:?}", options.cfg.worker_provider).to_ascii_lowercase(),
         )
         .env("ZAVORA_WORKER_MODEL", &options.cfg.worker_model);
+    if !explicit_config && trusted {
+        command.env(crate::config::PROJECT_CONFIG_ENV, &config_path);
+    }
     if options.always_approve {
         command.arg("--always-approve");
     }
@@ -923,10 +942,21 @@ fn git_root(workspace: &Path) -> Result<PathBuf> {
 }
 
 /// Arguments that start a detached worker for one run.
-fn worker_args(config_path: &Path, profile: &str, run_id: &str) -> Vec<std::ffi::OsString> {
-    [
-        "--config-path".into(),
-        config_path.as_os_str().to_os_string(),
+fn worker_args(
+    config_path: Option<&Path>,
+    trust: bool,
+    profile: &str,
+    run_id: &str,
+) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = Vec::new();
+    if let Some(config_path) = config_path {
+        args.push("--config-path".into());
+        args.push(config_path.as_os_str().to_os_string());
+    }
+    if trust {
+        args.push("--trust".into());
+    }
+    args.extend::<[std::ffi::OsString; 9]>([
         "--profile".into(),
         profile.into(),
         "--output-format".into(),
@@ -936,8 +966,8 @@ fn worker_args(config_path: &Path, profile: &str, run_id: &str) -> Vec<std::ffi:
         "worker".into(),
         "--run-id".into(),
         run_id.into(),
-    ]
-    .into()
+    ]);
+    args
 }
 
 /// True when `pid` is still this run's worker. A pid the operating system has
@@ -1112,12 +1142,24 @@ mod tests {
         use clap::Parser;
         let mut argv = vec![std::ffi::OsString::from("zavora-cli")];
         argv.extend(worker_args(
-            Path::new("/tmp/config.toml"),
+            Some(Path::new("/tmp/config.toml")),
+            true,
             "default",
             "ar-1",
         ));
         let parsed = crate::cli::Cli::try_parse_from(argv);
         assert!(parsed.is_ok(), "{:?}", parsed.err());
+        assert!(parsed.unwrap().trust);
+
+        // An untrusted parent passes neither a config file nor --trust.
+        let mut argv = vec![std::ffi::OsString::from("zavora-cli")];
+        argv.extend(worker_args(None, false, "default", "ar-1"));
+        assert!(
+            !argv
+                .iter()
+                .any(|arg| arg == "--config-path" || arg == "--trust")
+        );
+        assert!(crate::cli::Cli::try_parse_from(argv).is_ok());
     }
 
     #[tokio::test]

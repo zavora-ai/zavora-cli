@@ -13,6 +13,12 @@ The same rules apply to the worker, the built-in specialists, configured
 subagents, teams, Ralph and `mcp serve`, because they all run on the same
 sealed surface and the same run configuration.
 
+Which rules exist depends on [folder trust](FOLDER_TRUST.md): a project's
+`.zavora/config.toml` contributes only in a trusted folder, and there it can add
+`always_deny`, `always_ask` and `require_confirm_tool` entries but not
+`always_allow` or `approve_tool`, and it cannot loosen `tool_confirmation_mode`.
+Approvals come from your own configuration and the command line.
+
 ## Evaluation order
 
 | Step | Where | Check | Result |

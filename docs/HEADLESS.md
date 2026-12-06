@@ -4,6 +4,21 @@ Zavora exposes a versioned automation contract for one-shot prompts, workflows,
 release plans, named agents, and Ralph development runs. Human-readable text
 remains the default.
 
+## Folder trust in automation
+
+Automation never asks whether to trust a folder. A folder without a recorded
+trust decision is untrusted: its `.zavora/config.toml`, agents, hooks, skills,
+plugins, MCP servers, instruction files and teams are skipped, and one line on
+stderr says so (stdout is unchanged). Trust it for the run with `--trust` or
+`ZAVORA_TRUST_WORKSPACE=1`, record it once with `zavora-cli trust grant`, or list
+CI checkout paths in `trusted_folders` in `~/.zavora/config.toml`. See
+[`FOLDER_TRUST.md`](FOLDER_TRUST.md).
+
+```bash
+ZAVORA_TRUST_WORKSPACE=1 zavora-cli -o json ask "Summarise the open TODOs"
+zavora-cli --trust ask "Review the diff"
+```
+
 ## Commands
 
 ```bash

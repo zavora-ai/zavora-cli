@@ -82,6 +82,11 @@ Tool confirmation behavior:
 - Headless commands, `server serve`, and `mcp serve` never ask; an unapproved MCP call is refused with an error naming the tool.
 - See [`PERMISSIONS.md`](PERMISSIONS.md) for the full order.
 
+Folder trust:
+- MCP servers from a project's `.zavora/config.toml` or its plugins start only in a [trusted folder](FOLDER_TRUST.md); `zavora-cli trust show` lists them first. A change to a server's command, arguments, environment, endpoint or enabled state asks for trust again.
+- A trusted project's server keeps its definition but not `auth_bearer_env` or `oauth`, and cannot replace one of your own servers by reusing its name.
+- `mcp add`, `mcp remove`, `mcp enable` and `mcp disable` write to the project's `.zavora/config.toml` in a folder you trusted, and to `~/.zavora/config.toml` otherwise.
+
 If MCP discovery fails during runtime initialization:
 - that server is skipped.
 - the run reports the unreachable server (`/mcp` in chat; a warning for workflows and Ralph).

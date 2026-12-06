@@ -27,7 +27,7 @@ bundled-artifacts = [
 ]
 checkpoints = []
 web-fetch = ["dep:reqwest", "dep:htmd"]
-oauth = ["dep:reqwest", "dep:sha2", "dep:rand", "dep:base64", "dep:open", "dep:url"]
+oauth = ["dep:reqwest", "dep:rand", "dep:base64", "dep:open", "dep:url"]
 browser = ["dep:adk-browser"]
 sandbox = ["dep:adk-sandbox"]
 rag = ["dep:adk-rag"]
@@ -70,7 +70,9 @@ lsp-types = { version = "0.97", optional = true }
 reqwest = { version = "0.12", features = ["rustls-tls"], optional = true }
 htmd = { version = "0.1", optional = true }
 keyring = "3"
-sha2 = { version = "0.10", optional = true }
+# Folder trust fingerprints project hooks and MCP server definitions (and the
+# oauth feature hashes PKCE verifiers).
+sha2 = "0.10"
 rand = { version = "0.9", optional = true }
 base64 = { version = "0.22", optional = true }
 open = { version = "5", optional = true }

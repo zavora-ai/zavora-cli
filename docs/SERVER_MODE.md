@@ -9,7 +9,7 @@ cargo run -- server serve --host 127.0.0.1 --port 8787
 ```
 
 - Default bind: `127.0.0.1:8787`. `--host` takes an IP address, not a hostname.
-- Active profile/runtime config still applies (provider, model, retrieval, guardrails, sessions, tool approvals).
+- Active profile/runtime config still applies (provider, model, retrieval, guardrails, sessions, tool approvals). The server never asks about folder trust: in an untrusted folder it starts without the project's configuration and says so on stderr; start it with `--trust` or run `zavora-cli trust grant` first ([`FOLDER_TRUST.md`](FOLDER_TRUST.md)).
 - A non-loopback bind is refused unless `ZAVORA_SERVER_AUTH_TOKEN` is set. With a token, `/v1/ask`, `/v1/interrupt`, `/v1/admin/freeze`, `/v1/admin/unfreeze`, and `/v1/a2a/ping` require `Authorization: Bearer <token>`; `/healthz` stays open and adds the app name and profile only for an authenticated caller.
 - The server never waits for a tool approval: a call that needs one is refused, and the refusal reaches the caller in the answer. Approve tools when starting the server, for example `zavora-cli --approve-tool fs_write server serve`. See [`PERMISSIONS.md`](PERMISSIONS.md).
 

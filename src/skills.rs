@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use adk_skill::{SkillDocument, SkillIndex};
@@ -10,8 +10,9 @@ use crate::cli::ExtensionScope;
 mod instructions;
 
 pub use instructions::{
-    ResolvedInstructions, format_instructions_markdown, resolve_agents_instructions_from,
-    resolve_instructions_from, resolve_workspace_instructions,
+    ResolvedInstructions, format_instructions_markdown, project_instruction_files,
+    resolve_agents_instructions_from, resolve_instructions_from, resolve_instructions_scoped,
+    resolve_workspace_instructions,
 };
 
 const PROJECT_SKILL_DIRS: &[&str] = &[
@@ -170,6 +171,36 @@ fn load_skill_directory(path: &Path, standard_layout: bool) -> Result<Vec<SkillD
 }
 
 pub fn load_skills_from(cwd: &Path, home: Option<&Path>) -> Result<SkillIndex> {
+    load_skills_scoped(cwd, home, true)
+}
+
+/// Names of the project's own skills (from the project root down to `cwd`),
+/// for the folder-trust summary.
+pub fn project_skill_names(cwd: &Path) -> Vec<String> {
+    let Ok(cwd) = cwd.canonicalize() else {
+        return Vec::new();
+    };
+    let root = project_root(&cwd);
+    let mut names = BTreeSet::new();
+    for directory in directory_chain(&root, &cwd) {
+        for relative in PROJECT_SKILL_DIRS {
+            if let Ok(skills) =
+                load_skill_directory(&directory.join(relative), *relative != ".skills")
+            {
+                names.extend(skills.into_iter().map(|skill| skill.name));
+            }
+        }
+    }
+    names.into_iter().collect()
+}
+
+/// Skills for `cwd`: the user's own always, project skill directories only
+/// when `include_project` (the folder is trusted).
+pub fn load_skills_scoped(
+    cwd: &Path,
+    home: Option<&Path>,
+    include_project: bool,
+) -> Result<SkillIndex> {
     let cwd = cwd
         .canonicalize()
         .with_context(|| format!("failed to resolve workspace '{}'", cwd.display()))?;
@@ -186,7 +217,12 @@ pub fn load_skills_from(cwd: &Path, home: Option<&Path>) -> Result<SkillIndex> {
             }
         }
     }
-    for directory in directory_chain(&root, &cwd) {
+    let project_directories = if include_project {
+        directory_chain(&root, &cwd)
+    } else {
+        Vec::new()
+    };
+    for directory in project_directories {
         for relative in PROJECT_SKILL_DIRS {
             for skill in load_skill_directory(&directory.join(relative), *relative != ".skills")? {
                 by_name.insert(skill.name.clone(), skill);
@@ -206,11 +242,15 @@ pub fn load_workspace_skills() -> Result<SkillIndex> {
         }
     }
     by_name.extend(
-        load_skills_from(&cwd, home_dir().as_deref())?
-            .skills()
-            .iter()
-            .cloned()
-            .map(|skill| (skill.name.clone(), skill)),
+        load_skills_scoped(
+            &cwd,
+            home_dir().as_deref(),
+            crate::governance::trust::project_inputs_allowed(),
+        )?
+        .skills()
+        .iter()
+        .cloned()
+        .map(|skill| (skill.name.clone(), skill)),
     );
 
     let records = all_skill_records()?;
@@ -468,7 +508,12 @@ fn save_skill_state(path: &Path, state: &SkillState) -> Result<()> {
 
 fn all_skill_records() -> Result<Vec<ManagedSkillRecord>> {
     let mut records = Vec::new();
-    for scope in [ExtensionScope::User, ExtensionScope::Workspace] {
+    let scopes = if crate::governance::trust::project_inputs_allowed() {
+        vec![ExtensionScope::User, ExtensionScope::Workspace]
+    } else {
+        vec![ExtensionScope::User]
+    };
+    for scope in scopes {
         let (state_path, _) = skill_paths(scope)?;
         records.extend(load_skill_state(&state_path)?.skills);
     }

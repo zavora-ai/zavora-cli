@@ -55,6 +55,7 @@ pub(crate) enum InteractiveCommandKind {
     Agent,
     Freeze,
     Unfreeze,
+    Trust,
     Memory,
     Time,
     Exit,
@@ -227,6 +228,7 @@ define_interactive_commands! {
     shared(Agent, "agent", [], "/agent", "Enable trusted agent mode after confirmation", "Safety", "");
     shared(Freeze, "freeze", [], "/freeze [reason]", "Kill switch: stop every tool and model call in this process", "Safety", "");
     shared(Unfreeze, "unfreeze", [], "/unfreeze", "Lift the kill switch", "Safety", "");
+    shared(Trust, "trust", [], "/trust [grant|revoke]", "Show this folder's trust and what its project configuration would activate", "Safety", "");
     shared(Memory, "memory", [], "/memory <recall|remember|forget> <text>", "Use the durable memory service", "Utilities", "");
     shared(Time, "time", [], "/time [relative expression]", "Show or resolve date and time", "Utilities", "");
     shared(Exit, "exit", [], "/exit", "Close the workspace", "Workspace", "");

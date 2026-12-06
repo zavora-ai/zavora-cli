@@ -506,6 +506,32 @@ pub enum PluginCommands {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum TrustCommands {
+    #[command(about = "Show whether this folder is trusted and what it would activate")]
+    Show {
+        /// Project folder (default: the working directory).
+        path: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    #[command(about = "Trust a folder: its project configuration loads from now on")]
+    Grant {
+        /// Project folder (default: the working directory).
+        path: Option<PathBuf>,
+    },
+    #[command(about = "Forget a folder's trust decision; it is untrusted until trusted again")]
+    Revoke {
+        /// Project folder (default: the working directory).
+        path: Option<PathBuf>,
+    },
+    #[command(about = "List every folder with a recorded trust decision")]
+    List {
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum InstructionCommands {
     #[command(about = "List active and deferred project instruction sources")]
     List {
@@ -601,6 +627,9 @@ const CLI_EXAMPLES: &str = "Examples:\n\
   zavora-cli mcp protocol --json\n\
   zavora-cli --tool-confirmation-mode always --approve-tool release_template ask \"Draft release checklist\"\n\
   zavora-cli --guardrail-input-mode observe --guardrail-output-mode redact ask \"Review this draft\"\n\
+  zavora-cli trust show\n\
+  zavora-cli trust grant\n\
+  zavora-cli --trust ask \"Review the diff\"\n\
   zavora-cli server serve --host 127.0.0.1 --port 8787\n\
   zavora-cli server a2a-smoke\n\
   zavora-cli telemetry report --limit 2000\n\
@@ -610,6 +639,9 @@ Switching behavior:\n\
   - Use --agent <name> to select a named agent profile for this invocation.\n\
   - Use --worker-provider/--worker-model and --planner-provider/--planner-model per invocation.\n\
   - In chat, use /help for command discovery and /capabilities, /mcps, /skills, /plugins, /agents, /teams, /inspect, /doctor.\n\
+  - A folder's own configuration (.zavora/config.toml, agents, hooks, skills, plugins, MCP servers,\n\
+    AGENTS.md and similar) loads only once the folder is trusted: `zavora-cli trust grant`, the\n\
+    first interactive start's prompt, or --trust / ZAVORA_TRUST_WORKSPACE=1 for one run.\n\
   - In chat, /freeze [reason] stops every tool and model call in the process until /unfreeze;\n\
     `server serve` offers POST /v1/admin/freeze and /v1/admin/unfreeze.";
 
@@ -651,6 +683,13 @@ pub struct Cli {
     #[arg(long, global = true, alias = "yolo")]
     pub always_approve: bool,
 
+    /// Trust this folder for this run only, so its project configuration
+    /// (`.zavora/config.toml`, agents, hooks, skills, plugins, MCP servers,
+    /// instruction files, teams) loads without a recorded decision. For CI.
+    /// Same as `ZAVORA_TRUST_WORKSPACE=1`.
+    #[arg(long, global = true)]
+    pub trust: bool,
+
     /// Legacy worker provider; `--worker-provider` takes precedence. `auto` follows
     /// the credentials that are set (Anthropic first).
     #[arg(long, env = "ZAVORA_PROVIDER", value_enum, default_value_t = Provider::Auto)]
@@ -688,7 +727,9 @@ pub struct Cli {
     #[arg(long, env = "ZAVORA_PROFILE", default_value = "default")]
     pub profile: String,
 
-    /// Profile configuration file.
+    /// Profile configuration file. Without it, `~/.zavora/config.toml` is used,
+    /// with the project's `.zavora/config.toml` merged over it when the folder is
+    /// trusted (tighten-only). A file named here is used whole.
     #[arg(long, env = "ZAVORA_CONFIG", default_value = ".zavora/config.toml")]
     pub config_path: String,
 
@@ -879,6 +920,13 @@ pub enum Commands {
         #[command(subcommand)]
         command: PluginCommands,
     },
+    #[command(
+        about = "Show, grant, revoke, or list folder trust (project configuration loads only in trusted folders)"
+    )]
+    Trust {
+        #[command(subcommand)]
+        command: TrustCommands,
+    },
     #[command(about = "Inspect AGENTS.md, GEMINI.md, and CLAUDE.md context")]
     Instructions {
         #[command(subcommand)]
@@ -944,6 +992,12 @@ pub fn command_label(command: &Commands) -> String {
         Commands::ReleasePlan { .. } => "release-plan".to_string(),
         Commands::Doctor => "doctor".to_string(),
         Commands::Migrate => "migrate".to_string(),
+        Commands::Trust { command } => match command {
+            TrustCommands::Show { .. } => "trust.show".to_string(),
+            TrustCommands::Grant { .. } => "trust.grant".to_string(),
+            TrustCommands::Revoke { .. } => "trust.revoke".to_string(),
+            TrustCommands::List { .. } => "trust.list".to_string(),
+        },
         Commands::Profiles { command } => match command {
             ProfileCommands::List => "profiles.list".to_string(),
             ProfileCommands::Show => "profiles.show".to_string(),

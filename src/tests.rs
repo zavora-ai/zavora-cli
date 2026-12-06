@@ -104,6 +104,7 @@ fn test_cli(config_path: &str, profile: &str) -> Cli {
         stdin: false,
         no_stdin: false,
         always_approve: false,
+        trust: false,
         provider: Provider::Auto,
         model: None,
         worker_provider: None,

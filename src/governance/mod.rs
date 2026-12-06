@@ -14,6 +14,7 @@
 
 pub mod approvals;
 pub mod rules;
+pub mod trust;
 
 use std::sync::{Arc, LazyLock};
 

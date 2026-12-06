@@ -27,7 +27,7 @@ The same surface is available in classic chat and the TUI through `/teams`. `/te
 
 ## Portable definitions
 
-Workspace definitions live in `.agents/teams/` or `.zavora/teams/`. User definitions live in `~/.config/zavora/teams/`. Workspace definitions override user definitions and built-ins by team name. YAML, JSON, and TOML are supported. `zavora-cli teams schema` prints the complete JSON Schema.
+Workspace definitions live in `.agents/teams/` or `.zavora/teams/`. User definitions live in `~/.config/zavora/teams/`. Workspace definitions override user definitions and built-ins by team name, and load only in a [trusted folder](FOLDER_TRUST.md). YAML, JSON, and TOML are supported. `zavora-cli teams schema` prints the complete JSON Schema.
 
 This example uses ADK's `TeamSpec` directly; the fields under `spec` are not a Zavora reimplementation:
 
