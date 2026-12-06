@@ -1,5 +1,10 @@
 # ADK-Rust Target Architecture and Adoption Sequence
 
+> **Note:** This is a dated planning record. It describes the project as it stood
+> when it was written, not the current binary. [`CLI_CAPABILITY_MATRIX.md`](CLI_CAPABILITY_MATRIX.md)
+> is the current assessment and [`REFERENCE.md`](REFERENCE.md) the current command
+> surface.
+
 Date: 2026-02-14
 
 ## Objective

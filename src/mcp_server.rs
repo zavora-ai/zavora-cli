@@ -7,17 +7,74 @@ use rmcp::model::{
 use rmcp::{ErrorData as McpError, ServerHandler, ServiceExt, transport::stdio};
 use serde_json::Value;
 
+use crate::tool_policy::{PermissionDecision, PermissionRules};
 use crate::tools::build_builtin_tools;
+use crate::tools::confirming::{
+    policy_content, scrub_model_supplied_safety_args, strip_wrapper_safety_args,
+};
+
+/// Approval for `mcp serve`, decided only by the server's own configuration.
+///
+/// The MCP client supplies tool arguments, so an `approved` or
+/// `allow_dangerous` argument from it is discarded. A call that changes
+/// anything runs only when the server was started with `--always-approve`, or
+/// with `--approve-tool`, `approve_tool` or `permission_rules.always_allow`
+/// naming it; `permission_rules.always_deny` refuses it whatever else applies.
+#[derive(Clone, Default)]
+pub struct McpServePolicy {
+    always_approve: bool,
+    rules: PermissionRules,
+}
+
+impl McpServePolicy {
+    pub fn from_config(cfg: &crate::config::RuntimeConfig, always_approve: bool) -> Self {
+        Self {
+            always_approve,
+            rules: crate::tool_surface::effective_permission_rules(cfg),
+        }
+    }
+
+    /// The arguments a call runs with, or the reason it is refused.
+    fn authorize(&self, tool: &dyn adk_rust::Tool, args: Value) -> Result<Value, String> {
+        let name = tool.name();
+        let mut args = scrub_model_supplied_safety_args(args);
+        let content = policy_content(name, &args);
+        if let Some(pattern) = self.rules.denying_pattern(name, content.as_deref()) {
+            return Err(format!(
+                "Tool '{name}' denied by permission rule '{}'",
+                pattern.0
+            ));
+        }
+        let approved = self.always_approve
+            || self.rules.evaluate(name, content.as_deref()) == PermissionDecision::Allow;
+        // The shell keeps its own gate: without approval it runs only commands
+        // that need none, and dangerous patterns stay refused because
+        // `allow_dangerous` can never be set over MCP.
+        if !approved && !tool.is_read_only() && name != crate::tools::EXECUTE_BASH_TOOL_NAME {
+            return Err(format!(
+                "Tool '{name}' changes state and this server was not started with approval for \
+                 it; start it with `zavora-cli --approve-tool {name} mcp serve` or \
+                 `--always-approve`"
+            ));
+        }
+        if approved && let Some(object) = args.as_object_mut() {
+            object.insert("approved".to_string(), Value::Bool(true));
+        }
+        Ok(strip_wrapper_safety_args(name, args))
+    }
+}
 
 /// MCP server that exposes zavora-cli's built-in tools over stdio.
 pub struct ZavoraMcpServer {
     tools: Vec<Arc<dyn adk_rust::Tool>>,
+    policy: McpServePolicy,
 }
 
 impl ZavoraMcpServer {
-    pub fn new() -> Self {
+    pub fn new(policy: McpServePolicy) -> Self {
         Self {
             tools: build_builtin_tools(),
+            policy,
         }
     }
 
@@ -39,7 +96,7 @@ impl ZavoraMcpServer {
 
 impl Default for ZavoraMcpServer {
     fn default() -> Self {
-        Self::new()
+        Self::new(McpServePolicy::default())
     }
 }
 
@@ -86,6 +143,12 @@ impl ServerHandler for ZavoraMcpServer {
                     McpError::invalid_params(format!("tool '{}' not found", tool_name), None)
                 })?;
 
+            let args = match self.policy.authorize(tool.as_ref(), args) {
+                Ok(args) => args,
+                Err(reason) => {
+                    return Ok(CallToolResult::error(vec![ContentBlock::text(reason)]).into());
+                }
+            };
             let ctx: Arc<dyn adk_rust::ToolContext> =
                 Arc::new(adk_tool::SimpleToolContext::new("mcp-server"));
 
@@ -96,11 +159,21 @@ impl ServerHandler for ZavoraMcpServer {
                     } else {
                         serde_json::to_string_pretty(&result).unwrap_or_default()
                     };
+                    // Built-in tools report failure in their JSON rather than as
+                    // `Err`; MCP clients read `isError`, so translate it.
+                    let failed = result.get("error").is_some()
+                        || result.get("status").and_then(Value::as_str) == Some("error");
                     // rmcp 3 lets call_tool answer with a completed result, a
                     // request for client input, or a task handle. These tools
                     // always run to completion here, so the result converts
                     // straight into the completed variant.
-                    Ok(CallToolResult::success(vec![ContentBlock::text(text)]).into())
+                    let content = vec![ContentBlock::text(text)];
+                    Ok(if failed {
+                        CallToolResult::error(content)
+                    } else {
+                        CallToolResult::success(content)
+                    }
+                    .into())
                 }
                 Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(e.to_string())]).into()),
             }
@@ -109,12 +182,75 @@ impl ServerHandler for ZavoraMcpServer {
 }
 
 /// Run the MCP server on stdio.
-pub async fn run_mcp_server() -> anyhow::Result<()> {
-    let server = ZavoraMcpServer::new();
+pub async fn run_mcp_server(policy: McpServePolicy) -> anyhow::Result<()> {
+    let server = ZavoraMcpServer::new(policy);
     let service = server
         .serve(stdio())
         .await
         .map_err(|e| anyhow::anyhow!("MCP server error: {:?}", e))?;
     service.waiting().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn tool(name: &str) -> Arc<dyn adk_rust::Tool> {
+        build_builtin_tools()
+            .into_iter()
+            .find(|tool| tool.name() == name)
+            .expect("built-in tool")
+    }
+
+    /// D-M8: approval never comes from the client's arguments.
+    #[test]
+    fn client_supplied_approval_is_discarded() {
+        let policy = McpServePolicy::default();
+        let args = policy
+            .authorize(
+                tool("execute_bash").as_ref(),
+                json!({"command": "rm -rf ./x", "approved": true, "allow_dangerous": true}),
+            )
+            .expect("the shell keeps its own gate");
+        assert_eq!(args, json!({"command": "rm -rf ./x"}));
+
+        let refused = policy
+            .authorize(
+                tool("fs_write").as_ref(),
+                json!({"path": "x", "content": "y", "approved": true}),
+            )
+            .expect_err("an unapproved write is refused");
+        assert!(refused.contains("--approve-tool fs_write"), "{refused}");
+    }
+
+    /// D-M8: server-side configuration approves; deny still wins over it.
+    #[test]
+    fn server_configuration_approves_and_deny_wins() {
+        let approved = McpServePolicy {
+            always_approve: true,
+            rules: PermissionRules::default(),
+        };
+        let args = approved
+            .authorize(
+                tool("execute_bash").as_ref(),
+                json!({"command": "touch x", "allow_dangerous": true}),
+            )
+            .expect("approved by the server");
+        assert_eq!(args, json!({"command": "touch x", "approved": true}));
+
+        let denied = McpServePolicy {
+            always_approve: true,
+            rules: PermissionRules {
+                always_deny: vec![crate::tool_policy::ToolPattern("execute_bash:rm *".into())],
+                ..PermissionRules::default()
+            },
+        };
+        assert!(
+            denied
+                .authorize(tool("execute_bash").as_ref(), json!({"command": "rm -r x"}))
+                .is_err()
+        );
+    }
 }

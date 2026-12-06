@@ -8,31 +8,43 @@ MCP servers are configured per profile in `.zavora/config.toml`.
 
 ```toml
 [profiles.default]
-provider = "openai"
-model = "gpt-4o-mini"
+tool_confirmation_mode = "mcp-only"
 
+# A stdio server Zavora starts itself.
+[[profiles.default.mcp_servers]]
+name = "project-tools"
+command = "path/to/server"
+args = ["--stdio"]
+env = { PROJECT_ROOT = "." }
+tool_allowlist = ["search", "read_page"]
+tool_aliases = { "mcp:project-tools:read_page" = "read_docs_page" }
+
+# A Streamable HTTP server.
 [[profiles.default.mcp_servers]]
 name = "ops-tools"
 endpoint = "https://mcp.example.com/ops"
 enabled = true
 timeout_secs = 15
 auth_bearer_env = "OPS_MCP_TOKEN"
-tool_allowlist = ["search_incidents", "get_runbook"]
 ```
 
-Fields:
-- `name` (required): unique logical server name within a profile.
-- `endpoint` (required): MCP HTTP endpoint.
-- `enabled` (optional, default `true`): whether server participates in discovery/runtime registration.
-- `timeout_secs` (optional, default `15`): connection/discovery timeout.
-- `auth_bearer_env` (optional): environment variable name that stores bearer token.
-- `tool_allowlist` (optional): if set, only listed tool names are exposed.
-- `tool_confirmation_mode` (profile-level, optional): `never`, `mcp-only` (default), or `always`.
-- `require_confirm_tool` (profile-level, optional): extra tool names that require confirmation.
-- `approve_tool` (profile-level, optional): required tools that are auto-approved.
-- `tool_timeout_secs` (profile-level, optional): timeout used for single-agent tool execution.
-- `tool_retry_attempts` (profile-level, optional): retry attempts for MCP reconnect/retry behavior.
-- `tool_retry_delay_ms` (profile-level, optional): delay between MCP retries.
+Server fields:
+- `name` (required): unique server name within a profile. Discovered tools are named `mcp:<name>:<tool>`.
+- `command`, `args`, `env`: start a stdio server. When `command` is set, the server uses stdio.
+- `endpoint`: Streamable HTTP endpoint, used when `command` is absent.
+- `enabled` (optional, default `true`): whether the server participates in discovery.
+- `timeout_secs` (optional, default `15`): handshake and discovery timeout.
+- `auth_bearer_env` (optional): environment variable that holds an HTTP bearer token.
+- `tool_allowlist` (optional): server tool names to expose, as the server reports them (`search`, not `mcp:project-tools:search`).
+- `tool_aliases` (optional): rename tools. Keys are the full `mcp:<name>:<tool>` name; values are the new name. `mcp discover` shows the original names.
+- `oauth` (optional, build feature `oauth`): OAuth 2.0 settings used by `zavora-cli mcp auth`.
+
+Profile-level settings that apply to MCP tools:
+- `tool_confirmation_mode`: `mcp-only` (default), `always`, or `never`. MCP tools ask before running in every mode.
+- `approve_tool`: tool name patterns that run without asking, such as `mcp:ops-tools:search` or `mcp:ops-tools:*`.
+- `require_confirm_tool`: tool name patterns that always ask.
+- `permission_rules.always_deny`: patterns refused whatever else is approved.
+- `tool_timeout_secs`, `tool_retry_attempts`, `tool_retry_delay_ms`: tool timeout and MCP retry policy.
 
 ## Commands
 
@@ -56,27 +68,36 @@ zavora-cli --profile default mcp discover --server ops-tools
 
 ## Runtime Registration Flow
 
-Tool registration for runtime execution:
-1. Build built-in function tools (`current_unix_time`, `release_template`).
-2. Discover tools from enabled MCP servers.
-3. Merge both sets into one runtime toolset.
-4. Attach runtime toolset to single-agent execution paths.
-5. Resolve tool confirmation policy and per-tool approve/deny decisions.
+1. Build the built-in tools (file, search, shell, GitHub, todo, time, memory, capability, and durable-agent tools).
+2. Discover tools from enabled MCP servers, applying `tool_allowlist` and then `tool_aliases`.
+3. Seal one tool surface: classify every tool, drop tools the agent's `deny_tools` or the profile's `always_deny` names, and wrap each tool in the approval policy.
+4. Declare the whole surface to the model on every turn, with `tool_search` when it holds more than 15 tools.
 
-Current integration points:
-- `ask`
-- `chat` (including `/provider` and `/model` runner rebuilds)
-- `workflow single`
+Every model-running command (`ask`, `chat`, `workflow`, `release-plan`, agents, teams, Ralph, and `server serve`) uses this surface, and `chat` reconnects MCP servers between turns after a capability is enabled.
 
 Tool confirmation behavior:
-- default mode is `mcp-only`, so MCP tools require confirmation.
-- required tools without explicit approval are denied.
-- explicit approvals can be configured in profile (`approve_tool`) or CLI (`--approve-tool`).
+- MCP tools are treated as network egress and ask before running in every confirmation mode.
+- An approval naming the tool (`--approve-tool mcp:ops-tools:search`, profile `approve_tool`, or `permission_rules.always_allow`) lets it run without asking; `--always-approve` approves every tool, including MCP tools.
+- Headless commands, `server serve`, and `mcp serve` never ask; an unapproved MCP call is refused with an error naming the tool.
+- See [`PERMISSIONS.md`](PERMISSIONS.md) for the full order.
 
 If MCP discovery fails during runtime initialization:
 - that server is skipped.
-- warning is logged.
+- the run reports the unreachable server (`/mcp` in chat; a warning for workflows and Ralph).
 - CLI continues with available tools.
+
+## Server mode (`mcp serve`)
+
+`zavora-cli mcp serve` exposes the built-in tools to an MCP client over stdio.
+Approval comes only from how the server was started: `approved` and
+`allow_dangerous` arguments from the client are discarded, and a call that
+changes anything runs only with `--always-approve`, `--approve-tool NAME`, or a
+profile approval. Shell commands that need no approval and read-only tools
+always run; `always_deny` refuses calls whatever else applies.
+
+```bash
+zavora-cli --approve-tool fs_write --approve-tool file_edit mcp serve
+```
 
 ## Failure Handling
 
@@ -88,5 +109,5 @@ Failure cases covered:
 
 Error classification:
 - MCP failures are categorized as `TOOLING` by CLI taxonomy.
-- hints direct operators to check tool config and rerun with `RUST_LOG=info`.
+- hints direct operators to check tool config and rerun with `RUST_LOG=info`; logs go to stderr.
 - tool lifecycle emits structured telemetry logs (`requested`, `succeeded`, `failed`).

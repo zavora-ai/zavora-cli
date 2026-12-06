@@ -170,11 +170,12 @@ pub fn buffered_output_required(mode: GuardrailMode) -> bool {
 }
 
 pub fn enforce_prompt_limit(prompt: &str, max_chars: usize) -> Result<()> {
-    if max_chars > 0 && prompt.len() > max_chars {
+    let chars = prompt.chars().count();
+    if max_chars > 0 && chars > max_chars {
         return Err(anyhow::anyhow!(
-            "prompt exceeds maximum length ({} chars > {} limit)",
-            prompt.len(),
-            max_chars
+            "prompt exceeds maximum length ({chars} chars > {max_chars} limit); raise it with \
+             --max-prompt-chars, ZAVORA_MAX_PROMPT_CHARS, or max_prompt_chars in the profile \
+             (0 removes the limit)"
         ));
     }
     Ok(())

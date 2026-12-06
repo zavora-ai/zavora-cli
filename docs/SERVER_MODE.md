@@ -8,8 +8,10 @@
 cargo run -- server serve --host 127.0.0.1 --port 8787
 ```
 
-- Default bind: `127.0.0.1:8787`
-- Active profile/runtime config still applies (provider, model, retrieval, guardrails, sessions).
+- Default bind: `127.0.0.1:8787`. `--host` takes an IP address, not a hostname.
+- Active profile/runtime config still applies (provider, model, retrieval, guardrails, sessions, tool approvals).
+- A non-loopback bind is refused unless `ZAVORA_SERVER_AUTH_TOKEN` is set. With a token, `/v1/ask`, `/v1/interrupt`, and `/v1/a2a/ping` require `Authorization: Bearer <token>`; `/healthz` stays open and adds the app name and profile only for an authenticated caller.
+- The server never waits for a tool approval: a call that needs one is refused, and the refusal reaches the caller in the answer. Approve tools when starting the server, for example `zavora-cli --approve-tool fs_write server serve`. See [`PERMISSIONS.md`](PERMISSIONS.md).
 
 ## Endpoints
 
@@ -34,12 +36,23 @@ Response:
 ```json
 {
   "answer": "...",
-  "provider": "openai",
-  "model": "gpt-4o-mini",
+  "provider": "anthropic",
+  "model": "claude-sonnet-5-5",
   "session_id": "...",
   "user_id": "..."
 }
 ```
+
+### `POST /v1/interrupt`
+
+Request:
+
+```json
+{ "session_id": "default-session" }
+```
+
+Response: `{ "interrupted": true, "session_id": "..." }`. Stops the running turn
+of that session.
 
 ### `POST /v1/a2a/ping`
 

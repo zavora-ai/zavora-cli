@@ -117,7 +117,7 @@ pub fn run_agents_show(
     println!(
         "Allow tools: {}",
         if let Some(category) = crate::agents::capability::specialist_category(&agent.name) {
-            format!("<category-routed {}>", category.label())
+            format!("<core tools + {} tools>", category.label())
         } else if agent.config.allow_tools.is_empty() {
             "<all parent-permitted>".to_string()
         } else {
@@ -185,7 +185,7 @@ fn display_list(values: &[String], empty: &str) -> String {
 
 fn agent_json(agent: &ResolvedAgent) -> serde_json::Value {
     let tool_scope = crate::agents::capability::specialist_category(&agent.name)
-        .map(|category| format!("category-routed:{}", category.label()))
+        .map(|category| format!("core+category:{}", category.label()))
         .unwrap_or_else(|| {
             if agent.config.allow_tools.is_empty() {
                 "all-parent-permitted".to_string()

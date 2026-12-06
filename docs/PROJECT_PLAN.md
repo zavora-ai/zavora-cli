@@ -1,5 +1,10 @@
 # Zavora CLI Project Plan
 
+> **Note:** This is a dated planning record. It describes the project as it stood
+> when it was written, not the current binary. [`CLI_CAPABILITY_MATRIX.md`](CLI_CAPABILITY_MATRIX.md)
+> is the current assessment and [`REFERENCE.md`](REFERENCE.md) the current command
+> surface.
+
 This plan combines the initial release-train roadmap with an end-to-end ADK-Rust capability adoption path.
 
 ## Planning Assumptions

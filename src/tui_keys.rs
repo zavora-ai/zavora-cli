@@ -647,7 +647,7 @@ fn default_actions(_terminal: TerminalKind) -> Vec<ActionDef> {
         },
         ActionDef {
             id: ActionId::ClearConversation,
-            description: "Clear the conversation",
+            description: "Repaint the screen; press again within two seconds to clear the conversation",
             default_key: KeyShortcut::ctrl(KeyCode::Char('l')),
             alt_keys: Vec::new(),
             category: Category::Session,

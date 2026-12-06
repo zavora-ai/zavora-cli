@@ -265,3 +265,79 @@ fn tool_failure_extractor_handles_common_error_shapes() {
     );
     assert_eq!(extract_tool_failure_message(&json!({"ok": true})), None);
 }
+
+/// Records the tool names declared on every request it receives.
+struct ToolRecordingLlm {
+    seen: Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+}
+
+#[async_trait]
+impl Llm for ToolRecordingLlm {
+    fn name(&self) -> &str {
+        "tool-recorder"
+    }
+
+    async fn generate_content(
+        &self,
+        req: adk_rust::LlmRequest,
+        _stream: bool,
+    ) -> adk_rust::Result<adk_rust::LlmResponseStream> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push(req.tools.keys().map(ToString::to_string).collect());
+        let response = LlmResponse::new(Content::new("model").with_text("done"));
+        Ok(Box::pin(adk_rust::futures::stream::once(async move {
+            Ok(response)
+        })))
+    }
+}
+
+/// D-B1: the request's wording must not decide which tools the worker gets.
+/// "Fix the failing test" used to match the Development keywords, which none of
+/// the file or shell tools mention, so the worker was sent `glob` alone.
+#[tokio::test]
+async fn coding_requests_always_carry_the_core_tools() {
+    let mut cfg = base_cfg();
+    cfg.session_id = "core-tools".to_string();
+    let telemetry = test_telemetry(&cfg);
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let model: Arc<dyn Llm> = Arc::new(ToolRecordingLlm { seen: seen.clone() });
+    let tools = build_builtin_tools();
+    let agent = build_single_agent_with_tools(
+        model,
+        &tools,
+        ToolConfirmationPolicy::Never,
+        Duration::from_secs(45),
+        Some(&cfg),
+    )
+    .expect("agent should build");
+    let runner = build_runner(agent, &cfg)
+        .await
+        .expect("runner should build");
+
+    for prompt in [
+        "Fix the failing test in calc.py and run the tests",
+        "Update the README with the current version",
+        "Write a short report about main.py into notes.md",
+    ] {
+        run_prompt(&runner, &cfg, prompt, &telemetry)
+            .await
+            .expect("prompt should run");
+        let declared = seen.lock().unwrap().last().cloned().unwrap_or_default();
+        for core in [
+            "fs_read",
+            "fs_write",
+            "file_edit",
+            "glob",
+            "grep",
+            "execute_bash",
+            "todo_list",
+        ] {
+            assert!(
+                declared.iter().any(|name| name == core),
+                "'{prompt}' was sent without {core}: {declared:?}"
+            );
+        }
+    }
+}

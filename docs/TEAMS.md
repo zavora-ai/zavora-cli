@@ -1,6 +1,6 @@
 # Governed agent teams
 
-Zavora's team surface combines ADK-Rust 2.1's portable semantic execution plane with Zavora's multi-provider agents, tools, skills, MCP connections, sessions, approvals, telemetry, and retained TUI.
+Zavora's team surface combines ADK-Rust 3.0's portable semantic execution plane with Zavora's multi-provider agents, tools, skills, MCP connections, sessions, approvals, telemetry, and retained TUI.
 
 Three teams work without a manifest:
 
@@ -75,13 +75,14 @@ For governed teams, Zavora registers local, plugin, and compatible imported agen
 
 Configured is not connected: a team member only receives tools already present in the sealed runtime tool surface. Agent tool/skill allow and deny policy is applied before ADK binds the member.
 
-## Local ADK-Rust dependency
+## ADK-Rust dependency
 
-The team APIs are from ADK-Rust 2.1, which is not yet available on crates.io in this workspace's audited environment. Install the sibling-repository override before building:
+The team APIs come from ADK-Rust 3.0, which the build takes from crates.io. For
+framework development, `make local-adk` patches every ADK crate to a sibling
+`../adk-rust` working tree through an ignored `.cargo/config.toml`, and
+`make unlink-adk` removes the override:
 
 ```bash
 make local-adk
 cargo check
 ```
-
-The ignored `.cargo/config.toml` then patches every ADK crate to `../adk-rust`. `make unlink-adk` removes the override; builds will remain unavailable until compatible ADK-Rust 2.1 crates are published or another audited source is configured.

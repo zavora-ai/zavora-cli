@@ -103,11 +103,10 @@ fn build_configured_subagents(
             )
             .instruction(instruction)
             .model(model)
-            .toolset(Arc::new(crate::capabilities::CapabilityToolset::routed(
-                format!("{}-scoped-capabilities", resolved.name),
-                scoped_tools,
-            )))
             .tool_execution_strategy(adk_rust::ToolExecutionStrategy::Auto);
+        for tool in scoped_tools {
+            builder = builder.tool(tool);
+        }
         if let Some(max_turns) = resolved.config.max_turns {
             builder = builder.max_iterations(max_turns.max(1));
         }
@@ -546,15 +545,12 @@ pub fn build_single_agent_with_tools_and_telemetry(
         builder = builder.max_iterations(max_turns.max(1));
     }
 
-    if runtime_cfg.is_some() {
-        builder = builder.toolset(Arc::new(crate::capabilities::CapabilityToolset::routed(
-            "prompt-routed-capabilities",
-            tools.to_vec(),
-        )));
-    } else {
-        for tool in tools {
-            builder = builder.tool(tool.clone());
-        }
+    // Every sealed tool is declared on every turn. Choosing tools from words in
+    // the request removed the file and shell tools from ordinary coding requests
+    // ("fix the failing test" matched a category none of them described), so a
+    // large surface is navigated with `tool_search` instead of being trimmed.
+    for tool in tools {
+        builder = builder.tool(tool.clone());
     }
 
     // Same reasoning as the specialists below: a callable tool rather than a

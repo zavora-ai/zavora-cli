@@ -471,3 +471,174 @@ fn agent_tools_and_specialists_are_described_separately() {
         );
     }
 }
+
+fn find_tool(surface: &ResolvedRuntimeTools, name: &str) -> std::sync::Arc<dyn adk_rust::Tool> {
+    surface
+        .tools()
+        .iter()
+        .find(|tool| tool.name() == name)
+        .cloned()
+        .unwrap_or_else(|| panic!("{name} is registered"))
+}
+
+async fn run(
+    tool: &std::sync::Arc<dyn adk_rust::Tool>,
+    args: serde_json::Value,
+) -> serde_json::Value {
+    let ctx: std::sync::Arc<dyn adk_rust::ToolContext> =
+        std::sync::Arc::new(adk_tool::SimpleToolContext::new("policy-test"));
+    tool.execute(ctx, args)
+        .await
+        .expect("execute returns a payload")
+}
+
+/// D-M3: a profile `always_deny` naming a tool removes it, and a content
+/// pattern refuses matching calls even when the tool is explicitly approved.
+#[tokio::test]
+async fn profile_deny_rules_win_over_approval() {
+    use crate::tool_policy::ToolPattern;
+
+    let mut cfg = base_config();
+    cfg.permission_rules.always_deny = vec![
+        ToolPattern("fs_write".into()),
+        ToolPattern("execute_bash:rm *".into()),
+    ];
+    cfg.approve_tool = vec!["execute_bash".into(), "fs_write".into()];
+    let sealed = ToolSurface::new().add_builtins().seal(&cfg);
+    assert!(
+        !sealed.names().contains("fs_write"),
+        "a denied tool must not reach the surface"
+    );
+
+    let shell = find_tool(&sealed, "execute_bash");
+    for command in [
+        "rm -r target/stage1-deny-probe",
+        "cd target && rm -r stage1-deny-probe",
+        "/bin/rm -r target/stage1-deny-probe",
+    ] {
+        let result = run(&shell, serde_json::json!({ "command": command })).await;
+        let error = result.get("error").and_then(|v| v.as_str()).unwrap_or("");
+        assert!(
+            error.contains("denied by permission rule 'execute_bash:rm *'"),
+            "'{command}' was not refused: {result}"
+        );
+    }
+}
+
+/// D-M4: PLAN mode refuses calls that could change anything, even for tools
+/// the developer approved, and still runs read-only ones.
+#[tokio::test]
+async fn plan_mode_refuses_changes_and_allows_reads() {
+    let mut cfg = base_config();
+    cfg.approve_tool = vec!["execute_bash".into(), "fs_write".into()];
+    let sealed = ToolSurface::new().add_builtins().seal(&cfg);
+    sealed.set_plan_mode(true);
+
+    let probe = "target/stage1-plan-probe.txt";
+    let write = run(
+        &find_tool(&sealed, "fs_write"),
+        serde_json::json!({ "path": probe, "mode": "create", "content": "x" }),
+    )
+    .await;
+    assert!(
+        write
+            .get("error")
+            .and_then(|v| v.as_str())
+            .is_some_and(|error| error.contains("not available in PLAN mode")),
+        "{write}"
+    );
+    assert!(!std::path::Path::new(probe).exists());
+
+    let shell = find_tool(&sealed, "execute_bash");
+    let touch = run(
+        &shell,
+        serde_json::json!({ "command": "touch target/stage1-plan-probe" }),
+    )
+    .await;
+    assert!(
+        touch
+            .get("error")
+            .and_then(|v| v.as_str())
+            .is_some_and(|error| error.contains("not available in PLAN mode")),
+        "{touch}"
+    );
+    let listing = run(&shell, serde_json::json!({ "command": "ls" })).await;
+    assert_eq!(
+        listing.get("status").and_then(|v| v.as_str()),
+        Some("ok"),
+        "{listing}"
+    );
+
+    sealed.set_plan_mode(false);
+    let time = run(
+        &find_tool(&sealed, "current_unix_time"),
+        serde_json::json!({}),
+    )
+    .await;
+    assert!(time.get("error").is_none(), "{time}");
+}
+
+/// D-M2: an approval naming an MCP tool by the name in the error message
+/// (`mcp:server:tool`) matches it; the `tool:content` form keeps working.
+#[test]
+fn approval_patterns_match_mcp_tool_names() {
+    use crate::tool_policy::{PermissionDecision, PermissionRules, ToolPattern};
+
+    let mut cfg = base_config();
+    cfg.approve_tool = vec!["mcp:tiny:echo".into()];
+    let rules = crate::tool_surface::effective_permission_rules(&cfg);
+    assert_eq!(
+        rules.evaluate("mcp:tiny:echo", None),
+        PermissionDecision::Allow
+    );
+    assert_eq!(
+        rules.evaluate("mcp:tiny:other", None),
+        PermissionDecision::NoMatch
+    );
+
+    let content = PermissionRules {
+        always_allow: vec![ToolPattern("execute_bash:git status*".into())],
+        ..PermissionRules::default()
+    };
+    assert_eq!(
+        content.evaluate("execute_bash", None),
+        PermissionDecision::NoMatch
+    );
+    assert_eq!(
+        content.evaluate("execute_bash", Some("git status --short")),
+        PermissionDecision::Allow
+    );
+
+    // `--always-approve` is the session rule `*`, which covers every name.
+    let all = PermissionRules {
+        always_allow: vec![ToolPattern("*".into())],
+        ..PermissionRules::default()
+    };
+    assert_eq!(
+        all.evaluate("mcp:tiny:echo", None),
+        PermissionDecision::Allow
+    );
+}
+
+/// D-m13: `tool_confirmation_mode = never` skips confirmation for local
+/// mutation (the call runs without asking) but not for egress.
+#[tokio::test]
+async fn never_mode_skips_confirmation_for_local_mutation_only() {
+    let mut cfg = base_config();
+    cfg.tool_confirmation_mode = ToolConfirmationMode::Never;
+    let sealed = ToolSurface::new().add_builtins().seal(&cfg);
+    let probe = "target/stage1-never-probe.txt";
+    let _ = std::fs::remove_file(probe);
+    let write = run(
+        &find_tool(&sealed, "fs_write"),
+        serde_json::json!({ "path": probe, "mode": "create", "content": "x" }),
+    )
+    .await;
+    assert!(write.get("error").is_none(), "{write}");
+    assert!(std::path::Path::new(probe).exists());
+    let _ = std::fs::remove_file(probe);
+    assert_eq!(
+        sealed.class_of("github_ops"),
+        Some(ToolClass::NetworkEgress)
+    );
+}

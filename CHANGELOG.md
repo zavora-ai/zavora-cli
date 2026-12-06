@@ -4,6 +4,65 @@ All notable changes to this project are documented in this file.
 
 The format is based on Keep a Changelog and this project follows Semantic Versioning.
 
+## [Unreleased]
+
+### Security
+
+- Shell commands skip approval only when every part is a plain read inside the
+  workspace. The previous name allowlist let `awk -f`, `awk 'BEGIN{system(...)}'`,
+  `sort -o`, `uniq`/`xxd` output files, `git config`, `git branch`, and
+  `git diff --output` run without approval, including in headless runs, and let
+  `cat` read files outside the workspace that `fs_read` refuses.
+- `mcp serve` discards `approved` and `allow_dangerous` arguments from the MCP
+  client. Calls that change anything run only with server-side approval
+  (`--approve-tool`, `--always-approve`, or the profile).
+- Profile `permission_rules.always_deny` is enforced on every call, including
+  the shell (each command of a list or pipeline), and wins over `--approve-tool`,
+  session trust, and `--always-approve`. A deny pattern naming a tool removes it.
+- PLAN mode refuses writes, edits, mutating shell commands, and other state
+  changes on the tool surface instead of only asking the model not to.
+- `server serve` refuses tool calls that need approval instead of waiting for an
+  answer on its own terminal, which left HTTP requests hanging.
+
+### Fixed
+
+- Coding requests keep their tools: the worker no longer chooses tools from
+  keywords in the request ("fix the failing test" lost `fs_read`, `fs_write`,
+  `file_edit`, and `execute_bash`). Built-in specialists always keep the core
+  built-ins and add the tools of their category.
+- MCP tools can be approved in headless runs: `--always-approve` covers them, and
+  `--approve-tool mcp:<server>:<tool>` matches the name the error prints.
+- `agents spawn` starts its worker with `--config-path`; a worker that exits
+  without a result now marks its run `failed`.
+- `RUST_LOG=debug` and `RUST_LOG=trace` no longer stall model requests over
+  HTTP/2. Logs go to stderr in every output format, and errors are printed once.
+- `zavora-cli setup` without a terminal exits with guidance instead of repeating
+  its menu forever.
+- Cancelling a turn with `Esc` records the cancellation, so the next request is
+  not answered by resuming the cancelled work.
+- `tool_confirmation_mode = "never"` lets local file and shell tools run without
+  asking, as documented; egress and MCP tools still ask.
+- Trusting a tool with `t` in classic chat lasts for the session.
+- `capability_enable` receives the approval given in the confirmation prompt.
+- The classic banner and team receipts report ADK-Rust 3.0.0.
+
+### Changed
+
+- The prompt limit is 256,000 characters by default and configurable with
+  `--max-prompt-chars`, `ZAVORA_MAX_PROMPT_CHARS`, or `max_prompt_chars`
+  (`0` removes it). An oversized prompt exits with code 42.
+- Every global flag has help text, and the shell denylist error no longer
+  suggests an override the agent cannot use.
+
+### Documentation
+
+- Added `docs/PERMISSIONS.md` (approval evaluation order) and `docs/REFERENCE.md`
+  (every command, flag, environment variable, configuration key, slash command,
+  and exit code).
+- Updated README, QUICKSTART, HEADLESS, TUI, SUBAGENTS, MCP, server, security,
+  operator, teams, and capability-matrix documents for the behaviour above and
+  for ADK-Rust 3.0 from crates.io.
+
 ## [2.1.0] — 2026-08-25
 
 ### Added

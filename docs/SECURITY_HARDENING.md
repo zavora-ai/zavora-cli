@@ -4,11 +4,20 @@ This document captures the GA hardening controls for secret handling, dependency
 
 ## Secret Handling
 
-- Secrets are sourced from environment variables only (never committed in config files).
+- Provider keys come from the environment or the OS credential vault (`zavora-cli setup`); a plaintext `api_key` in a profile is still read but produces a warning.
 - `.env.example` intentionally contains empty provider credential placeholders.
 - Guardrail policies can be configured to block/redact sensitive terms at input/output boundaries.
 - Telemetry events should avoid raw sensitive payload capture; use summarized outcomes where possible.
 - Session database URLs are redacted in CLI output/logging/failed-command telemetry by default; use `--show-sensitive-config` only for controlled local diagnostics.
+
+## Tool Safety
+
+- Tools that change files, run commands, or reach other systems ask before running; [`PERMISSIONS.md`](PERMISSIONS.md) gives the evaluation order.
+- Shell commands skip approval only when they are plain reads inside the workspace: allowlisted programs, no shell syntax, no option that writes or runs a program, and every path resolving inside the workspace. `awk`, `xxd`, `jq`, `sort -o`, `git config`, redirections, and reads outside the workspace all ask.
+- Profile `permission_rules.always_deny` refuses matching calls over every approval, including `--always-approve`.
+- PLAN mode refuses changes on the tool surface, not only in the prompt.
+- Headless commands, `server serve`, and `mcp serve` never wait for approval; an unapproved call is refused. Over `mcp serve`, approval comes only from the server's own flags and profile.
+- Model-supplied `approved` and `allow_dangerous` arguments are removed before any decision; the shell denylist (`rm -rf`, `mkfs`, `dd if=`, ...) has no override.
 
 ## Dependency Posture
 

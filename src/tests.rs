@@ -137,6 +137,7 @@ fn test_cli(config_path: &str, profile: &str) -> Cli {
         guardrail_output_mode: None,
         guardrail_term: Vec::new(),
         guardrail_redact_replacement: None,
+        max_prompt_chars: None,
         log_filter: "warn".to_string(),
         command: Some(Commands::Doctor),
     }

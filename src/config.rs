@@ -127,7 +127,12 @@ pub struct ProfileConfig {
     pub permission_rules: crate::tool_policy::PermissionRules,
     pub compaction_threshold: Option<f64>,
     pub compaction_target: Option<f64>,
+    pub max_prompt_chars: Option<usize>,
 }
+
+/// Default prompt ceiling: about 64k tokens, which fits the smallest default
+/// model context the catalogue routes to (131,072 tokens) with room to answer.
+pub const DEFAULT_MAX_PROMPT_CHARS: usize = 256_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentSource {
@@ -994,7 +999,10 @@ pub fn resolve_runtime_config_with_agents(
             .unwrap_or_else(|| "[REDACTED]".to_string()),
         mcp_servers,
         permission_rules: profile.permission_rules.clone(),
-        max_prompt_chars: 32_000,
+        max_prompt_chars: cli
+            .max_prompt_chars
+            .or(profile.max_prompt_chars)
+            .unwrap_or(DEFAULT_MAX_PROMPT_CHARS),
         server_runner_cache_max: 64,
         auto_compact_enabled: true,
         compact_interval: 10,

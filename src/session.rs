@@ -10,6 +10,29 @@ use crate::cli::SessionBackend;
 use crate::config::RuntimeConfig;
 use crate::streaming::event_text;
 
+/// Recorded in the session when the user cancels a turn.
+///
+/// Without it the cancelled request is the last unanswered user message, and
+/// the model answers it as part of the next turn — the work the user stopped
+/// starts again under a different request.
+pub const CANCELLED_TURN_NOTE: &str = "[The user cancelled the previous request before it \
+     finished. Do not continue or retry it unless they ask for it again.]";
+
+/// Close a cancelled turn with [`CANCELLED_TURN_NOTE`] as the agent's reply.
+pub async fn record_cancelled_turn(
+    session_service: &Arc<dyn SessionService>,
+    session_id: &str,
+    author: &str,
+) -> Result<()> {
+    let mut event = Event::new("cancelled-turn");
+    event.author = author.to_string();
+    event.llm_response.content = Some(Content::new("model").with_text(CANCELLED_TURN_NOTE));
+    session_service
+        .append_event(session_id, event)
+        .await
+        .context("failed to record the cancelled turn in the session")
+}
+
 pub async fn build_session_service(cfg: &RuntimeConfig) -> Result<Arc<dyn SessionService>> {
     match cfg.session_backend {
         SessionBackend::Memory => Ok(Arc::new(InMemorySessionService::new())),

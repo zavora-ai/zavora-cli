@@ -1,6 +1,6 @@
 # @zavora-ai/zavora-cli
 
-Install the ADK-Rust 2.0 Zavora terminal agent from npm with a prebuilt binary from GitHub Releases.
+Install the ADK-Rust 3.0 Zavora terminal agent from npm with a prebuilt binary from GitHub Releases.
 
 The npm distribution also installs the governed `computer-use-mcp` companion.
 DOCX, PowerPoint, Excel, and PDF MCP servers are linked into the Zavora binary,

@@ -161,6 +161,16 @@ pub async fn confirm_runtime_action(agent: &str, action: &str, detail: &str) -> 
     }
 }
 
+/// Approve every tool for the remainder of the process (`--always-approve`).
+///
+/// A session allow rule rather than a list of names: wrappers check the tool's
+/// own name, while the surface presents provider-safe aliases
+/// (`mcp:server:tool` becomes `mcp__server__tool`), and tools connected later
+/// in the session must be covered too. Deny rules are still checked first.
+pub fn approve_all_tools() {
+    trust_tool("*");
+}
+
 /// Trust a tool for the remainder of the session.
 pub fn trust_tool(name: &str) {
     TRUSTED_TOOLS.lock().unwrap().insert(format!("*\0{name}"));
@@ -246,18 +256,19 @@ pub fn publish_safety_args(mut schema: Value) -> Value {
 
 /// Remove the wrapper's own injected safety keys before the inner tool runs.
 ///
-/// The wrapper injects `approved` once a call is approved, but only
-/// execute_bash consumes it (it has no parameters schema and reads the flags
-/// raw). Every other inner tool validates against a closed schema that
-/// rejects the extra keys — without this strip, no approved schema-bound
-/// call can ever execute.
+/// The wrapper injects `approved` once a call is approved. execute_bash reads
+/// both flags raw (it has no parameters schema), and capability_enable reads
+/// `approved` to gate its installs. Every other inner tool validates against a
+/// closed schema that rejects the extra keys — without this strip, no approved
+/// schema-bound call can ever execute.
 pub(crate) fn strip_wrapper_safety_args(tool_name: &str, mut args: Value) -> Value {
     if tool_name == crate::tools::EXECUTE_BASH_TOOL_NAME {
         return args;
     }
     if let Some(object) = args.as_object_mut() {
-        for key in MODEL_FORBIDDEN_SAFETY_ARGS {
-            object.remove(*key);
+        object.remove("allow_dangerous");
+        if tool_name != "capability_enable" {
+            object.remove("approved");
         }
     }
     args
@@ -295,12 +306,26 @@ pub fn is_agent_mode() -> bool {
         && tool_is_trusted("*", "execute_bash")
 }
 
+/// Enforcement shared by every wrapper on one sealed tool surface.
+///
+/// Held per surface rather than in process globals so that parallel agents and
+/// concurrently running tests cannot change each other's policy.
+#[derive(Clone, Default)]
+pub struct SurfaceGuard {
+    pub hook_executor: Option<Arc<crate::hooks::HookExecutor>>,
+    /// Profile permission rules. A matching `always_deny` refuses the call
+    /// whatever approval exists, including `--always-approve` and session trust.
+    pub rules: Arc<crate::tool_policy::PermissionRules>,
+    /// Set while the Workspace runs a PLAN-mode turn.
+    pub plan_mode: Arc<AtomicBool>,
+}
+
 /// Wraps a tool with an interactive confirmation prompt.
 pub struct ConfirmingTool {
     inner: Arc<dyn Tool>,
     /// When true, show what the tool is doing but don't prompt — auto-approve.
     display_only: bool,
-    hook_executor: Option<Arc<crate::hooks::HookExecutor>>,
+    guard: SurfaceGuard,
 }
 
 impl ConfirmingTool {
@@ -308,7 +333,10 @@ impl ConfirmingTool {
         Arc::new(Self {
             inner: tool,
             display_only: false,
-            hook_executor: hook_executor(),
+            guard: SurfaceGuard {
+                hook_executor: hook_executor(),
+                ..SurfaceGuard::default()
+            },
         })
     }
 
@@ -317,29 +345,26 @@ impl ConfirmingTool {
         Arc::new(Self {
             inner: tool,
             display_only: true,
-            hook_executor: hook_executor(),
+            guard: SurfaceGuard {
+                hook_executor: hook_executor(),
+                ..SurfaceGuard::default()
+            },
         })
     }
 
-    pub fn wrap_with_hooks(
-        tool: Arc<dyn Tool>,
-        hook_executor: Option<Arc<crate::hooks::HookExecutor>>,
-    ) -> Arc<dyn Tool> {
+    pub fn wrap_guarded(tool: Arc<dyn Tool>, guard: SurfaceGuard) -> Arc<dyn Tool> {
         Arc::new(Self {
             inner: tool,
             display_only: false,
-            hook_executor,
+            guard,
         })
     }
 
-    pub fn wrap_display_only_with_hooks(
-        tool: Arc<dyn Tool>,
-        hook_executor: Option<Arc<crate::hooks::HookExecutor>>,
-    ) -> Arc<dyn Tool> {
+    pub fn wrap_display_only_guarded(tool: Arc<dyn Tool>, guard: SurfaceGuard) -> Arc<dyn Tool> {
         Arc::new(Self {
             inner: tool,
             display_only: true,
-            hook_executor,
+            guard,
         })
     }
 
@@ -355,6 +380,7 @@ impl ConfirmingTool {
         args: Value,
     ) -> adk_rust::Result<Value> {
         let executor = self
+            .guard
             .hook_executor
             .clone()
             .filter(|executor| !executor.is_empty());
@@ -502,6 +528,31 @@ fn render_diff(old: &str, new: &str, hl: &mut Option<()>) -> String {
     out
 }
 
+/// The argument permission rules match after `tool:` — the command for the
+/// shell, the path for the file tools.
+pub fn policy_content(tool_name: &str, args: &Value) -> Option<String> {
+    let key = match tool_name {
+        "execute_bash" => "command",
+        "fs_read" | "fs_write" => "path",
+        "file_edit" => "file_path",
+        _ => return None,
+    };
+    args.get(key).and_then(Value::as_str).map(str::to_string)
+}
+
+/// True when a call cannot change anything and so may run in PLAN mode:
+/// read-only tools, the task list, and shell commands that need no approval.
+fn allowed_in_plan_mode(tool: &dyn Tool, args: &Value) -> bool {
+    match tool.name() {
+        crate::tools::EXECUTE_BASH_TOOL_NAME => args
+            .get("command")
+            .and_then(Value::as_str)
+            .is_some_and(crate::tools::execute_bash::is_read_only_command),
+        "todo_list" => true,
+        _ => tool.is_read_only(),
+    }
+}
+
 /// Format generic tool args for display.
 fn format_tool_args(args: &Value) -> String {
     let pretty = serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string());
@@ -551,11 +602,33 @@ impl Tool for ConfirmingTool {
         // Requirement 7.6; Correctness Property 7.
         let args = scrub_model_supplied_safety_args(args);
 
-        let content = match self.inner.name() {
-            "execute_bash" => args.get("command").and_then(Value::as_str),
-            "fs_read" | "fs_write" | "file_edit" => args.get("path").and_then(Value::as_str),
-            _ => None,
-        };
+        let content = policy_content(self.inner.name(), &args);
+        let content = content.as_deref();
+
+        // Deny wins over every approval: it is checked before session trust,
+        // display-only wrapping, `--approve-tool` and `--always-approve`.
+        if let Some(pattern) = self.guard.rules.denying_pattern(self.inner.name(), content) {
+            return Ok(serde_json::json!({
+                "error": format!(
+                    "Tool '{}' denied by permission rule '{}'",
+                    self.inner.name(),
+                    pattern.0
+                )
+            }));
+        }
+        if self.guard.plan_mode.load(Ordering::SeqCst)
+            && !allowed_in_plan_mode(self.inner.as_ref(), &args)
+        {
+            return Ok(serde_json::json!({
+                "error": format!(
+                    "Tool '{}' is not available in PLAN mode, which inspects and plans without \
+                     changing files or running commands that change anything. Switch to BUILD \
+                     (Shift+Tab or /mode build) to make this change.",
+                    self.inner.name()
+                )
+            }));
+        }
+
         let agent_name = ctx.agent_name().to_string();
         let session_decision = session_permission_decision(self.inner.name(), content);
         if session_decision == crate::tool_policy::PermissionDecision::Deny {
@@ -624,7 +697,8 @@ impl Tool for ConfirmingTool {
             theme::resume_spinner();
             return Ok(serde_json::json!({
                 "error": format!(
-                    "Tool '{}' requires approval in headless mode; use --approve-tool {} or --always-approve",
+                    "Tool '{}' requires approval, and this run has no one to ask (headless, \
+                     server, or MCP serve mode); start it with --approve-tool {} or --always-approve",
                     self.inner.name(),
                     self.inner.name()
                 )
@@ -701,10 +775,7 @@ impl Tool for ConfirmingTool {
 
         match input.as_str() {
             "t" | "trust" => {
-                TRUSTED_TOOLS
-                    .lock()
-                    .unwrap()
-                    .insert(self.inner.name().to_string());
+                trust_tool_for_agent(&agent_name, self.inner.name());
                 let mut approved_args = args;
                 if let Some(obj) = approved_args.as_object_mut() {
                     obj.insert("approved".to_string(), Value::Bool(true));
@@ -789,6 +860,18 @@ mod tests {
         assert_eq!(
             strip_wrapper_safety_args("fs_write", args),
             serde_json::json!({"path": "x"})
+        );
+    }
+
+    /// capability_enable gates its installs on the `approved` the wrapper sets
+    /// after a person says yes; stripping it made every approval a refusal.
+    #[test]
+    fn capability_enable_keeps_the_wrappers_approval() {
+        let args =
+            serde_json::json!({"id": "research.core", "approved": true, "allow_dangerous": true});
+        assert_eq!(
+            strip_wrapper_safety_args("capability_enable", args),
+            serde_json::json!({"id": "research.core", "approved": true})
         );
     }
 

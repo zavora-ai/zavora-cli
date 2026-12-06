@@ -35,7 +35,7 @@ timeoutSeconds: 180
 Review the requested design. Cite concrete repository evidence and return prioritized findings. Do not modify files.
 ```
 
-Claude-style tool names such as `Read`, `Write`, `Edit`, `Bash`, `Glob`, `Grep`, and `WebFetch` are normalized to Zavora tools when imported. OpenCode-style boolean tool maps and comma-separated or YAML-list values are accepted.
+Claude-style tool names such as `Read`, `Write`, `Edit`, `Bash`, `Glob`, `Grep`, and `WebFetch` are normalized to Zavora tools when imported. The `model` value is used as written: Claude Code's `inherit`, `sonnet`, `opus`, and `haiku` shorthands are not translated and fail model validation, so omit `model` to use the worker model. A definition whose YAML frontmatter does not parse stops every command until it is fixed. OpenCode-style boolean tool maps and comma-separated or YAML-list values are accepted.
 
 ## Execution
 
@@ -92,13 +92,15 @@ The coordinator receives governed `spawn_agent`, `list_agent_runs`, `agent_run_s
 - A child receives a reduction of the parent's already-sealed tool surface. It cannot add tools or bypass profile policy, confirmation wrappers, hooks, or provenance classification.
 - Tool and skill deny rules win over allow rules.
 - Child-agent deny rules win over `subagents`/`agents` allow patterns. The supervisor also enforces `ZAVORA_AGENT_MAX_DEPTH` (default 2) and `ZAVORA_AGENT_MAX_ACTIVE` (default 4 per parent).
-- “Trust for session” approvals are scoped to the requesting agent identity; trusting a tool for one child does not authorize its peers. Explicit global `/allow` and `--always-approve` remain process-wide by design.
+- “Trust for session” approvals are scoped to the requesting agent identity; trusting a tool for one child does not authorize its peers. Explicit global `/allow` and `--always-approve` remain process-wide by design. Profile `permission_rules.always_deny` and PLAN mode apply to children as they do to the coordinator; see [`PERMISSIONS.md`](PERMISSIONS.md).
 - Configured agents called by the default coordinator run through ADK-Rust `AgentTool` with isolated invocation contexts.
 - Named agents receive the durable supervisor tools, but recursion is bounded by the persisted parent graph, child policy, active-child limits, normal tool confirmation, and depth limits.
-- Built-in specialists have category-routed tools, scoped skills, a 12-turn budget, and a bounded timeout.
+- Built-in specialists receive the always-available built-ins (`fs_read`, `fs_write`, `file_edit`, `glob`, `grep`, `execute_bash`, `todo_list`, `time_agent`, `memory_agent`, `current_unix_time`, `capability_status`, `tool_search`) plus the tools whose names or descriptions match their category, scoped skills, a 12-turn budget, and a bounded timeout. The selection never depends on the request text.
 - Consequential actions still require the applicable runtime approval; delegation is not authorization.
 - `--worktree` creates a detached git worktree under `~/.zavora/worktrees/`; it persists for inspection and is removed only by the explicit destructive `worktree-remove --force` command.
 - Cancellation verifies that the recorded PID still belongs to the exact `agents worker --run-id ...` process before signaling it, preventing a stale PID from terminating an unrelated process.
+- A worker that exits without recording a result marks its run `failed` with the path of its log, the next time `agents runs`, `agents status`, or `agents wait` reads it, instead of leaving the run `running`.
+- Durable workers run unattended: a call that needs approval is refused unless the run was started with `--always-approve` or the tool is approved in the profile.
 
 ## Remaining depth
 

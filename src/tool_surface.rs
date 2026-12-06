@@ -24,7 +24,7 @@ use crate::tool_policy::{
     PermissionDecision, PermissionRules, ToolClass, ToolPattern, ToolProvenance, classify,
     filter_tools_by_policy, make_provider_safe_tool_names,
 };
-use crate::tools::confirming::ConfirmingTool;
+use crate::tools::confirming::{ConfirmingTool, SurfaceGuard};
 
 /// A tool plus the provenance the builder recorded for it.
 struct Candidate {
@@ -185,7 +185,7 @@ impl ToolSurface {
         // Bind hooks to this sealed surface. A process-global executor lets one
         // parallel agent overwrite another agent's policy between sealing and
         // execution, so wrappers retain their own immutable executor instead.
-        let hook_executor = if cfg.hooks.is_empty() {
+        let hook_executor: Option<Arc<crate::hooks::HookExecutor>> = if cfg.hooks.is_empty() {
             None
         } else {
             let configured = cfg.hooks.values().map(Vec::len).sum::<usize>();
@@ -223,11 +223,23 @@ impl ToolSurface {
             .collect::<Vec<_>>();
         let assembled_count = assembled.len();
 
-        // Deny rules drop tools outright.
-        let permitted =
-            filter_tools_by_policy(assembled, &cfg.agent_allow_tools, &cfg.agent_deny_tools);
-
         let rules = effective_permission_rules(cfg);
+
+        // Deny rules drop tools outright: the agent's `deny_tools`, and profile
+        // `always_deny` patterns that name a tool. Content-scoped denials
+        // (`execute_bash:rm *`) are refused call by call in the wrapper.
+        let permitted =
+            filter_tools_by_policy(assembled, &cfg.agent_allow_tools, &cfg.agent_deny_tools)
+                .into_iter()
+                .filter(|tool| !rules.denies_tool(tool.name()))
+                .collect::<Vec<_>>();
+
+        let guard = SurfaceGuard {
+            hook_executor,
+            rules: Arc::new(rules.clone()),
+            plan_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let plan_mode = guard.plan_mode.clone();
 
         let wrapped = permitted
             .into_iter()
@@ -239,7 +251,7 @@ impl ToolSurface {
                     // A tool that appeared without being classified is a bug in
                     // the builder. Fail closed.
                     .unwrap_or(ToolClass::Mutating);
-                wrap_for_policy(tool, class, &rules, cfg, hook_executor.clone())
+                wrap_for_policy(tool, class, &rules, cfg, guard.clone())
             })
             .collect::<Vec<_>>();
 
@@ -282,6 +294,7 @@ impl ToolSurface {
             classes,
             mcp_tool_names: mcp_names,
             connect_failures,
+            plan_mode,
         }
     }
 }
@@ -293,7 +306,7 @@ impl Default for ToolSurface {
 }
 
 /// Profile permission rules merged with the legacy per-tool flags.
-fn effective_permission_rules(cfg: &RuntimeConfig) -> PermissionRules {
+pub(crate) fn effective_permission_rules(cfg: &RuntimeConfig) -> PermissionRules {
     let rules = &cfg.permission_rules;
 
     let mut always_allow: Vec<ToolPattern> = rules.always_allow.clone();
@@ -332,38 +345,32 @@ fn wrap_for_policy(
     class: ToolClass,
     rules: &PermissionRules,
     cfg: &RuntimeConfig,
-    hook_executor: Option<Arc<crate::hooks::HookExecutor>>,
+    guard: SurfaceGuard,
 ) -> Arc<dyn Tool> {
     let name = tool.name();
 
     match rules.evaluate(name, None) {
-        PermissionDecision::Allow => {
-            if class.is_auto_approvable() {
-                ConfirmingTool::wrap_display_only_with_hooks(tool, hook_executor)
-            } else {
-                // The developer allowed it explicitly, so do not prompt — but
-                // egress and mutation stay visible.
-                ConfirmingTool::wrap_display_only_with_hooks(tool, hook_executor)
-            }
+        // The developer allowed it explicitly, so do not prompt — but egress
+        // and mutation stay visible, and deny and PLAN rules still apply.
+        PermissionDecision::Allow => ConfirmingTool::wrap_display_only_guarded(tool, guard),
+        // Name-level denials are filtered out before wrapping. A surviving deny
+        // rule targets content patterns, so per-call denial happens at execute time.
+        PermissionDecision::Deny | PermissionDecision::Ask => {
+            ConfirmingTool::wrap_guarded(tool, guard)
         }
-        // Name-level denials are already filtered out. A surviving deny rule
-        // targets content patterns, so per-call denial happens at execute time.
-        PermissionDecision::Deny => ConfirmingTool::wrap_with_hooks(tool, hook_executor),
-        PermissionDecision::Ask => ConfirmingTool::wrap_with_hooks(tool, hook_executor),
         PermissionDecision::NoMatch => {
             if class.is_auto_approvable() {
-                return ConfirmingTool::wrap_display_only_with_hooks(tool, hook_executor);
+                return ConfirmingTool::wrap_display_only_guarded(tool, guard);
             }
-
             match cfg.tool_confirmation_mode {
-                ToolConfirmationMode::Always => {
-                    ConfirmingTool::wrap_with_hooks(tool, hook_executor)
+                // Local mutation of the developer's own workspace is what
+                // `never` skips. Egress is confirmed in every mode.
+                ToolConfirmationMode::Never if class == ToolClass::Mutating => {
+                    ConfirmingTool::wrap_display_only_guarded(tool, guard)
                 }
-                // Egress is confirmed in every mode; local mutation of the
-                // developer's own workspace is what `Never` may skip.
-                ToolConfirmationMode::McpOnly | ToolConfirmationMode::Never => {
-                    ConfirmingTool::wrap_with_hooks(tool, hook_executor)
-                }
+                ToolConfirmationMode::Always
+                | ToolConfirmationMode::McpOnly
+                | ToolConfirmationMode::Never => ConfirmingTool::wrap_guarded(tool, guard),
             }
         }
     }
@@ -382,9 +389,17 @@ pub struct ResolvedRuntimeTools {
     classes: BTreeMap<String, ToolClass>,
     mcp_tool_names: BTreeSet<String>,
     connect_failures: Vec<crate::mcp::McpConnectFailure>,
+    plan_mode: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ResolvedRuntimeTools {
+    /// Enforce PLAN mode on every tool of this surface: calls that could change
+    /// files or run mutating commands are refused until it is switched off.
+    pub fn set_plan_mode(&self, enabled: bool) {
+        self.plan_mode
+            .store(enabled, std::sync::atomic::Ordering::SeqCst);
+    }
+
     pub fn tools(&self) -> &[Arc<dyn Tool>] {
         &self.tools
     }
@@ -446,6 +461,7 @@ impl ResolvedRuntimeTools {
             classes,
             mcp_tool_names,
             connect_failures: self.connect_failures.clone(),
+            plan_mode: self.plan_mode.clone(),
         }
     }
 
@@ -474,6 +490,7 @@ impl ResolvedRuntimeTools {
             classes,
             mcp_tool_names,
             connect_failures: Vec::new(),
+            plan_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 }

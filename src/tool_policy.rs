@@ -278,15 +278,21 @@ pub struct ToolPattern(pub String);
 impl ToolPattern {
     /// Check if this pattern matches a tool call.
     /// Pattern format: "tool_glob" or "tool_glob:content_glob"
+    ///
+    /// The whole pattern is tried as a tool name first, because MCP tool names
+    /// contain `:` themselves (`mcp:server:tool`). Only then is it read as
+    /// `tool:content`, at each `:` in turn.
     pub fn matches(&self, tool_name: &str, content: Option<&str>) -> bool {
-        if let Some((tool_pat, content_pat)) = self.0.split_once(':') {
-            matches_wildcard(tool_pat, tool_name)
-                && content
-                    .map(|c| matches_wildcard(content_pat, c))
-                    .unwrap_or(false)
-        } else {
-            matches_wildcard(&self.0, tool_name)
+        if matches_wildcard(&self.0, tool_name) {
+            return true;
         }
+        let Some(content) = content else {
+            return false;
+        };
+        self.0.match_indices(':').any(|(index, _)| {
+            matches_wildcard(&self.0[..index], tool_name)
+                && matches_wildcard(&self.0[index + 1..], content)
+        })
     }
 }
 
@@ -346,6 +352,36 @@ impl PermissionRules {
         PermissionDecision::NoMatch
     }
 
+    /// The `always_deny` pattern that refuses this call, if any.
+    ///
+    /// For the shell, the content is tried whole and as each command of a list
+    /// or pipeline, with the program's directory dropped, so `execute_bash:rm *`
+    /// also refuses `cd x && /bin/rm -r y`. Shell rules remain best-effort: a
+    /// command can always be spelled in a way no pattern anticipates.
+    pub fn denying_pattern(&self, tool_name: &str, content: Option<&str>) -> Option<&ToolPattern> {
+        let candidates = match content {
+            Some(content) if tool_name == crate::tools::EXECUTE_BASH_TOOL_NAME => {
+                shell_rule_candidates(content)
+            }
+            Some(content) => vec![content.to_string()],
+            None => Vec::new(),
+        };
+        self.always_deny.iter().find(|pattern| {
+            pattern.matches(tool_name, None)
+                || candidates
+                    .iter()
+                    .any(|candidate| pattern.matches(tool_name, Some(candidate)))
+        })
+    }
+
+    /// True when an `always_deny` pattern names the tool itself, so the tool is
+    /// removed from the surface rather than refused call by call.
+    pub fn denies_tool(&self, tool_name: &str) -> bool {
+        self.always_deny
+            .iter()
+            .any(|pattern| pattern.matches(tool_name, None))
+    }
+
     /// Merge another set of rules (overlay takes precedence by being checked first).
     pub fn merge_overlay(&self, overlay: &PermissionRules) -> PermissionRules {
         let mut merged = overlay.clone();
@@ -356,6 +392,30 @@ impl PermissionRules {
         merged.always_ask.extend(self.always_ask.iter().cloned());
         merged
     }
+}
+
+/// The whole command, then each command of a list or pipeline, each also with
+/// the program's directory removed (`/bin/rm -r x` becomes `rm -r x`).
+fn shell_rule_candidates(command: &str) -> Vec<String> {
+    let mut candidates = vec![command.trim().to_string()];
+    let split = command
+        .replace("&&", "\n")
+        .replace("||", "\n")
+        .replace([';', '|', '&'], "\n");
+    for segment in split
+        .lines()
+        .map(str::trim)
+        .filter(|segment| !segment.is_empty())
+    {
+        candidates.push(segment.to_string());
+        let (program, rest) = segment
+            .split_once(char::is_whitespace)
+            .unwrap_or((segment, ""));
+        if let Some((_, base)) = program.rsplit_once('/') {
+            candidates.push(format!("{base} {rest}").trim().to_string());
+        }
+    }
+    candidates
 }
 
 /// Where a tool came from. Provenance cannot be read off the `Tool` trait, so

@@ -29,11 +29,25 @@ use zavora_cli::teams::*;
 use zavora_cli::telemetry::*;
 use zavora_cli::workflow::*;
 
-fn init_tracing(log_filter: &str, use_stderr: bool, terminal_ui: bool) -> Result<()> {
+/// Logging filter for `RUST_LOG`/`--log-filter`.
+///
+/// `h2` is held at `info` unless the filter names it: its debug output makes
+/// model requests over HTTP/2 stall after the connection is pooled, so a
+/// blanket `RUST_LOG=debug` would hang every model command.
+fn log_env_filter(log_filter: &str) -> tracing_subscriber::EnvFilter {
+    let filter = if log_filter.contains("h2") {
+        log_filter.to_string()
+    } else {
+        format!("{log_filter},h2=info")
+    };
+    tracing_subscriber::EnvFilter::try_new(&filter)
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,h2=info"))
+}
+
+fn init_tracing(log_filter: &str, terminal_ui: bool) -> Result<()> {
     use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-    let filter = tracing_subscriber::EnvFilter::try_new(log_filter)
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let filter = log_env_filter(log_filter);
 
     // OTLP layer added first (on bare Registry) so the type parameter is Registry
     let otlp_layer: Option<
@@ -49,17 +63,13 @@ fn init_tracing(log_filter: &str, use_stderr: bool, terminal_ui: bool) -> Result
             .with(otlp_layer)
             .with(filter)
             .init();
-    } else if use_stderr {
+    } else {
+        // Logs always go to stderr, so stdout carries only the command's output
+        // in every format.
         let fmt = tracing_subscriber::fmt::layer()
             .with_target(false)
+            .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
             .with_writer(std::io::stderr);
-        tracing_subscriber::registry()
-            .with(otlp_layer)
-            .with(filter)
-            .with(fmt)
-            .init();
-    } else {
-        let fmt = tracing_subscriber::fmt::layer().with_target(false);
         tracing_subscriber::registry()
             .with(otlp_layer)
             .with(filter)
@@ -82,7 +92,8 @@ async fn main() -> Result<()> {
         {
             eprintln!("failed to render structured error: {render_error}");
         }
-        tracing::error!(
+        // Already printed above; logged at debug so the error is not shown twice.
+        tracing::debug!(
             category = %categorize_error(&err).code(),
             error = %render_error_message(&err, show_sensitive_config),
             "command failed"
@@ -108,19 +119,7 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
         && std::io::stdout().is_terminal()
         && std::env::var_os("ZAVORA_CLASSIC").is_none()
         && std::env::var("TERM").map_or(true, |term| term != "dumb");
-    init_tracing(
-        &cli.log_filter,
-        cli.output_format != OutputFormat::Text
-            || matches!(
-                cli.command,
-                Some(Commands::Mcp {
-                    command: McpCommands::Serve
-                }) | Some(Commands::Essentials {
-                    command: EssentialCommands::Serve { .. }
-                })
-            ),
-        terminal_ui,
-    )?;
+    init_tracing(&cli.log_filter, terminal_ui)?;
     if let Some(Commands::Essentials {
         command: EssentialCommands::Serve { server },
     }) = cli.command.as_ref()
@@ -219,7 +218,9 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
             })
             | Some(Commands::Ralph { .. })
     );
-    zavora_cli::tools::confirming::set_headless_mode(automation_command);
+    zavora_cli::tools::confirming::set_headless_mode(
+        automation_command || serves_remote_callers(cli.command.as_ref()),
+    );
     let started_at = Instant::now();
     telemetry.emit(
         "command.started",
@@ -864,7 +865,7 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
                             "routes": built.routes,
                             "source": team.source.label(),
                             "api_version": team.definition.api_version(),
-                            "adk_version": "2.1.0",
+                            "adk_version": zavora_cli::ADK_RUST_VERSION,
                         }),
                     );
                     let runner = build_runner_with_run_config(
@@ -983,7 +984,13 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
             } => run_mcp_prompts(&cfg, &server, name.as_deref(), arguments.as_deref(), json).await,
             McpCommands::Protocol { json } => run_mcp_protocol(json),
             McpCommands::Serve => {
-                zavora_cli::mcp_server::run_mcp_server().await?;
+                zavora_cli::mcp_server::run_mcp_server(
+                    zavora_cli::mcp_server::McpServePolicy::from_config(
+                        &cfg,
+                        headless_options.always_approve,
+                    ),
+                )
+                .await?;
                 Ok(())
             }
         },
@@ -1569,11 +1576,23 @@ fn report_degraded_surface(runtime_tools: &ResolvedRuntimeTools, command: &str) 
     }
 }
 
-fn approve_runtime_tools(runtime_tools: &ResolvedRuntimeTools, always_approve: bool) {
+/// Server mode answers HTTP callers and MCP serve answers an MCP client.
+/// Neither has a person at the terminal, so neither may wait on stdin for an
+/// approval; an unapproved call is refused with an error the caller receives.
+fn serves_remote_callers(command: Option<&Commands>) -> bool {
+    matches!(
+        command,
+        Some(Commands::Server {
+            command: ServerCommands::Serve { .. }
+        }) | Some(Commands::Mcp {
+            command: McpCommands::Serve
+        })
+    )
+}
+
+fn approve_runtime_tools(_runtime_tools: &ResolvedRuntimeTools, always_approve: bool) {
     if always_approve {
-        for tool in runtime_tools.tools() {
-            zavora_cli::tools::confirming::trust_tool(tool.name());
-        }
+        zavora_cli::tools::confirming::approve_all_tools();
     }
 }
 
@@ -1790,4 +1809,38 @@ async fn run_rag_ingest(path: &str) -> Result<()> {
         println!("Ingested {}", path);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{log_env_filter, serves_remote_callers};
+    use clap::Parser;
+    use zavora_cli::cli::Cli;
+
+    /// D-M7: server mode waited on its own stdin for approval, so an HTTP
+    /// request that needed one never returned.
+    #[test]
+    fn server_and_mcp_serve_never_wait_for_terminal_approval() {
+        for argv in [
+            &["zavora-cli", "server", "serve"][..],
+            &["zavora-cli", "mcp", "serve"][..],
+        ] {
+            let cli = Cli::try_parse_from(argv).expect("parses");
+            assert!(serves_remote_callers(cli.command.as_ref()), "{argv:?}");
+        }
+        let chat = Cli::try_parse_from(["zavora-cli", "chat"]).expect("parses");
+        assert!(!serves_remote_callers(chat.command.as_ref()));
+    }
+
+    /// D-M5: `RUST_LOG=debug` and `trace` hung model commands over HTTP/2
+    /// because of h2's debug output, so h2 stays at `info` unless named.
+    #[test]
+    fn blanket_debug_logging_keeps_h2_at_info() {
+        for filter in ["debug", "trace", "info,adk_model=debug"] {
+            let rendered = log_env_filter(filter).to_string();
+            assert!(rendered.contains("h2=info"), "{filter} -> {rendered}");
+        }
+        let explicit = log_env_filter("info,h2=debug").to_string();
+        assert!(!explicit.contains("h2=info"), "{explicit}");
+    }
 }

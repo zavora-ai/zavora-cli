@@ -1,4 +1,4 @@
-//! Portable, governed multi-agent teams backed by ADK-Rust 2.1.
+//! Portable, governed multi-agent teams backed by ADK-Rust 3.0.
 //!
 //! Zavora owns discovery and product UX. ADK owns validation, deterministic
 //! registry resolution, relationship governance, execution, and receipts.

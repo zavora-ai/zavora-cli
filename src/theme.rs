@@ -122,7 +122,8 @@ pub fn print_startup_banner(cfg: &RuntimeConfig) {
         })
         .unwrap_or_else(|| "workspace".to_string());
     println!();
-    println!("  {BOLD_CYAN}ZAVORA{RESET} {DIM}v{version} · ADK-Rust 2.0{RESET}");
+    let adk = crate::ADK_RUST_VERSION;
+    println!("  {BOLD_CYAN}ZAVORA{RESET} {DIM}v{version} · ADK-Rust {adk}{RESET}");
     println!(
         "  {DIM}workspace{RESET}  {workspace}  {DIM}session{RESET}  {}",
         cfg.session_id
@@ -296,7 +297,7 @@ const SPINNER_TIPS: &[&str] = &[
     "Use /delegate @agent <task> to fork a governed sub-agent",
     "Use file_edit for surgical changes — it's faster than fs_write",
     "Use glob and grep instead of shell find/grep — they're safer and structured",
-    "Use /agent to trust all tools for the session (agent mode)",
+    "Use /agent to trust fs_read, fs_write, and execute_bash for the session",
     "Use /memory recall to check what the agent remembers from past sessions",
     "Use /checkpoint save <label> to snapshot your session",
     "Use /model to switch models mid-conversation",

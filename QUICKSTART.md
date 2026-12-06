@@ -39,7 +39,7 @@ Add validation to the user registration endpoint and run the relevant tests.
 Plan the database migration first, then wait for my approval.
 ```
 
-Zavora streams Markdown and tool activity as it works. File writes, shell commands, GitHub changes, and external MCP tools are subject to the configured permission and confirmation rules.
+Zavora streams Markdown and tool activity as it works. File writes, shell commands, GitHub changes, and external MCP tools ask before they run; plain reads inside the workspace do not. `Shift+Tab` switches to PLAN, which refuses changes until you switch back. [`docs/PERMISSIONS.md`](docs/PERMISSIONS.md) explains approvals, and `Esc` cancels a running turn.
 
 ## 4. Control the two roles
 
@@ -107,7 +107,7 @@ zavora-cli mcp list
 zavora-cli mcp discover --server project-tools
 ```
 
-Zavora can also expose its own tools as an MCP server with `zavora-cli mcp serve`.
+Zavora can also expose its own tools as an MCP server with `zavora-cli mcp serve`. Calls that change anything run only when the server was started with approval for them, for example `zavora-cli --approve-tool fs_write mcp serve`.
 
 ## 7. Verify an installation
 

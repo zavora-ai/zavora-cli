@@ -368,7 +368,7 @@ fn chat_command_parser_reports_missing_arguments() {
     assert_eq!(
         parse_chat_command("/provider"),
         ParsedChatCommand::MissingArgument {
-            usage: "/provider <auto|gemini|openai|anthropic|deepseek|groq|ollama>"
+            usage: "/provider <auto|anthropic|openai|gemini|deepseek|groq|ollama|meta|baseten>"
         }
     );
 }
