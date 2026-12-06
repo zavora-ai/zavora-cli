@@ -103,15 +103,32 @@ fn test_default_context_window() {
     assert_eq!(model_context_window("gpt-5-mini", "openai"), 400_000);
     assert_eq!(model_context_window("gpt-4.1", "openai"), 1_000_000);
     assert_eq!(model_context_window("o3-mini", "openai"), 200_000);
+    for model in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"] {
+        assert_eq!(
+            model_context_window(model, "anthropic"),
+            1_000_000,
+            "{model}"
+        );
+    }
+    for model in [
+        "gemini-4-carbon",
+        "gemini-4-argon",
+        "gemini-4-neon",
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "gemini-3.5-flash-lite",
+    ] {
+        assert_eq!(model_context_window(model, "gemini"), 1_048_576, "{model}");
+    }
     assert_eq!(
-        model_context_window("claude-sonnet-4-20250514", "anthropic"),
+        model_context_window("deepseek-flash", "deepseek"),
         1_000_000
     );
-    assert_eq!(model_context_window("deepseek-chat", "deepseek"), 128_000);
     assert_eq!(
-        model_context_window("llama-4-scout-17b-16e-instruct", "groq"),
-        131_072
+        model_context_window("deepseek-v4-pro", "deepseek"),
+        1_000_000
     );
+    assert_eq!(model_context_window("openai/gpt-oss-120b", "groq"), 131_072);
 }
 
 #[test]

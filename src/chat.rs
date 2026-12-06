@@ -254,19 +254,34 @@ pub fn model_picker_options(provider: Provider) -> Vec<ModelPickerOption> {
     match provider {
         Provider::Gemini => vec![
             ModelPickerOption {
-                id: "gemini-2.5-flash",
+                id: "gemini-4-carbon",
                 context_window: "1M",
-                description: "fast balanced default",
+                description: "flagship, planner default",
             },
             ModelPickerOption {
-                id: "gemini-3-pro",
-                context_window: "2M",
-                description: "most capable, deep reasoning",
+                id: "gemini-4-argon",
+                context_window: "1M",
+                description: "flagship",
             },
             ModelPickerOption {
-                id: "gemini-2.5-pro",
+                id: "gemini-4-neon",
                 context_window: "1M",
-                description: "strong reasoning, stable",
+                description: "flagship",
+            },
+            ModelPickerOption {
+                id: "gemini-4-hydrogen",
+                context_window: "1M",
+                description: "balanced, worker default",
+            },
+            ModelPickerOption {
+                id: "gemini-3.8-flash",
+                context_window: "1M",
+                description: "fast balanced",
+            },
+            ModelPickerOption {
+                id: "gemini-3.5-flash-lite",
+                context_window: "1M",
+                description: "low-cost, high-volume",
             },
         ],
         Provider::Openai => crate::model_catalog::models_for_provider(Provider::Openai)
@@ -279,43 +294,43 @@ pub fn model_picker_options(provider: Provider) -> Vec<ModelPickerOption> {
             .collect(),
         Provider::Anthropic => vec![
             ModelPickerOption {
-                id: "claude-sonnet-4-20250514",
+                id: "claude-opus-5-5",
                 context_window: "1M",
-                description: "balanced default",
+                description: "most capable, planner default",
             },
             ModelPickerOption {
-                id: "claude-opus-4-6",
+                id: "claude-sonnet-5-5",
                 context_window: "1M",
-                description: "most capable, agentic",
+                description: "balanced, worker default",
             },
             ModelPickerOption {
-                id: "claude-3-5-haiku-latest",
-                context_window: "200k",
-                description: "fast low-latency",
+                id: "claude-haiku-5-5",
+                context_window: "1M",
+                description: "fast, low-cost",
             },
         ],
         Provider::Deepseek => vec![
             ModelPickerOption {
-                id: "deepseek-chat",
-                context_window: "128k",
-                description: "general conversation default",
+                id: "deepseek-flash",
+                context_window: "1M",
+                description: "general default",
             },
             ModelPickerOption {
-                id: "deepseek-reasoner",
-                context_window: "128k",
-                description: "reasoning-focused",
+                id: "deepseek-v4-pro",
+                context_window: "1M",
+                description: "reasoning, planner default",
             },
         ],
         Provider::Groq => vec![
             ModelPickerOption {
-                id: "llama-3.3-70b-versatile",
+                id: "openai/gpt-oss-120b",
                 context_window: "131k",
                 description: "balanced default",
             },
             ModelPickerOption {
-                id: "llama-4-scout-17b-16e-instruct",
+                id: "openai/gpt-oss-20b",
                 context_window: "131k",
-                description: "Llama 4, fast MoE",
+                description: "fast, low-cost",
             },
             ModelPickerOption {
                 id: "deepseek-r1-distill-llama-70b",
@@ -435,6 +450,31 @@ pub fn print_model_catalog(cfg: &RuntimeConfig) {
         cfg.planner_provider, cfg.planner_model, cfg.planner_call_budget
     );
     println!();
+    // The quota-pool catalog describes OpenAI only; other providers list their picker.
+    if cfg.worker_provider != Provider::Openai && cfg.planner_provider != Provider::Openai {
+        let mut providers = vec![cfg.worker_provider];
+        if cfg.planner_provider != cfg.worker_provider {
+            providers.push(cfg.planner_provider);
+        }
+        for provider in providers {
+            println!("  {BOLD}{provider} models{RESET}");
+            for option in model_picker_options(provider) {
+                let selected = if option.id == cfg.worker_model {
+                    " ← worker"
+                } else if option.id == cfg.planner_model {
+                    " ← planner"
+                } else {
+                    ""
+                };
+                println!(
+                    "  {:<31} {:<7} {}{}",
+                    option.id, option.context_window, option.description, selected,
+                );
+            }
+            println!();
+        }
+        return;
+    }
     println!("  {BOLD}OpenAI models available to this project{RESET}");
     for pool in [
         crate::model_catalog::QuotaPool::Premium1M,
@@ -467,7 +507,15 @@ pub fn print_model_catalog(cfg: &RuntimeConfig) {
         }
     }
     println!();
-    println!("  {DIM}Unavailable: gpt-4.5-preview-2025-02-27 retired on 2025-07-14.{RESET}");
+    for model in crate::model_catalog::openai_models()
+        .into_iter()
+        .filter(|model| !model.active)
+    {
+        println!(
+            "  {DIM}Unavailable: {} {}.{RESET}",
+            model.id, model.description
+        );
+    }
     println!(
         "  {DIM}Pools are shared across their model group. Provider usage is authoritative; Zavora only bounds local planner calls.{RESET}"
     );

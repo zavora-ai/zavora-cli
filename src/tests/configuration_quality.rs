@@ -86,6 +86,70 @@ retrieval_min_score = 2
 }
 
 #[test]
+fn explicit_providers_win_over_the_profile_and_detected_credentials() {
+    let dir = tempdir().expect("temp directory should create");
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+        &path,
+        r#"
+[profiles.default]
+provider = "deepseek"
+planner_provider = "groq"
+"#,
+    )
+    .expect("config should write");
+    let profiles = load_profiles(path.to_string_lossy().as_ref()).expect("profiles should load");
+
+    let from_profile = resolve_runtime_config(
+        &test_cli(path.to_string_lossy().as_ref(), "default"),
+        &profiles,
+    )
+    .expect("profile config should resolve");
+    assert_eq!(from_profile.worker_provider, Provider::Deepseek);
+    assert_eq!(from_profile.worker_model, "deepseek-flash");
+    assert_eq!(from_profile.planner_provider, Provider::Groq);
+    assert_eq!(from_profile.planner_model, "openai/gpt-oss-120b");
+
+    let mut cli = test_cli(path.to_string_lossy().as_ref(), "default");
+    cli.worker_provider = Some(Provider::Anthropic);
+    cli.planner_provider = Some(Provider::Gemini);
+    let from_cli = resolve_runtime_config(&cli, &profiles).expect("CLI config should resolve");
+    assert_eq!(from_cli.worker_provider, Provider::Anthropic);
+    assert_eq!(from_cli.worker_model, "claude-sonnet-5-5");
+    assert_eq!(from_cli.planner_provider, Provider::Gemini);
+    assert_eq!(from_cli.planner_model, "gemini-4-carbon");
+}
+
+#[test]
+fn an_auto_profile_resolves_to_a_concrete_provider_and_its_defaults() {
+    let dir = tempdir().expect("temp directory should create");
+    let path = dir.path().join("config.toml");
+    // `zavora-cli setup` writes this profile when the user skips provider selection.
+    std::fs::write(&path, "[profiles.default]\nprovider = \"auto\"\n")
+        .expect("config should write");
+    let profiles = load_profiles(path.to_string_lossy().as_ref()).expect("profiles should load");
+    let cfg = resolve_runtime_config(
+        &test_cli(path.to_string_lossy().as_ref(), "default"),
+        &profiles,
+    )
+    .expect("runtime config should resolve");
+
+    // The provider depends on the credentials in the test environment; the
+    // invariant is that no role is left on `auto` with another vendor's model.
+    let detected = crate::provider::resolve_provider_choice(None);
+    assert_eq!(cfg.worker_provider, detected);
+    assert_eq!(cfg.planner_provider, detected);
+    assert_eq!(
+        cfg.worker_model,
+        crate::model_catalog::default_model(detected, crate::model_catalog::ModelRole::Worker)
+    );
+    assert_eq!(
+        cfg.planner_model,
+        crate::model_catalog::default_model(detected, crate::model_catalog::ModelRole::Planner)
+    );
+}
+
+#[test]
 fn agent_catalog_local_overrides_global_with_deterministic_precedence() {
     let dir = tempdir().expect("temp directory should create");
     let global = dir.path().join("global-agents.toml");

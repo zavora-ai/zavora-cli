@@ -31,6 +31,8 @@ pub fn run_profiles_show(cfg: &RuntimeConfig) -> Result<()> {
         "Model: {}",
         cfg.model.as_deref().unwrap_or("<provider-default>")
     );
+    println!("Planner provider: {:?}", cfg.planner_provider);
+    println!("Planner model: {}", cfg.planner_model);
     println!("App: {}", cfg.app_name);
     println!("User: {}", cfg.user_id);
     println!(

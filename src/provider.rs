@@ -72,16 +72,7 @@ fn resolve_model_route(
     configured_model: &str,
     role: ModelRole,
 ) -> Result<(Arc<dyn Llm>, Provider, String)> {
-    let provider = match configured_provider {
-        Provider::Auto => detect_provider().ok_or_else(|| {
-            anyhow::anyhow!(
-                "no provider could be auto-detected. Run 'zavora-cli setup' or set one of \
-                 GOOGLE_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, DEEPSEEK_API_KEY, GROQ_API_KEY, \
-                 META_API_KEY, BASETEN_API_KEY, or use --provider ollama"
-            )
-        })?,
-        p => p,
-    };
+    let provider = resolve_provider_choice(Some(configured_provider));
     let model_name = if configured_model.trim().is_empty() {
         default_model(provider, role).to_string()
     } else {
@@ -185,32 +176,46 @@ fn resolve_api_key(cfg: &RuntimeConfig, provider: Provider, env_name: &str) -> R
         })
 }
 
+/// Credentials that identify each provider, in detection order.
+const PROVIDER_CREDENTIALS: &[(Provider, &[&str])] = &[
+    (Provider::Anthropic, &["ANTHROPIC_API_KEY"]),
+    (Provider::Openai, &["OPENAI_API_KEY"]),
+    (Provider::Deepseek, &["DEEPSEEK_API_KEY"]),
+    (Provider::Groq, &["GROQ_API_KEY"]),
+    (Provider::Baseten, &["BASETEN_API_KEY"]),
+    (Provider::Meta, &["META_API_KEY", "MODEL_API_KEY"]),
+    (Provider::Gemini, &["GOOGLE_API_KEY"]),
+    (Provider::Ollama, &["OLLAMA_HOST"]),
+];
+
+/// Returns the first provider, in the order Anthropic, OpenAI, DeepSeek, Groq,
+/// Baseten, Meta, Gemini, Ollama, whose credential is set in the environment.
 pub fn detect_provider() -> Option<Provider> {
-    if env_present("OPENAI_API_KEY") {
-        return Some(Provider::Openai);
+    detect_provider_with(env_present)
+}
+
+fn detect_provider_with(credential_present: impl Fn(&str) -> bool) -> Option<Provider> {
+    PROVIDER_CREDENTIALS
+        .iter()
+        .find(|(_, variables)| variables.iter().any(|name| credential_present(name)))
+        .map(|(provider, _)| *provider)
+}
+
+/// Resolves a configured provider choice to a concrete provider.
+///
+/// An explicit provider is returned unchanged. No choice, or `auto`, selects the
+/// provider whose credential is set ([`detect_provider`]), and Anthropic when none
+/// is, so a missing key is reported against the provider the user is most likely
+/// to configure instead of a vendor they never chose.
+pub fn resolve_provider_choice(choice: Option<Provider>) -> Provider {
+    resolve_provider_choice_with(choice, detect_provider())
+}
+
+fn resolve_provider_choice_with(choice: Option<Provider>, detected: Option<Provider>) -> Provider {
+    match choice {
+        None | Some(Provider::Auto) => detected.unwrap_or(Provider::Anthropic),
+        Some(provider) => provider,
     }
-    if env_present("ANTHROPIC_API_KEY") {
-        return Some(Provider::Anthropic);
-    }
-    if env_present("DEEPSEEK_API_KEY") {
-        return Some(Provider::Deepseek);
-    }
-    if env_present("GROQ_API_KEY") {
-        return Some(Provider::Groq);
-    }
-    if env_present("BASETEN_API_KEY") {
-        return Some(Provider::Baseten);
-    }
-    if env_present("META_API_KEY") || env_present("MODEL_API_KEY") {
-        return Some(Provider::Meta);
-    }
-    if env_present("GOOGLE_API_KEY") {
-        return Some(Provider::Gemini);
-    }
-    if env_present("OLLAMA_HOST") {
-        return Some(Provider::Ollama);
-    }
-    None
 }
 
 pub fn env_present(key: &str) -> bool {
@@ -233,6 +238,109 @@ pub fn parse_provider_name(value: &str) -> Result<Provider> {
 mod tests {
     use super::*;
     use crate::model_catalog::ModelRole;
+
+    fn present<'a>(keys: &'a [&'a str]) -> impl Fn(&str) -> bool + 'a {
+        move |name| keys.contains(&name)
+    }
+
+    #[test]
+    fn detection_follows_the_credential_that_is_present() {
+        assert_eq!(detect_provider_with(present(&[])), None);
+        for (key, provider) in [
+            ("ANTHROPIC_API_KEY", Provider::Anthropic),
+            ("OPENAI_API_KEY", Provider::Openai),
+            ("DEEPSEEK_API_KEY", Provider::Deepseek),
+            ("GROQ_API_KEY", Provider::Groq),
+            ("BASETEN_API_KEY", Provider::Baseten),
+            ("META_API_KEY", Provider::Meta),
+            ("MODEL_API_KEY", Provider::Meta),
+            ("GOOGLE_API_KEY", Provider::Gemini),
+            ("OLLAMA_HOST", Provider::Ollama),
+        ] {
+            assert_eq!(
+                detect_provider_with(present(&[key])),
+                Some(provider),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn detection_prefers_anthropic_then_openai_and_puts_gemini_last_among_keys() {
+        assert_eq!(
+            detect_provider_with(present(&["OPENAI_API_KEY", "ANTHROPIC_API_KEY"])),
+            Some(Provider::Anthropic)
+        );
+        assert_eq!(
+            detect_provider_with(present(&["GOOGLE_API_KEY", "OPENAI_API_KEY"])),
+            Some(Provider::Openai)
+        );
+        assert_eq!(
+            detect_provider_with(present(&["GOOGLE_API_KEY", "META_API_KEY"])),
+            Some(Provider::Meta)
+        );
+        assert_eq!(
+            detect_provider_with(present(&["OLLAMA_HOST", "GOOGLE_API_KEY"])),
+            Some(Provider::Gemini)
+        );
+    }
+
+    #[test]
+    fn an_unset_or_auto_choice_follows_detection_and_falls_back_to_anthropic() {
+        assert_eq!(
+            resolve_provider_choice_with(None, None),
+            Provider::Anthropic
+        );
+        assert_eq!(
+            resolve_provider_choice_with(Some(Provider::Auto), None),
+            Provider::Anthropic
+        );
+        assert_eq!(
+            resolve_provider_choice_with(None, Some(Provider::Openai)),
+            Provider::Openai
+        );
+        assert_eq!(
+            resolve_provider_choice_with(Some(Provider::Auto), Some(Provider::Deepseek)),
+            Provider::Deepseek
+        );
+    }
+
+    #[test]
+    fn an_explicit_choice_wins_over_a_detected_credential() {
+        assert_eq!(
+            resolve_provider_choice_with(Some(Provider::Openai), Some(Provider::Anthropic)),
+            Provider::Openai
+        );
+        assert_eq!(
+            resolve_provider_choice_with(Some(Provider::Gemini), None),
+            Provider::Gemini
+        );
+    }
+
+    #[test]
+    fn every_picker_offers_its_provider_defaults() {
+        for provider in [
+            Provider::Gemini,
+            Provider::Openai,
+            Provider::Anthropic,
+            Provider::Deepseek,
+            Provider::Groq,
+            Provider::Ollama,
+            Provider::Meta,
+            Provider::Baseten,
+        ] {
+            let options = crate::chat::model_picker_options(provider);
+            for role in [ModelRole::Worker, ModelRole::Planner] {
+                let model = default_model(provider, role);
+                assert!(
+                    options.iter().any(|option| option.id == model),
+                    "{provider:?} picker must offer its {} default {model}",
+                    role.label()
+                );
+                assert!(validate_model_for_provider(provider, model).is_ok());
+            }
+        }
+    }
 
     #[test]
     fn meta_provider_only_accepts_muse_models() {
