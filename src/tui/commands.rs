@@ -19,6 +19,15 @@ pub(super) async fn dispatch_tui_command(
     telemetry: &TelemetrySink,
     tx: &tokio::sync::mpsc::UnboundedSender<UiEvent>,
 ) -> bool {
+    // A run a command starts (`/delegate`, `/spawn`, `/ralph`) starts in the
+    // Workspace's current mode.
+    #[cfg(feature = "governed-core")]
+    {
+        cfg.mode = Some(app.mode.work());
+        if let Err(error) = crate::governed::set_session_mode(cfg, app.mode.work()).await {
+            tracing::warn!(%error, "failed to record the Workspace mode");
+        }
+    }
     match command {
         ChatCommand::Exit => return true,
         ChatCommand::Help => app.palette = Some(PaletteState::default()),
@@ -228,16 +237,39 @@ pub(super) async fn dispatch_tui_command(
             Ok(message) => app.push_system(format!("✓ {message}")),
             Err(error) => app.push_system(format!("Cannot undo: {error}")),
         },
+        #[cfg(feature = "governed-core")]
+        ChatCommand::Allow(pattern) => {
+            app.push_system(
+                crate::governed::rules::command(cfg, &format!("allow-session {pattern}")).await,
+            );
+        }
+        #[cfg(feature = "governed-core")]
+        ChatCommand::Deny(pattern) => {
+            app.push_system(crate::governed::rules::command(cfg, &format!("deny {pattern}")).await);
+        }
+        #[cfg(not(feature = "governed-core"))]
         ChatCommand::Allow(pattern) => {
             crate::tools::confirming::trust_tool(&pattern);
             app.push_system(format!("Session rule added: always allow `{pattern}`."));
         }
+        #[cfg(not(feature = "governed-core"))]
         ChatCommand::Deny(pattern) => {
             crate::tools::confirming::deny_tool(&pattern);
             app.push_system(format!(
                 "Session rule added: always deny `{pattern}`. Deny rules override allow rules."
             ));
         }
+        ChatCommand::Permissions(argument) => {
+            #[cfg(feature = "governed-core")]
+            app.push_system(crate::governed::rules::command(cfg, &argument).await);
+            #[cfg(not(feature = "governed-core"))]
+            {
+                let _ = argument;
+                app.push_system(crate::governance::PERMISSIONS_NEED_GOVERNED_CORE);
+            }
+        }
+        // The Workspace handles `/mode` before commands are parsed.
+        ChatCommand::Mode(_) => {}
         ChatCommand::Freeze(reason) => {
             crate::governance::freeze(&reason);
             app.push_system(crate::governance::freeze_notice());
@@ -266,6 +298,8 @@ pub(super) async fn dispatch_tui_command(
                     detail:
                         "Trust fs_read, fs_write, and execute_bash for the rest of this session?"
                             .into(),
+                    options: Default::default(),
+                    editing: false,
                     response: None,
                     enables_agent_mode: true,
                 });

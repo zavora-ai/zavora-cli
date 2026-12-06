@@ -34,6 +34,7 @@ answers that those modes need the governed core.
 | What asks | Each tool's own confirmation wrapper | The harness's mode table, answered by the same approvals |
 | PLAN | Zavora's tool wrappers refuse changes | The harness refuses edits, commands and tools with effects; `exit_plan_mode` asks to leave |
 | `/agent` | Trusts the core tools for the session | `/mode auto` |
+| Approvals | `Y`, `T`, `N`; session trust per tool | `Y`, `T`, `A`, `E`, `N`; standing rules (`/permissions`) |
 | `.adk/harness.toml` | Ignored | Read in a trusted folder: its `mode` may only tighten, its hooks run as workspace hooks |
 | Specialists, configured subagents, `plan_work` | Tools | Delegates: callable in every mode; the calls they make are decided by the same policy |
 | Teams (`zavora-cli teams run`), `mcp serve`, durable workers | Unchanged | Unchanged: team members stay plain agents under the team runner's rules, and `mcp serve` exposes Zavora's tools directly |
@@ -87,7 +88,8 @@ instead.
 | PLAN and shell commands | PLAN refuses every shell command while the shell runs on the host; read-only commands (`git status`) ran in PLAN before | Switch to BUILD for commands until the sandboxed shell lands |
 | A project `.adk/harness.toml` with `sandbox = true` | The shell is turned off (the OS sandbox is not in this build); with `fail_if_unavailable = true` the worker refuses to start | Remove the keys, or wait for the sandboxed shell |
 | `bash` environment | Commands get `PATH`, `HOME`, `LANG`, `LC_ALL`, `TMPDIR`, `TERM`, `USER` and `SHELL` only; the caller's other variables, provider keys included, are not passed on | Set what a command needs in the command itself, or in a project script |
-| `tool_confirmation_mode = "always"` | Starts sessions in BUILD (ask); reads no longer ask | Add `always_ask = ["read_file", "glob", "grep"]` to keep asking for reads |
+| `tool_confirmation_mode = "always"` | Starts sessions in BUILD and adds `always_ask = ["*"]`: every call asks, reads included, and no standing rule answers | Use `mcp-only` and standing rules to ask less |
+| Old tool names in configuration | Work, with one note per process naming the new names | Rename them; the old names stop working in Zavora 3.0 |
 
 ## Approvals
 
@@ -97,15 +99,22 @@ rule or an ask rule, which are decided first:
 
 | Approval | Answers |
 |---|---|
-| `--always-approve` | Every call that needs approval |
-| `--approve-tool PATTERN` | Matching calls |
-| Profile `permission_rules.always_allow` | Matching calls the mode holds; never an `always_ask` rule |
-| `T` (trust for the session), `/allow` | That tool for the session, for the agent that asked |
+| `--always-approve` | Every call that needs approval, except `exit_plan_mode`, which always shows the plan |
+| `--approve-tool PATTERN` | Matching calls, an ask rule's included |
+| Profile `permission_rules.always_allow` | Matching calls the mode holds, as standing rules; never an `always_ask` rule |
+| `A`, `/permissions allow` | Standing rules kept in `~/.zavora/rules/` |
+| `T`, `/allow` | Standing rules for this session |
 | Read-only shell commands (`git status`, `ls`) | Run without a prompt in BUILD and AUTO, as before |
 
-A run with nobody to ask (headless, `server serve`) refuses a call that needs
-approval and says how to allow it. [`MODES.md`](MODES.md#standing-approvals)
-covers standing approvals.
+One prompter answers for every surface: the Workspace card (`Y`, `T`, `A`, `E`,
+`N`), the classic `[y/n/t/a/e]` prompt, and, for a run with nobody to ask
+(headless, `server serve`), a refusal that says how to allow the call.
+[`MODES.md`](MODES.md#standing-approvals) covers standing approvals, the card
+and `/permissions`.
+
+Team members (`zavora-cli teams run`) are plain agents, so standing rules do not
+apply to them; their approval card offers `Y`, `T` and `N`, and `E` for a
+governed team relationship ([`TEAMS.md`](TEAMS.md)).
 
 ## Folder trust
 

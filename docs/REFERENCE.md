@@ -205,11 +205,12 @@ Workspace) lists them with usage.
 | Work | `/teams`, `/todos`, `/delegate`, `/parallel`, `/spawn`, `/runs`, `/send`, `/cancel`, `/ralph` |
 | Models | `/models`, `/provider`, `/model`, `/worker`, `/planner-provider`, `/planner` |
 | Settings | `/width`, `/activity`, `/keys`, `/autocompact` |
-| Safety | `/allow PATTERN`, `/deny PATTERN`, `/agent` (`/mode auto` with the governed core), `/freeze [reason]`, `/unfreeze` ([kill switch](KILL_SWITCH.md)), `/trust [grant\|revoke]` ([folder trust](FOLDER_TRUST.md)) |
+| Safety | `/allow PATTERN`, `/deny PATTERN`, `/permissions [list\|allow P\|deny P\|revoke N]` (governed core; [`MODES.md`](MODES.md#standing-approvals)), `/agent` (`/mode auto` with the governed core), `/freeze [reason]`, `/unfreeze` ([kill switch](KILL_SWITCH.md)), `/trust [grant\|revoke]` ([folder trust](FOLDER_TRUST.md)) |
 | Utilities | `/memory recall\|remember\|forget`, `/time [expression]` |
 
-`/clear`, `/mode`, `/shell`, `/copy`, `/mouse`, `/export`, `/width`, `/activity`,
-and `/keys` are Workspace-only.
+`/clear`, `/shell`, `/copy`, `/mouse`, `/export`, `/width`, `/activity`,
+and `/keys` are Workspace-only. `/mode` works in the classic chat with the
+governed core.
 
 ## Exit codes
 

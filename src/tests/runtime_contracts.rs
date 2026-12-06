@@ -353,6 +353,16 @@ fn chat_command_parser_recognizes_built_in_commands() {
         parse_chat_command("/model"),
         ParsedChatCommand::Command(ChatCommand::Model(None))
     );
+    // Both chats parse `/mode` and `/permissions`; a build without the governed
+    // core answers them with what they need.
+    assert_eq!(
+        parse_chat_command("/mode plan"),
+        ParsedChatCommand::Command(ChatCommand::Mode("plan".to_string()))
+    );
+    assert_eq!(
+        parse_chat_command("/permissions revoke 2"),
+        ParsedChatCommand::Command(ChatCommand::Permissions("revoke 2".to_string()))
+    );
     assert_eq!(
         parse_chat_command("/resume work-session"),
         ParsedChatCommand::Command(ChatCommand::Sessions("work-session".to_string()))

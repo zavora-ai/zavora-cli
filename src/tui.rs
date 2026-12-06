@@ -32,7 +32,9 @@ use crate::runner::{ResolvedRuntimeTools, ToolConfirmationSettings, build_single
 use crate::session::build_session_service;
 use crate::streaming::{UiEvent, run_prompt, run_prompt_to_ui};
 use crate::telemetry::TelemetrySink;
-use crate::tools::confirming::{ApprovalDecision, clear_approval_bridge, install_approval_bridge};
+use crate::tools::confirming::{
+    ApprovalAnswer, ApprovalDecision, clear_approval_bridge, install_approval_bridge,
+};
 
 const ORANGE: Color = Color::Rgb(255, 105, 70);
 const PANEL: Color = Color::Reset;
@@ -220,7 +222,11 @@ struct PendingApproval {
     agent: String,
     tool: String,
     detail: String,
-    response: Option<tokio::sync::oneshot::Sender<ApprovalDecision>>,
+    /// The governed core's extra answers (`a`, `e`) and the plan view.
+    options: crate::tools::confirming::CardOptions,
+    /// `e` was pressed: the composer holds the arguments being edited.
+    editing: bool,
+    response: Option<tokio::sync::oneshot::Sender<crate::tools::confirming::ApprovalAnswer>>,
     enables_agent_mode: bool,
 }
 
@@ -829,6 +835,7 @@ pub async fn run_tui_chat(
     #[cfg(feature = "governed-core")]
     {
         app.mode = Mode::from_work(crate::governed::session_mode(&cfg).await);
+        cfg.mode = Some(app.mode.work());
     }
     // Mirrors the terminal's actual mouse-reporting state so the loop only
     // issues a control sequence when it genuinely changes. Matches both
@@ -858,6 +865,8 @@ pub async fn run_tui_chat(
                         agent: request.agent,
                         tool: request.tool,
                         detail: request.detail,
+                        options: request.options,
+                        editing: false,
                         response: Some(request.response),
                         enables_agent_mode: false,
                     });

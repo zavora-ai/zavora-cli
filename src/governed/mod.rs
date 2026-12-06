@@ -34,6 +34,9 @@ use crate::governance::rules::{
 use crate::hooks::{HookConfig, HookPoint};
 use crate::tool_policy::{any_pattern_matches, matches_wildcard};
 
+pub mod prompter;
+pub mod rules;
+
 #[cfg(test)]
 mod tests;
 
@@ -424,6 +427,8 @@ pub struct WorkerParts {
     pub delegates: Vec<String>,
     pub tool_timeout: Duration,
     pub max_turns: Option<u32>,
+    /// Who answers held calls; `None` is the surface's [`prompter::ZavoraPrompter`].
+    pub prompter: Option<Arc<dyn adk_harness::ApprovalPrompter>>,
 }
 
 /// Builds the worker as a harness agent, for the root of Zavora's runner.
@@ -521,10 +526,162 @@ pub fn build_worker(cfg: Option<&RuntimeConfig>, parts: WorkerParts) -> Result<A
     if !shell {
         builder = builder.without_shell();
     }
+    // Held calls go to the surface's person through one prompter; standing
+    // rules (configuration first, then grants) answer the harness's approvals.
+    if let Some(cfg) = cfg {
+        warn_legacy_names(cfg);
+        let rules = crate::tool_surface::effective_permission_rules(cfg);
+        let policy = crate::governance::rules::PermissionPolicy::from_rules(&rules).unwrap_or_else(
+            |error| crate::governance::rules::PermissionPolicy::fail_closed(error.to_string()),
+        );
+        let store: Arc<dyn adk_harness::StandingRuleStore> =
+            Arc::new(rules::ZavoraRuleStore::for_config(cfg));
+        let prompter = parts.prompter.clone().unwrap_or_else(|| {
+            Arc::new(
+                prompter::ZavoraPrompter::new(Arc::new(policy), &cfg.approve_tool)
+                    .with_session_rules(store.clone(), cfg),
+            )
+        });
+        builder = builder.prompter(prompter).standing_rules(store);
+    }
     let worker = builder
         .build()
         .map_err(|error| anyhow!("failed to build the governed worker: {error}"))?;
-    Ok(worker.agent())
+    Ok(match worker.runtime().confirmation_handler().cloned() {
+        Some(handler) => Arc::new(GovernedWorker {
+            inner: worker.agent(),
+            handler,
+        }),
+        None => worker.agent(),
+    })
+}
+
+/// Zavora's old tool names in `cfg`, as configuration names them.
+pub fn legacy_names_in(cfg: &RuntimeConfig) -> Vec<&'static str> {
+    let rules = &cfg.permission_rules;
+    let patterns = rules
+        .always_allow
+        .iter()
+        .chain(&rules.always_deny)
+        .chain(&rules.always_ask)
+        .map(|pattern| pattern.0.as_str())
+        .chain(cfg.approve_tool.iter().map(String::as_str))
+        .chain(cfg.require_confirm_tool.iter().map(String::as_str))
+        .chain(cfg.agent_allow_tools.iter().map(String::as_str))
+        .chain(cfg.agent_deny_tools.iter().map(String::as_str))
+        .chain(
+            cfg.hooks
+                .values()
+                .flatten()
+                .filter_map(|hook| hook.matcher.as_deref()),
+        )
+        .collect::<Vec<_>>();
+    TOOL_RENAMES
+        .iter()
+        .map(|(legacy, _)| *legacy)
+        .filter(|legacy| {
+            patterns.iter().any(|pattern| {
+                let tool = crate::governance::rules::split_pattern(pattern.trim()).0;
+                tool == *legacy
+            })
+        })
+        .collect()
+}
+
+/// One note per process when configuration uses Zavora's old tool names.
+fn warn_legacy_names(cfg: &RuntimeConfig) {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    let legacy = legacy_names_in(cfg);
+    if legacy.is_empty() {
+        return;
+    }
+    WARNED.call_once(|| {
+        let renamed = legacy
+            .iter()
+            .map(|name| {
+                let new = TOOL_RENAMES
+                    .iter()
+                    .find(|(old, _)| old == name)
+                    .map_or(*name, |(_, new)| *new);
+                format!("{name} → {new}")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        tracing::warn!(%renamed, "configuration uses old tool names");
+        eprintln!(
+            "note: your configuration names tools by their old names ({renamed}). Both names \
+             work; the old ones are deprecated and will stop working in Zavora 3.0. See \
+             docs/GOVERNED_CORE.md#tool-names."
+        );
+    });
+}
+
+/// The harness agent with its prompting handler installed on every run.
+///
+/// Zavora's surfaces build the run config before the worker, so the run
+/// config carries Zavora's own approval handler; the worker replaces it with
+/// the harness's, which applies standing rules and asks the prompter.
+struct GovernedWorker {
+    inner: Arc<dyn Agent>,
+    handler: Arc<dyn adk_rust::ToolConfirmationHandler>,
+}
+
+#[adk_rust::async_trait]
+impl Agent for GovernedWorker {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn description(&self) -> &str {
+        self.inner.description()
+    }
+
+    fn sub_agents(&self) -> &[Arc<dyn Agent>] {
+        self.inner.sub_agents()
+    }
+
+    fn topology(&self) -> Option<adk_rust::AgentTopology> {
+        self.inner.topology()
+    }
+
+    fn capabilities(&self) -> adk_rust::AgentCapabilities {
+        self.inner.capabilities()
+    }
+
+    fn supports_agent_transfer(&self) -> bool {
+        self.inner.supports_agent_transfer()
+    }
+
+    fn transfer_targets_for(&self, agent_name: &str) -> Option<Vec<String>> {
+        self.inner.transfer_targets_for(agent_name)
+    }
+
+    fn configure_run(&self, agent_name: &str, config: &mut adk_rust::RunConfig) {
+        self.inner.configure_run(agent_name, config);
+        config.tool_confirmation_handler = Some(self.handler.clone());
+    }
+
+    async fn close(&self) {
+        self.inner.close().await;
+    }
+
+    async fn prewarm(&self) -> adk_rust::Result<()> {
+        self.inner.prewarm().await
+    }
+
+    async fn screen_user_input(
+        &self,
+        content: &adk_rust::Content,
+    ) -> adk_rust::Result<Option<adk_rust::Content>> {
+        self.inner.screen_user_input(content).await
+    }
+
+    async fn run(
+        &self,
+        ctx: Arc<dyn adk_rust::InvocationContext>,
+    ) -> adk_rust::Result<adk_rust::EventStream> {
+        self.inner.run(ctx).await
+    }
 }
 
 /// Renames a Zavora tool whose name a harness tool uses (`web_fetch`), so both
