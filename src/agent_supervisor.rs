@@ -792,7 +792,14 @@ pub async fn launch_worker(
             "ZAVORA_WORKER_PROVIDER",
             format!("{:?}", options.cfg.worker_provider).to_ascii_lowercase(),
         )
-        .env("ZAVORA_WORKER_MODEL", &options.cfg.worker_model);
+        .env("ZAVORA_WORKER_MODEL", &options.cfg.worker_model)
+        // The parent's planner route, so a worker started with `--provider`
+        // plans on the same provider instead of detecting one again.
+        .env(
+            "ZAVORA_PLANNER_PROVIDER",
+            format!("{:?}", options.cfg.planner_provider).to_ascii_lowercase(),
+        )
+        .env("ZAVORA_PLANNER_MODEL", &options.cfg.planner_model);
     if !explicit_config && trusted {
         command.env(crate::config::PROJECT_CONFIG_ENV, &config_path);
     }

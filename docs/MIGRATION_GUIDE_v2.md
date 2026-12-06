@@ -21,7 +21,7 @@ provider = "openai"
 model = "gpt-4.1-2025-04-14"
 ```
 
-`provider` and `model` now act as worker aliases. To control both roles, use:
+`provider` routes both roles and `model` sets the worker model; the planner uses the provider's planner default. To set each role, use:
 
 ```toml
 [profiles.default]
@@ -42,7 +42,7 @@ ZAVORA_PLANNER_MODEL
 ZAVORA_PLANNER_CALL_BUDGET
 ```
 
-The v1 `ZAVORA_PROVIDER` and `ZAVORA_MODEL` variables still select the worker.
+The v1 `ZAVORA_PROVIDER` variable selects the provider for both roles, and `ZAVORA_MODEL` the worker model. A role's own variable or key (`ZAVORA_PLANNER_PROVIDER`, `planner_provider`) keeps that role on its own provider.
 
 ## Credentials
 

@@ -106,6 +106,23 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
 
 ### Changed
 
+- `--provider`, `ZAVORA_PROVIDER` and the profile's `provider` choose the
+  provider for both the worker and the planner. A role's own setting
+  (`--worker-provider`, `--planner-provider`, their variables, profile
+  `worker_provider`/`planner_provider`) still moves that role alone, the
+  command line beats the profile, and with no provider set both roles follow
+  the detected credential as before. Previously the planner ignored
+  `--provider` and followed key detection, so an Anthropic key with
+  `--provider openai` ran the worker on OpenAI and the planner on Anthropic.
+- A model set beside a provider stays with it: when a higher layer picks
+  another provider, the role runs that provider's default model, so
+  `--provider openai` works with the Anthropic profile `setup` writes instead
+  of failing on `claude-*` models. An agent that names a provider without a
+  model runs on that provider's default.
+- `/provider` in chat and the workspace moves the planner too unless a planner
+  provider was set on its own; `/planner-provider` moves the planner alone.
+- `profiles show` prints each role's provider with the setting that chose it,
+  and durable agent workers receive the parent's planner route.
 - The prompt limit is 256,000 characters by default and configurable with
   `--max-prompt-chars`, `ZAVORA_MAX_PROMPT_CHARS`, or `max_prompt_chars`
   (`0` removes it). An oversized prompt exits with code 42.

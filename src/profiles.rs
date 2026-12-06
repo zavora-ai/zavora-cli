@@ -1,6 +1,7 @@
 use anyhow::Result;
 
 use crate::config::{ProfilesFile, RuntimeConfig, display_session_db_url};
+use crate::model_catalog::ModelRole;
 
 pub fn run_profiles_list(profiles: &ProfilesFile, cfg: &RuntimeConfig) -> Result<()> {
     let mut names = profiles.profiles.keys().cloned().collect::<Vec<String>>();
@@ -26,12 +27,17 @@ pub fn run_profiles_list(profiles: &ProfilesFile, cfg: &RuntimeConfig) -> Result
 pub fn run_profiles_show(cfg: &RuntimeConfig) -> Result<()> {
     println!("Active profile: {}", cfg.profile);
     println!("Config path: {}", cfg.config_path);
-    println!("Provider: {:?}", cfg.provider);
     println!(
-        "Model: {}",
-        cfg.model.as_deref().unwrap_or("<provider-default>")
+        "Worker provider: {:?} ({})",
+        cfg.worker_provider,
+        cfg.worker_provider_source.describe(ModelRole::Worker)
     );
-    println!("Planner provider: {:?}", cfg.planner_provider);
+    println!("Worker model: {}", cfg.worker_model);
+    println!(
+        "Planner provider: {:?} ({})",
+        cfg.planner_provider,
+        cfg.planner_provider_source.describe(ModelRole::Planner)
+    );
     println!("Planner model: {}", cfg.planner_model);
     println!("App: {}", cfg.app_name);
     println!("User: {}", cfg.user_id);

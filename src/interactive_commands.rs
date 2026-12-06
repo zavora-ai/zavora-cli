@@ -214,7 +214,7 @@ define_interactive_commands! {
     shared(AgentCancel, "cancel", [], "/cancel RUN_ID", "Cancel a background agent run", "Work", "/cancel RUN_ID");
     shared(Ralph, "ralph", [], "/ralph <goal>", "Run the autonomous development pipeline", "Work", "");
     shared(Models, "models", [], "/models", "Show available model routes", "Models", "");
-    shared(Provider, "provider", [], "/provider <provider>", "Switch the worker provider", "Models", "/provider <auto|anthropic|openai|gemini|deepseek|groq|ollama|meta|baseten>");
+    shared(Provider, "provider", [], "/provider <provider>", "Switch the provider (the planner follows unless set on its own)", "Models", "/provider <auto|anthropic|openai|gemini|deepseek|groq|ollama|meta|baseten>");
     shared(Model, "model", [], "/model [model]", "Switch the worker model", "Models", "");
     shared(Worker, "worker", [], "/worker [model]", "Switch the worker model", "Models", "");
     shared(PlannerProvider, "planner-provider", [], "/planner-provider <provider>", "Switch the planner provider", "Models", "/planner-provider <auto|anthropic|openai|gemini|deepseek|groq|ollama|meta|baseten>");

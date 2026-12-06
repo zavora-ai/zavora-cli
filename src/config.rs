@@ -38,8 +38,12 @@ pub struct RuntimeConfig {
     pub model: Option<String>,
     pub worker_provider: Provider,
     pub worker_model: String,
+    /// Which setting chose `worker_provider`.
+    pub worker_provider_source: ProviderSource,
     pub planner_provider: Provider,
     pub planner_model: String,
+    /// Which setting chose `planner_provider`.
+    pub planner_provider_source: ProviderSource,
     pub planner_call_budget: u32,
     pub api_key: Option<String>,
     pub ollama_host: Option<String>,
@@ -488,6 +492,137 @@ impl RuntimeConfig {
             crate::governance::WorkMode::from_confirmation_mode(self.tool_confirmation_mode)
         })
     }
+
+    /// Moves the worker to `provider` with its default worker model, as chat's
+    /// `/provider` does. The planner moves too, to its default planner model,
+    /// unless a planner provider was set on its own.
+    pub fn switch_provider(&mut self, provider: Provider) {
+        let provider = crate::provider::resolve_provider_choice(Some(provider));
+        self.provider = provider;
+        self.worker_provider = provider;
+        self.worker_model =
+            crate::model_catalog::default_model(provider, crate::model_catalog::ModelRole::Worker)
+                .to_string();
+        self.model = Some(self.worker_model.clone());
+        self.worker_provider_source = ProviderSource::ChatShared;
+        if !self.planner_provider_source.is_role_specific() {
+            self.planner_provider = provider;
+            self.planner_model = crate::model_catalog::default_model(
+                provider,
+                crate::model_catalog::ModelRole::Planner,
+            )
+            .to_string();
+            self.planner_provider_source = ProviderSource::ChatShared;
+        }
+    }
+
+    /// Moves the planner alone to `provider` with its default planner model, as
+    /// chat's `/planner-provider` does. Later `/provider` switches leave it there.
+    pub fn switch_planner_provider(&mut self, provider: Provider) {
+        self.planner_provider = provider;
+        self.planner_model =
+            crate::model_catalog::default_model(provider, crate::model_catalog::ModelRole::Planner)
+                .to_string();
+        self.planner_provider_source = ProviderSource::ChatRole;
+    }
+}
+
+/// The setting that chose a model role's provider.
+///
+/// `profiles show` names it, and chat's `/provider` moves the planner along with
+/// the worker only while the planner's provider is not role-specific.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderSource {
+    /// `--worker-provider`/`ZAVORA_WORKER_PROVIDER` or
+    /// `--planner-provider`/`ZAVORA_PLANNER_PROVIDER`.
+    RoleOption,
+    /// `--provider` or `ZAVORA_PROVIDER`, which apply to both roles.
+    SharedOption,
+    /// The active agent's `provider` (worker only).
+    Agent,
+    /// The profile's `worker_provider` or `planner_provider`.
+    ProfileRole,
+    /// The profile's `provider`, which applies to both roles.
+    ProfileShared,
+    /// No setting: the provider whose credential is present.
+    Detected,
+    /// `/provider` in chat, which applies to both roles.
+    ChatShared,
+    /// `/planner-provider` in chat.
+    ChatRole,
+}
+
+impl ProviderSource {
+    /// Whether the provider was chosen for one role alone, so a shared provider
+    /// choice does not move it.
+    pub fn is_role_specific(self) -> bool {
+        match self {
+            Self::RoleOption | Self::Agent | Self::ProfileRole | Self::ChatRole => true,
+            Self::SharedOption | Self::ProfileShared | Self::Detected | Self::ChatShared => false,
+        }
+    }
+
+    /// The setting's name as a user writes it, for `role`.
+    pub fn describe(self, role: crate::model_catalog::ModelRole) -> &'static str {
+        use crate::model_catalog::ModelRole;
+        match (self, role) {
+            (Self::RoleOption, ModelRole::Planner) => {
+                "--planner-provider / ZAVORA_PLANNER_PROVIDER"
+            }
+            (Self::RoleOption, ModelRole::Worker | ModelRole::Utility) => {
+                "--worker-provider / ZAVORA_WORKER_PROVIDER"
+            }
+            (Self::SharedOption, _) => "--provider / ZAVORA_PROVIDER",
+            (Self::Agent, _) => "the agent's provider",
+            (Self::ProfileRole, ModelRole::Planner) => "profile planner_provider",
+            (Self::ProfileRole, ModelRole::Worker | ModelRole::Utility) => {
+                "profile worker_provider"
+            }
+            (Self::ProfileShared, _) => "profile provider",
+            (Self::Detected, _) => "detected from credentials",
+            (Self::ChatShared, _) => "/provider in chat",
+            (Self::ChatRole, _) => "/planner-provider in chat",
+        }
+    }
+}
+
+/// One configuration layer's provider and model for a role: the command line and
+/// environment, the active agent, or the profile.
+struct RouteLayer {
+    provider: Option<(Provider, ProviderSource)>,
+    model: Option<String>,
+}
+
+/// Resolves a role's provider and model from `layers`, highest precedence first.
+///
+/// The provider is the first one a layer states, else the detected one. The model
+/// is the first one a layer states, except that a model stated beside another
+/// provider in a lower layer stays with that provider: switching a role's
+/// provider from a higher layer gives it the new provider's default model.
+fn resolve_role_route(
+    layers: &[RouteLayer],
+    role: crate::model_catalog::ModelRole,
+) -> (Provider, String, ProviderSource) {
+    let chosen = layers.iter().position(|layer| layer.provider.is_some());
+    let (choice, source) = chosen
+        .and_then(|index| layers[index].provider)
+        .map_or((None, ProviderSource::Detected), |(provider, source)| {
+            (Some(provider), source)
+        });
+    let provider = crate::provider::resolve_provider_choice(choice);
+    let model = layers
+        .iter()
+        .enumerate()
+        .find_map(|(index, layer)| {
+            let model = layer.model.as_ref()?;
+            let stays_behind = chosen.is_some_and(|chosen| index > chosen)
+                && layer.provider.is_some_and(|(own, _)| {
+                    crate::provider::resolve_provider_choice(Some(own)) != provider
+                });
+            (!stays_behind).then(|| model.clone())
+        })
+        .unwrap_or_else(|| crate::model_catalog::default_model(provider, role).to_string());
+    (provider, model, source)
 }
 
 /// The user configuration file, `~/.zavora/config.toml`.
@@ -1267,37 +1402,52 @@ pub fn resolve_runtime_config_with_agents(
     // `--provider` defaults to `auto`, which pins nothing, so an unset flag and an
     // explicit `auto` both fall through to the agent and profile. Whatever stays
     // unresolved, or resolves to `auto`, follows the credentials that are present.
-    let provider = crate::provider::resolve_provider_choice(
-        cli.worker_provider
-            .or((cli.provider != Provider::Auto).then_some(cli.provider))
-            .or(active_agent.config.provider)
-            .or(profile.worker_provider)
-            .or(profile.provider),
+    // The shared `--provider` and profile `provider` apply to both roles; within a
+    // layer a role's own setting wins, and the command line beats the profile.
+    let shared_option =
+        (cli.provider != Provider::Auto).then_some((cli.provider, ProviderSource::SharedOption));
+    let profile_shared = profile
+        .provider
+        .map(|provider| (provider, ProviderSource::ProfileShared));
+    let role_option = |provider: Option<Provider>| {
+        provider.map(|provider| (provider, ProviderSource::RoleOption))
+    };
+    let profile_role = |provider: Option<Provider>| {
+        provider.map(|provider| (provider, ProviderSource::ProfileRole))
+    };
+    let (provider, worker_model, worker_provider_source) = resolve_role_route(
+        &[
+            RouteLayer {
+                provider: role_option(cli.worker_provider).or(shared_option),
+                model: cli.worker_model.clone().or(cli.model.clone()),
+            },
+            RouteLayer {
+                provider: active_agent
+                    .config
+                    .provider
+                    .map(|provider| (provider, ProviderSource::Agent)),
+                model: active_agent.config.model.clone(),
+            },
+            RouteLayer {
+                provider: profile_role(profile.worker_provider).or(profile_shared),
+                model: profile.worker_model.clone().or(profile.model.clone()),
+            },
+        ],
+        crate::model_catalog::ModelRole::Worker,
     );
-    let worker_model = cli
-        .worker_model
-        .clone()
-        .or(cli.model.clone())
-        .or(active_agent.config.model.clone())
-        .or(profile.worker_model.clone())
-        .or(profile.model.clone())
-        .unwrap_or_else(|| {
-            crate::model_catalog::default_model(provider, crate::model_catalog::ModelRole::Worker)
-                .to_string()
-        });
-    let planner_provider =
-        crate::provider::resolve_provider_choice(cli.planner_provider.or(profile.planner_provider));
-    let planner_model = cli
-        .planner_model
-        .clone()
-        .or(profile.planner_model.clone())
-        .unwrap_or_else(|| {
-            crate::model_catalog::default_model(
-                planner_provider,
-                crate::model_catalog::ModelRole::Planner,
-            )
-            .to_string()
-        });
+    let (planner_provider, planner_model, planner_provider_source) = resolve_role_route(
+        &[
+            RouteLayer {
+                provider: role_option(cli.planner_provider).or(shared_option),
+                model: cli.planner_model.clone(),
+            },
+            RouteLayer {
+                provider: profile_role(profile.planner_provider).or(profile_shared),
+                model: profile.planner_model.clone(),
+            },
+        ],
+        crate::model_catalog::ModelRole::Planner,
+    );
 
     let require_confirm_tool =
         merge_unique_names(&profile.require_confirm_tool, &cli.require_confirm_tool);
@@ -1343,8 +1493,10 @@ pub fn resolve_runtime_config_with_agents(
         model: Some(worker_model.clone()),
         worker_provider: provider,
         worker_model,
+        worker_provider_source,
         planner_provider,
         planner_model,
+        planner_provider_source,
         planner_call_budget: cli
             .planner_call_budget
             .or(profile.planner_call_budget)
@@ -1497,8 +1649,20 @@ pub fn apply_agent_overrides(cfg: &mut RuntimeConfig, agent: &ResolvedAgent) {
     cfg.agent_timeout_secs = agent.config.timeout_secs;
     cfg.hooks = resolve_agent_hooks(&agent.config.hooks);
     if let Some(provider) = agent.config.provider {
+        let provider = crate::provider::resolve_provider_choice(Some(provider));
+        // The current model belongs to the current provider; an agent that names
+        // another provider without a model runs on that provider's default.
+        if provider != cfg.worker_provider {
+            cfg.worker_model = crate::model_catalog::default_model(
+                provider,
+                crate::model_catalog::ModelRole::Worker,
+            )
+            .to_string();
+            cfg.model = Some(cfg.worker_model.clone());
+        }
         cfg.provider = provider;
         cfg.worker_provider = provider;
+        cfg.worker_provider_source = ProviderSource::Agent;
     }
     if let Some(model) = agent.config.model.clone() {
         cfg.model = Some(model.clone());
