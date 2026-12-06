@@ -13,6 +13,12 @@ The same rules apply to the worker, the built-in specialists, configured
 subagents, teams, Ralph and `mcp serve`, because they all run on the same
 sealed surface and the same run configuration.
 
+Which rules exist depends on [folder trust](FOLDER_TRUST.md): a project's
+`.zavora/config.toml` contributes only in a trusted folder, and there it can add
+`always_deny`, `always_ask` and `require_confirm_tool` entries but not
+`always_allow` or `approve_tool`, and it cannot loosen `tool_confirmation_mode`.
+Approvals come from your own configuration and the command line.
+
 ## Evaluation order
 
 | Step | Where | Check | Result |
@@ -84,6 +90,30 @@ Even an approved shell call keeps the shell's own denylist (`rm -rf`, `mkfs`,
 Read-only built-ins never ask in any mode. `always` currently behaves exactly as
 `mcp-only`.
 
+With the governed core ([`GOVERNED_CORE.md`](GOVERNED_CORE.md)) the session's
+mode decides instead ([`MODES.md`](MODES.md)): `never` starts sessions in AUTO,
+`mcp-only` and `always` in BUILD, and a profile's `mode` key or `--mode` chooses
+directly.
+
+## The governed core
+
+A build with the cargo feature `governed-core` adds a third step between the two
+above: the harness's mode table. The order becomes:
+
+1. Kill switch, then `always_deny`, then `always_ask` and `require_confirm_tool`
+   (unchanged; deny wins in every mode).
+2. The mode table: a call the session's mode refuses (an edit in PLAN) is
+   refused, whatever approval exists; a call it holds (an edit in BUILD) needs an
+   approval.
+3. The approvals that answered a tool's own prompt answer a held call:
+   `--always-approve`, `--approve-tool`, `always_allow`, session trust (`T`,
+   `/allow`) and the read-only shell commands below. None of them answers step 1.
+
+Rules, approvals, session rules and agent tool lists may name a tool by Zavora's
+name or the harness's (`execute_bash` or `bash`); each is enforced on both. A
+rule on `fs_write` or `file_edit` also covers `apply_patch`. See
+[`GOVERNED_CORE.md`](GOVERNED_CORE.md#tool-names).
+
 ## Patterns
 
 A pattern is a tool name with optional `*` wildcards, or `tool:content`.
@@ -149,8 +179,8 @@ always_ask = ["file_edit"]
 
 ## Shell commands that need no approval
 
-`execute_bash` runs a command without asking only when every part of it is a
-plain read inside the workspace. Anything the check cannot read with certainty
+`execute_bash` (with the governed core, `bash`) runs a command without asking
+only when every part of it is a plain read inside the workspace. Anything the check cannot read with certainty
 needs approval, in every mode, including headless runs.
 
 | Rule | Detail |
@@ -172,6 +202,10 @@ refused with an explanation unless it cannot change anything: read-only tools,
 `todo_list`, and shell commands that need no approval. Writes, edits, mutating
 shell commands, MCP tools that do not declare themselves read-only, and
 background agents are refused even when they are approved. Switch back with `Shift+Tab` or `/mode build`.
+
+With the governed core, the harness enforces PLAN and the other modes for the
+worker, every specialist and every subagent, and PLAN refuses every shell
+command while the shell runs on the host ([`MODES.md`](MODES.md)).
 
 ## Runs with nobody to ask
 

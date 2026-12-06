@@ -27,11 +27,7 @@ pub(super) fn handle_mouse_click(app: &mut App, column: u16, row: u16, area: Rec
             palette.selected = clicked;
         }
     } else if row < 2 && app.approval.is_none() && !app.busy {
-        app.mode = if app.mode == Mode::Build {
-            Mode::Plan
-        } else {
-            Mode::Build
-        };
+        app.mode = app.mode.next();
     }
 }
 
@@ -205,11 +201,7 @@ pub(super) async fn handle_key(
             }
         }
         (KeyCode::BackTab, _) => {
-            app.mode = if app.mode == Mode::Build {
-                Mode::Plan
-            } else {
-                Mode::Build
-            };
+            app.mode = app.mode.next();
         }
         (KeyCode::Esc, _) if app.busy => {
             if let Some(abort) = app.task_abort.take() {
@@ -361,18 +353,22 @@ pub(super) async fn submit_input(
         return false;
     }
     if raw == "/mode" || raw.starts_with("/mode ") {
-        let mode = raw.strip_prefix("/mode").unwrap_or_default();
-        match mode.trim().to_ascii_lowercase().as_str() {
-            "build" => app.mode = Mode::Build,
-            "plan" => app.mode = Mode::Plan,
-            "" => {
-                app.mode = if app.mode == Mode::Build {
-                    Mode::Plan
-                } else {
-                    Mode::Build
-                };
+        let mode = raw.strip_prefix("/mode").unwrap_or_default().trim();
+        if mode.is_empty() {
+            app.mode = app.mode.next();
+        } else {
+            match crate::governance::WorkMode::parse(mode).map(Mode::from_work) {
+                Some(next @ (Mode::Build | Mode::Plan)) => app.mode = next,
+                Some(next) if crate::governance::GOVERNED_CORE => app.mode = next,
+                Some(_) => app.push_system(
+                    "AUTO and READ-ONLY need the governed core (a build with \
+                     `--features governed-core`). Usage: `/mode build` or `/mode plan`.",
+                ),
+                None if crate::governance::GOVERNED_CORE => app.push_system(
+                    "Usage: `/mode build` (ask), `/mode plan`, `/mode auto` or `/mode read-only`.",
+                ),
+                None => app.push_system("Usage: `/mode build` or `/mode plan`."),
             }
-            _ => app.push_system("Usage: `/mode build` or `/mode plan`."),
         }
         return false;
     }
@@ -578,9 +574,11 @@ pub(super) async fn submit_input(
         }),
     );
     // The prompt says what PLAN means; the surface enforces it, refusing any
-    // call that could change files or run a mutating command.
+    // call that could change files or run a mutating command. The governed
+    // core enforces every mode through the harness, whose own reminder names it.
     runtime_tools.set_plan_mode(app.mode == Mode::Plan);
-    let prompt = if app.mode == Mode::Plan {
+    let requested_mode = app.mode.work();
+    let prompt = if app.mode == Mode::Plan && !crate::governance::GOVERNED_CORE {
         format!(
             "Planning mode. Use plan_work when it materially helps. Inspect and explain only; do not modify files.\n\n{raw}"
         )
@@ -590,6 +588,14 @@ pub(super) async fn submit_input(
     let run_cfg = cfg.clone();
     let run_runner = runner.clone();
     let task = tokio::spawn(async move {
+        #[cfg(feature = "governed-core")]
+        if let Err(error) = crate::governed::set_session_mode(&run_cfg, requested_mode).await {
+            let _ = tx.send(UiEvent::Error(error.to_string()));
+            let _ = tx.send(UiEvent::Completed(String::new()));
+            return;
+        }
+        #[cfg(not(feature = "governed-core"))]
+        let _ = requested_mode;
         if let Err(error) = enforce_prompt_limit(&prompt, run_cfg.max_prompt_chars) {
             let _ = tx.send(UiEvent::Error(error.to_string()));
             let _ = tx.send(UiEvent::Completed(String::new()));
@@ -642,6 +648,13 @@ pub(super) async fn submit_input(
         if let Err(error) = result {
             let _ = tx.send(UiEvent::Error(error.to_string()));
             let _ = tx.send(UiEvent::Completed(String::new()));
+        }
+        #[cfg(feature = "governed-core")]
+        {
+            let mode = crate::governed::session_mode(&run_cfg).await;
+            if mode != requested_mode {
+                let _ = tx.send(UiEvent::ModeChanged(mode));
+            }
         }
     });
     app.task_abort = Some(task.abort_handle());

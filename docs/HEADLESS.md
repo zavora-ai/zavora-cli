@@ -4,6 +4,21 @@ Zavora exposes a versioned automation contract for one-shot prompts, workflows,
 release plans, named agents, and Ralph development runs. Human-readable text
 remains the default.
 
+## Folder trust in automation
+
+Automation never asks whether to trust a folder. A folder without a recorded
+trust decision is untrusted: its `.zavora/config.toml`, agents, hooks, skills,
+plugins, MCP servers, instruction files and teams are skipped, and one line on
+stderr says so (stdout is unchanged). Trust it for the run with `--trust` or
+`ZAVORA_TRUST_WORKSPACE=1`, record it once with `zavora-cli trust grant`, or list
+CI checkout paths in `trusted_folders` in `~/.zavora/config.toml`. See
+[`FOLDER_TRUST.md`](FOLDER_TRUST.md).
+
+```bash
+ZAVORA_TRUST_WORKSPACE=1 zavora-cli -o json ask "Summarise the open TODOs"
+zavora-cli --trust ask "Review the diff"
+```
+
 ## Commands
 
 ```bash
@@ -122,6 +137,29 @@ Profile `permission_rules.always_deny` still refuses matching calls. A call an
 `--approve-tool` names it or `--always-approve` is set. A deny or ask pattern the
 governed tool path cannot enforce, such as `fs_read:*.env`, stops the command
 before it runs, with exit code `42`. See [`PERMISSIONS.md`](PERMISSIONS.md).
+
+### With the governed core
+
+A build with the governed core ([`GOVERNED_CORE.md`](GOVERNED_CORE.md)) decides
+what needs approval from the session's mode ([`MODES.md`](MODES.md)). Choose it
+for the run with `--mode`; the same approval flags answer what the mode holds:
+
+| Run | Edits | Shell commands |
+|---|---|---|
+| `--mode plan` or `--mode read-only` | Refused | Refused |
+| `--mode ask` (the default) | Refused unless approved | Read-only commands run; others refused unless approved |
+| `--mode auto` | Run | Read-only commands run; others refused unless approved |
+
+```bash
+zavora-cli --mode plan ask "Review src/ and propose a refactoring order"
+zavora-cli --mode auto --approve-tool "bash:cargo test*" ask "Fix the failing test"
+```
+
+A refusal names the tool, `--approve-tool TOOL`, `--always-approve`, and a mode
+that allows it. A mode change during a run (an approved `exit_plan_mode`)
+appears in `stream-json` as a `system` event (`mode is now ask`). `bash` runs
+with a minimal environment, so provider keys in the caller's environment are not
+visible to commands the model runs.
 
 ## Logging
 

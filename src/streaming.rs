@@ -35,6 +35,9 @@ pub enum UiEvent {
     },
     Error(String),
     Completed(String),
+    /// The session's mode changed during a run, for example when a person
+    /// approved a plan (`exit_plan_mode`) under the governed core.
+    ModeChanged(crate::governance::WorkMode),
 }
 
 #[derive(Default, Debug)]

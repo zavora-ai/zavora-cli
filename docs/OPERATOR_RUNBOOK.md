@@ -20,6 +20,23 @@ This runbook covers baseline operations for `zavora-cli` 2.x.
   - `.zavora/telemetry/events.jsonl`
   - `.zavora/evals/*` and `.zavora/perf/*` for gate outputs
 
+## Folder trust in CI and on servers
+
+Unattended runs never prompt, and a folder without a recorded trust decision is
+untrusted: its project configuration is skipped and one stderr line says so. For
+a checkout whose configuration the job should use, choose one:
+
+- `ZAVORA_TRUST_WORKSPACE=1` in the job environment, or `--trust` before the
+  command name, for every run of the job;
+- `zavora-cli trust grant` in a setup step, recorded in the runner's
+  `~/.zavora/trust/`;
+- `trusted_folders = ["/home/runner/work/*"]` at the top of the runner's
+  `~/.zavora/config.toml`.
+
+A trusted project's configuration only tightens safety; approvals the job needs
+(`--approve-tool`, `--always-approve`) come from the command line or the
+runner's own configuration. See [`FOLDER_TRUST.md`](FOLDER_TRUST.md).
+
 ## Recommended Production Profile
 
 ```toml

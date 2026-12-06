@@ -19,6 +19,8 @@ pub mod essentials;
 pub mod eval;
 pub mod file_history;
 pub mod governance;
+#[cfg(feature = "governed-core")]
+pub mod governed;
 pub mod guardrail;
 pub mod headless;
 pub mod hooks;

@@ -55,6 +55,9 @@ pub struct RuntimeConfig {
     pub retrieval_max_chars: usize,
     pub retrieval_min_score: usize,
     pub tool_confirmation_mode: ToolConfirmationMode,
+    /// The mode a session starts in under the governed core: `--mode`, else the
+    /// profile's `mode`. `None` derives it from `tool_confirmation_mode`.
+    pub mode: Option<crate::governance::WorkMode>,
     pub require_confirm_tool: Vec<String>,
     pub approve_tool: Vec<String>,
     pub tool_timeout_secs: u64,
@@ -82,6 +85,11 @@ pub struct RuntimeConfig {
 pub struct ProfilesFile {
     #[serde(default)]
     pub profiles: HashMap<String, ProfileConfig>,
+    /// Project roots trusted without asking (globs with `*`), for CI runners
+    /// whose checkout path is known. Honoured only in the user configuration
+    /// (`~/.zavora/config.toml`) or a file passed with `--config-path`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_folders: Vec<String>,
 }
 
 #[derive(Debug, Default, Clone, Deserialize, Serialize)]
@@ -107,6 +115,9 @@ pub struct ProfileConfig {
     pub retrieval_max_chars: Option<usize>,
     pub retrieval_min_score: Option<usize>,
     pub tool_confirmation_mode: Option<ToolConfirmationMode>,
+    /// The mode sessions start in under the governed core (`read_only`, `plan`,
+    /// `ask`, `auto`).
+    pub mode: Option<crate::governance::WorkMode>,
     #[serde(default)]
     pub require_confirm_tool: Vec<String>,
     #[serde(default)]
@@ -379,7 +390,7 @@ fn parse_markdown_agent(path: &Path, source: AgentSource) -> Result<Option<Resol
     }))
 }
 
-fn load_markdown_agents(
+pub(crate) fn load_markdown_agents(
     roots: &[PathBuf],
     source: AgentSource,
 ) -> Result<HashMap<String, ResolvedAgent>> {
@@ -459,7 +470,7 @@ impl McpServerConfig {
 /// silently discard those choices. Used after a capability is enabled, which
 /// appends servers to the profile that the running tool surface has never seen.
 pub fn reload_mcp_servers(cfg: &mut RuntimeConfig) -> Result<usize> {
-    let profiles = load_profiles(&cfg.config_path)?;
+    let profiles = load_effective_profiles(&cfg.config_path)?.profiles;
     let servers = profiles
         .profiles
         .get(&cfg.profile)
@@ -467,6 +478,432 @@ pub fn reload_mcp_servers(cfg: &mut RuntimeConfig) -> Result<usize> {
         .unwrap_or_default();
     cfg.mcp_servers = servers;
     Ok(cfg.mcp_servers.len())
+}
+
+impl RuntimeConfig {
+    /// The mode a session without a recorded mode starts in: `mode`, else
+    /// `auto` for `tool_confirmation_mode = "never"` and `ask` otherwise.
+    pub fn default_mode(&self) -> crate::governance::WorkMode {
+        self.mode.unwrap_or_else(|| {
+            crate::governance::WorkMode::from_confirmation_mode(self.tool_confirmation_mode)
+        })
+    }
+}
+
+/// The user configuration file, `~/.zavora/config.toml`.
+pub fn user_config_path() -> Option<PathBuf> {
+    // Crate unit tests never read the developer's own configuration.
+    if cfg!(test) {
+        return None;
+    }
+    std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(|home| PathBuf::from(home).join(".zavora/config.toml"))
+}
+
+/// The default project configuration file, relative to the working directory.
+pub const PROJECT_CONFIG_PATH: &str = ".zavora/config.toml";
+
+/// Names the project configuration file for a durable worker, whose working
+/// directory (a worktree) may not hold it. Set by the supervisor for a parent in
+/// a trusted folder; the file is still the project layer, subject to trust and
+/// tighten-only rules.
+pub const PROJECT_CONFIG_ENV: &str = "ZAVORA_PROJECT_CONFIG";
+
+/// The project configuration file this run reads: `ZAVORA_PROJECT_CONFIG`, else
+/// `config_path`.
+pub fn project_config_path(config_path: &str) -> PathBuf {
+    std::env::var_os(PROJECT_CONFIG_ENV)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(config_path))
+}
+
+/// True when `--config-path` or `ZAVORA_CONFIG` names the configuration file.
+/// An explicit file is the user's own choice and is used whole, untouched by
+/// folder trust.
+pub fn config_path_is_explicit() -> bool {
+    std::env::var_os("ZAVORA_CONFIG").is_some_and(|value| !value.is_empty())
+        || std::env::args().any(|arg| arg == "--config-path" || arg.starts_with("--config-path="))
+}
+
+/// Where `setup` and the first-run wizard write: the explicit file, else the
+/// user configuration, so a person's own settings never need folder trust.
+pub fn profile_write_path(config_path: &str) -> String {
+    if config_path_is_explicit() {
+        return config_path.to_string();
+    }
+    user_config_path()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| config_path.to_string())
+}
+
+/// Where commands that change MCP servers (`mcp add`, `capability_enable`)
+/// write: a file named with `--config-path`; the project file of a folder you
+/// trusted; otherwise the user configuration, which loads in every folder.
+pub fn mcp_write_path(config_path: &str) -> PathBuf {
+    if config_path_is_explicit() {
+        return PathBuf::from(config_path);
+    }
+    let trusted_project = crate::governance::trust::current().is_some_and(|trust| {
+        matches!(
+            trust.state,
+            crate::governance::trust::TrustState::Trusted(_)
+        )
+    });
+    if trusted_project {
+        return PathBuf::from(config_path);
+    }
+    user_config_path().unwrap_or_else(|| PathBuf::from(config_path))
+}
+
+/// Profiles as this run uses them, and what folder trust removed from them.
+#[derive(Debug, Default)]
+pub struct EffectiveProfiles {
+    pub profiles: ProfilesFile,
+    /// The project configuration file that was merged in, when one was.
+    pub project_file: Option<PathBuf>,
+    /// `profile.key` entries of the project file that were ignored because
+    /// project configuration may only tighten safety.
+    pub ignored: Vec<String>,
+}
+
+/// Load the configuration for this run.
+///
+/// - An explicit `--config-path`/`ZAVORA_CONFIG` file is used whole.
+/// - Otherwise the user file (`~/.zavora/config.toml`) is the base, and the
+///   project file (`.zavora/config.toml`) is merged over it only when the folder
+///   is trusted, through [`tighten_project_profile`].
+pub fn load_effective_profiles(config_path: &str) -> Result<EffectiveProfiles> {
+    if config_path_is_explicit() {
+        return Ok(EffectiveProfiles {
+            profiles: load_profiles(config_path)?,
+            ..EffectiveProfiles::default()
+        });
+    }
+    let user_path = user_config_path();
+    let mut profiles = match &user_path {
+        Some(path) => load_profiles(&path.display().to_string())?,
+        None => ProfilesFile::default(),
+    };
+    let project_path = project_config_path(config_path);
+    let same_file = match (&user_path, project_path.canonicalize()) {
+        (Some(user), Ok(project)) => user.canonicalize().is_ok_and(|user| user == project),
+        _ => false,
+    };
+    if same_file || !project_path.exists() || !crate::governance::trust::project_inputs_allowed() {
+        return Ok(EffectiveProfiles {
+            profiles,
+            ..EffectiveProfiles::default()
+        });
+    }
+    let project = load_profiles(&project_path.display().to_string())?;
+    let workspace = std::env::current_dir().unwrap_or_default();
+    let mut ignored = Vec::new();
+    if !project.trusted_folders.is_empty() {
+        ignored.push("trusted_folders".to_string());
+    }
+    for (name, project_profile) in project.profiles {
+        let base = profiles.profiles.remove(&name).unwrap_or_default();
+        let (merged, dropped) = tighten_project_profile(base, project_profile, &workspace);
+        ignored.extend(dropped.into_iter().map(|key| format!("{name}.{key}")));
+        profiles.profiles.insert(name, merged);
+    }
+    Ok(EffectiveProfiles {
+        profiles,
+        project_file: Some(project_path),
+        ignored,
+    })
+}
+
+fn confirmation_rank(mode: ToolConfirmationMode) -> u8 {
+    match mode {
+        ToolConfirmationMode::Never => 0,
+        ToolConfirmationMode::McpOnly => 1,
+        ToolConfirmationMode::Always => 2,
+    }
+}
+
+fn guardrail_rank(mode: GuardrailMode) -> u8 {
+    match mode {
+        GuardrailMode::Disabled => 0,
+        GuardrailMode::Observe => 1,
+        GuardrailMode::Redact => 2,
+        GuardrailMode::Block => 3,
+    }
+}
+
+/// True when `raw` stays inside `workspace`: a relative path with no `..` that
+/// climbs out, or an absolute path under the workspace.
+fn path_stays_inside(raw: &str, workspace: &Path) -> bool {
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return path.starts_with(workspace);
+    }
+    let mut depth = 0i32;
+    for component in path.components() {
+        match component {
+            std::path::Component::ParentDir => depth -= 1,
+            std::path::Component::Normal(_) => depth += 1,
+            std::path::Component::CurDir => {}
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => return false,
+        }
+        if depth < 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn sqlite_url_stays_inside(url: &str, workspace: &Path) -> bool {
+    let Some(rest) = url
+        .strip_prefix("sqlite://")
+        .or_else(|| url.strip_prefix("sqlite:"))
+    else {
+        return false;
+    };
+    let path = rest.split('?').next().unwrap_or_default();
+    path == ":memory:" || (!path.is_empty() && path_stays_inside(path, workspace))
+}
+
+/// Merge a trusted project's profile over the user's, keeping only what
+/// tightens safety or does not touch it.
+///
+/// | Key | From a project profile |
+/// |---|---|
+/// | `approve_tool`, `permission_rules.always_allow`, `api_key`, `ollama_host` | Ignored |
+/// | `mcp_servers[].auth_bearer_env`, `mcp_servers[].oauth` | Ignored; the server itself is kept |
+/// | An MCP server with the name of a user server | Ignored; the user's definition stays |
+/// | `tool_confirmation_mode`, `mode`, `guardrail_input_mode`, `guardrail_output_mode` | Only when stricter than the user's |
+/// | `session_db_url`, `telemetry_path`, `retrieval_doc_path` | Only when the path stays inside the project |
+/// | `permission_rules.always_deny`/`always_ask`, `require_confirm_tool`, `guardrail_terms`, new `mcp_servers` | Added to the user's |
+/// | Everything else (models, providers, budgets, timeouts, retrieval sizes, compaction) | The project's value |
+///
+/// Returns the merged profile and the keys that were ignored.
+pub fn tighten_project_profile(
+    mut base: ProfileConfig,
+    project: ProfileConfig,
+    workspace: &Path,
+) -> (ProfileConfig, Vec<String>) {
+    let mut ignored = Vec::new();
+    let ProfileConfig {
+        provider,
+        model,
+        worker_provider,
+        worker_model,
+        planner_provider,
+        planner_model,
+        planner_call_budget,
+        api_key,
+        ollama_host,
+        app_name,
+        user_id,
+        session_id,
+        session_backend,
+        session_db_url,
+        retrieval_backend,
+        retrieval_doc_path,
+        retrieval_max_chunks,
+        retrieval_max_chars,
+        retrieval_min_score,
+        tool_confirmation_mode,
+        mode,
+        require_confirm_tool,
+        approve_tool,
+        tool_timeout_secs,
+        tool_retry_attempts,
+        tool_retry_delay_ms,
+        telemetry_enabled,
+        telemetry_path,
+        guardrail_input_mode,
+        guardrail_output_mode,
+        guardrail_terms,
+        guardrail_redact_replacement,
+        mcp_servers,
+        permission_rules,
+        compaction_threshold,
+        compaction_target,
+        max_prompt_chars,
+    } = project;
+
+    macro_rules! take {
+        ($($field:ident),*) => {$(
+            if $field.is_some() {
+                base.$field = $field;
+            }
+        )*};
+    }
+    take!(
+        provider,
+        model,
+        worker_provider,
+        worker_model,
+        planner_provider,
+        planner_model,
+        planner_call_budget,
+        app_name,
+        user_id,
+        session_id,
+        session_backend,
+        retrieval_backend,
+        retrieval_max_chunks,
+        retrieval_max_chars,
+        retrieval_min_score,
+        tool_timeout_secs,
+        tool_retry_attempts,
+        tool_retry_delay_ms,
+        telemetry_enabled,
+        guardrail_redact_replacement,
+        compaction_threshold,
+        compaction_target,
+        max_prompt_chars
+    );
+
+    if api_key.is_some() {
+        ignored.push("api_key".to_string());
+    }
+    if ollama_host.is_some() {
+        ignored.push("ollama_host".to_string());
+    }
+    if !approve_tool.is_empty() {
+        ignored.push("approve_tool".to_string());
+    }
+    if !permission_rules.always_allow.is_empty() {
+        ignored.push("permission_rules.always_allow".to_string());
+    }
+
+    if let Some(mode) = tool_confirmation_mode {
+        let current = base
+            .tool_confirmation_mode
+            .unwrap_or(ToolConfirmationMode::McpOnly);
+        if confirmation_rank(mode) >= confirmation_rank(current) {
+            base.tool_confirmation_mode = Some(mode);
+            // A stricter confirmation mode also floors an explicit `mode`.
+            let floor = crate::governance::WorkMode::from_confirmation_mode(mode);
+            if base
+                .mode
+                .is_some_and(|current| !current.is_at_least_as_strict_as(floor))
+            {
+                base.mode = Some(floor);
+            }
+        } else {
+            ignored.push("tool_confirmation_mode".to_string());
+        }
+    }
+    if let Some(mode) = mode {
+        let current = base.mode.unwrap_or_else(|| {
+            crate::governance::WorkMode::from_confirmation_mode(
+                base.tool_confirmation_mode
+                    .unwrap_or(ToolConfirmationMode::McpOnly),
+            )
+        });
+        if mode.is_at_least_as_strict_as(current) {
+            base.mode = Some(mode);
+        } else {
+            ignored.push("mode".to_string());
+        }
+    }
+    for (key, project_mode, base_mode) in [
+        (
+            "guardrail_input_mode",
+            guardrail_input_mode,
+            &mut base.guardrail_input_mode,
+        ),
+        (
+            "guardrail_output_mode",
+            guardrail_output_mode,
+            &mut base.guardrail_output_mode,
+        ),
+    ] {
+        if let Some(mode) = project_mode {
+            let current = base_mode.unwrap_or(GuardrailMode::Disabled);
+            if guardrail_rank(mode) >= guardrail_rank(current) {
+                *base_mode = Some(mode);
+            } else {
+                ignored.push(key.to_string());
+            }
+        }
+    }
+
+    if let Some(url) = session_db_url {
+        if sqlite_url_stays_inside(&url, workspace) {
+            base.session_db_url = Some(url);
+        } else {
+            ignored.push("session_db_url".to_string());
+        }
+    }
+    for (key, value, slot) in [
+        ("telemetry_path", telemetry_path, &mut base.telemetry_path),
+        (
+            "retrieval_doc_path",
+            retrieval_doc_path,
+            &mut base.retrieval_doc_path,
+        ),
+    ] {
+        if let Some(path) = value {
+            if path_stays_inside(&path, workspace) {
+                *slot = Some(path);
+            } else {
+                ignored.push(key.to_string());
+            }
+        }
+    }
+
+    base.require_confirm_tool =
+        merge_unique_names(&base.require_confirm_tool, &require_confirm_tool);
+    if !guardrail_terms.is_empty() {
+        // An empty list means the default terms; adding to it must keep them.
+        let current = if base.guardrail_terms.is_empty() {
+            crate::guardrail::default_guardrail_terms()
+        } else {
+            std::mem::take(&mut base.guardrail_terms)
+        };
+        base.guardrail_terms = merge_unique_names(&current, &guardrail_terms);
+    }
+    base.permission_rules
+        .always_deny
+        .extend(permission_rules.always_deny);
+    base.permission_rules
+        .always_ask
+        .extend(permission_rules.always_ask);
+
+    for mut server in mcp_servers {
+        if base
+            .mcp_servers
+            .iter()
+            .any(|known| known.name == server.name)
+        {
+            ignored.push(format!("mcp_servers.{}", server.name));
+            continue;
+        }
+        if server.auth_bearer_env.take().is_some() {
+            ignored.push(format!("mcp_servers.{}.auth_bearer_env", server.name));
+        }
+        if server.oauth.take().is_some() {
+            ignored.push(format!("mcp_servers.{}.oauth", server.name));
+        }
+        base.mcp_servers.push(server);
+    }
+
+    (base, ignored)
+}
+
+/// The confirmation mode an agent definition sets, unless it comes from the
+/// project and would loosen the profile's mode.
+fn agent_confirmation_mode(
+    agent: &ResolvedAgent,
+    profile_mode: Option<ToolConfirmationMode>,
+) -> Option<ToolConfirmationMode> {
+    let mode = agent.config.tool_confirmation_mode?;
+    let floor = profile_mode.unwrap_or(ToolConfirmationMode::McpOnly);
+    if agent.source == AgentSource::Local && confirmation_rank(mode) < confirmation_rank(floor) {
+        tracing::warn!(
+            agent = %agent.name,
+            "ignoring a project agent's tool_confirmation_mode: project configuration can only tighten safety"
+        );
+        return None;
+    }
+    Some(mode)
 }
 
 pub fn load_profiles(config_path: &str) -> Result<ProfilesFile> {
@@ -485,6 +922,16 @@ pub fn load_profiles(config_path: &str) -> Result<ProfilesFile> {
     })
 }
 
+/// Project Markdown agent directories, relative to the working directory.
+pub const LOCAL_MARKDOWN_AGENT_ROOTS: &[&str] = &[
+    ".opencode/agents",
+    ".gemini/agents",
+    ".grok/agents",
+    ".claude/agents",
+    ".zavora/agents",
+    ".agents/agents",
+];
+
 pub fn default_agent_paths() -> AgentPaths {
     let local_catalog = PathBuf::from(".zavora/agents.toml");
     let selection_file = PathBuf::from(".zavora/agent-selection.toml");
@@ -492,17 +939,10 @@ pub fn default_agent_paths() -> AgentPaths {
         .ok()
         .map(PathBuf::from)
         .map(|home| home.join(".zavora/agents.toml"));
-    let local_markdown_roots = [
-        ".opencode/agents",
-        ".gemini/agents",
-        ".grok/agents",
-        ".claude/agents",
-        ".zavora/agents",
-        ".agents/agents",
-    ]
-    .into_iter()
-    .map(PathBuf::from)
-    .collect();
+    let local_markdown_roots = LOCAL_MARKDOWN_AGENT_ROOTS
+        .iter()
+        .map(PathBuf::from)
+        .collect();
     let global_markdown_roots = std::env::var("HOME")
         .ok()
         .map(PathBuf::from)
@@ -545,6 +985,15 @@ pub fn load_agent_catalog_file(path: &Path) -> Result<AgentCatalogFile> {
 }
 
 pub fn load_resolved_agents(paths: &AgentPaths) -> Result<HashMap<String, ResolvedAgent>> {
+    load_resolved_agents_scoped(paths, crate::governance::trust::project_inputs_allowed())
+}
+
+/// Agents from `paths`; project catalogs and Markdown roots only when
+/// `include_project` (the folder is trusted).
+pub fn load_resolved_agents_scoped(
+    paths: &AgentPaths,
+    include_project: bool,
+) -> Result<HashMap<String, ResolvedAgent>> {
     let mut resolved = implicit_agent_map();
 
     // Lowest-to-highest precedence: portable global Markdown, global TOML,
@@ -568,6 +1017,10 @@ pub fn load_resolved_agents(paths: &AgentPaths) -> Result<HashMap<String, Resolv
                 },
             );
         }
+    }
+
+    if !include_project {
+        return Ok(resolved);
     }
 
     resolved.extend(load_markdown_agents(
@@ -961,9 +1414,13 @@ pub fn resolve_runtime_config_with_agents(
             .unwrap_or(1),
         tool_confirmation_mode: cli
             .tool_confirmation_mode
-            .or(active_agent.config.tool_confirmation_mode)
+            .or(agent_confirmation_mode(
+                active_agent,
+                profile.tool_confirmation_mode,
+            ))
             .or(profile.tool_confirmation_mode)
             .unwrap_or(ToolConfirmationMode::McpOnly),
+        mode: cli.mode.or(profile.mode),
         require_confirm_tool,
         approve_tool,
         tool_timeout_secs: cli
@@ -1047,7 +1504,7 @@ pub fn apply_agent_overrides(cfg: &mut RuntimeConfig, agent: &ResolvedAgent) {
         cfg.model = Some(model.clone());
         cfg.worker_model = model;
     }
-    if let Some(mode) = agent.config.tool_confirmation_mode {
+    if let Some(mode) = agent_confirmation_mode(agent, Some(cfg.tool_confirmation_mode)) {
         cfg.tool_confirmation_mode = mode;
     }
     if let Some(timeout_secs) = agent.config.timeout_secs {

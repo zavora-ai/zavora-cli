@@ -82,6 +82,11 @@ fn init_tracing(log_filter: &str, terminal_ui: bool) -> Result<()> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    // A hook process the governed core starts: no configuration, trust or
+    // telemetry, only the hook.
+    if let Some(Commands::HookShim { point, command }) = cli.command.as_ref() {
+        return run_hook_shim(point, command).await;
+    }
     let show_sensitive_config = cli.show_sensitive_config;
     let output_format = cli.output_format;
     if let Err(err) = run_cli(cli).await {
@@ -106,6 +111,20 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+async fn run_hook_shim(point: &str, command: &str) -> Result<()> {
+    #[cfg(feature = "governed-core")]
+    {
+        zavora_cli::governed::run_hook_shim(point, command).await
+    }
+    #[cfg(not(feature = "governed-core"))]
+    {
+        let _ = (point, command);
+        anyhow::bail!(
+            "hook-shim runs hooks for the governed core; build with --features governed-core"
+        )
+    }
+}
+
 async fn run_cli(mut cli: Cli) -> Result<()> {
     use std::io::IsTerminal;
 
@@ -126,7 +145,47 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
     {
         return essentials::serve(server).await;
     }
-    let mut profiles = load_profiles(&cli.config_path)?;
+    // Folder trust is decided before any project file is read.
+    let explicit_config = config_path_is_explicit();
+    let own_profiles = if explicit_config {
+        load_profiles(&cli.config_path)?
+    } else {
+        match user_config_path() {
+            Some(path) => load_profiles(&path.display().to_string())?,
+            None => ProfilesFile::default(),
+        }
+    };
+    let cwd = std::env::current_dir().context("failed to resolve the working directory")?;
+    let project_config = (!explicit_config).then(|| project_config_path(&cli.config_path));
+    if let Some(Commands::Trust { command }) = cli.command.as_ref() {
+        return zavora_cli::governance::trust::run_trust_command(
+            command,
+            project_config.as_deref(),
+        );
+    }
+    let inventory = zavora_cli::governance::trust::inventory(
+        &cwd,
+        project_config.as_deref(),
+        user_config_path().as_deref(),
+    );
+    let interactive_session = cli.output_format == OutputFormat::Text
+        && matches!(cli.command, None | Some(Commands::Chat))
+        && std::io::stdin().is_terminal()
+        && std::io::stderr().is_terminal();
+    let project_trust = zavora_cli::governance::trust::resolve(
+        inventory,
+        &zavora_cli::governance::trust::RunOverrides::from_process(
+            cli.trust,
+            own_profiles.trusted_folders.clone(),
+        ),
+        interactive_session,
+        zavora_cli::governance::trust::trust_dir().as_deref(),
+    );
+    if let Some(notice) = project_trust.skipped_notice() {
+        eprintln!("{notice}");
+    }
+    zavora_cli::governance::trust::install(project_trust);
+    let mut profiles = load_run_profiles(&cli.config_path)?;
 
     // Initialize SQLite memory (eager, before any tool use)
     // Use ADK-Rust v2 project-scoped memory to isolate workspaces.
@@ -165,15 +224,19 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
         if zavora_cli::theme::is_first_run(&workspace) && !profiles.profiles.contains_key("default")
         {
             let result = run_onboarding_wizard(None)?;
-            persist_onboarding_config(&result, &cli.config_path)?;
-            profiles = load_profiles(&cli.config_path)?;
+            persist_onboarding_config(&result, &profile_write_path(&cli.config_path))?;
+            profiles = load_run_profiles(&cli.config_path)?;
         }
     }
 
     let agent_paths = default_agent_paths();
     let mut resolved_agents = load_resolved_agents(&agent_paths)?;
     resolved_agents.extend(zavora_cli::plugins::enabled_plugin_agents()?);
-    let selected_agent_name = load_agent_selection(&agent_paths.selection_file)?;
+    let selected_agent_name = if zavora_cli::governance::trust::project_inputs_allowed() {
+        load_agent_selection(&agent_paths.selection_file)?
+    } else {
+        None
+    };
     let mut cfg = resolve_runtime_config_with_agents(
         &cli,
         &profiles,
@@ -941,27 +1004,31 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
                 zavora_cli::mcp_catalog::run_catalog(&query.join(" "), json)
             }
             McpCommands::Add { server } => zavora_cli::mcp_catalog::run_add(
-                std::path::Path::new(&cfg.config_path),
+                &mcp_write_path(&cfg.config_path),
                 &cfg.profile,
                 &server,
-            ),
+            )
+            .inspect(|_| zavora_cli::governance::trust::refresh_recorded_trust()),
             McpCommands::Remove { server } => zavora_cli::mcp_catalog::run_remove(
-                std::path::Path::new(&cfg.config_path),
+                &mcp_write_path(&cfg.config_path),
                 &cfg.profile,
                 &server,
-            ),
+            )
+            .inspect(|_| zavora_cli::governance::trust::refresh_recorded_trust()),
             McpCommands::Enable { server } => zavora_cli::mcp_catalog::run_set_enabled(
-                std::path::Path::new(&cfg.config_path),
+                &mcp_write_path(&cfg.config_path),
                 &cfg.profile,
                 &server,
                 true,
-            ),
+            )
+            .inspect(|_| zavora_cli::governance::trust::refresh_recorded_trust()),
             McpCommands::Disable { server } => zavora_cli::mcp_catalog::run_set_enabled(
-                std::path::Path::new(&cfg.config_path),
+                &mcp_write_path(&cfg.config_path),
                 &cfg.profile,
                 &server,
                 false,
-            ),
+            )
+            .inspect(|_| zavora_cli::governance::trust::refresh_recorded_trust()),
             McpCommands::Auth { server } => zavora_cli::mcp::run_mcp_auth(&cfg, &server).await,
             McpCommands::List => {
                 run_mcp_list(&cfg).await?;
@@ -1140,6 +1207,12 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
             }
             PluginCommands::Doctor { json } => run_plugin_doctor(json),
         },
+        // Handled before anything else runs.
+        Commands::HookShim { point, command } => run_hook_shim(&point, &command).await,
+        // Handled before any project configuration loads.
+        Commands::Trust { command } => {
+            zavora_cli::governance::trust::run_trust_command(&command, project_config.as_deref())
+        }
         Commands::Instructions { command } => match command {
             InstructionCommands::List { json } => run_instructions(false, json),
             InstructionCommands::Show { json } => run_instructions(true, json),
@@ -1226,7 +1299,9 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
         Commands::Setup => {
             let existing_profile = profiles.profiles.get("default");
             let result = run_onboarding_wizard(existing_profile)?;
-            persist_onboarding_config(&result, &cli.config_path)?;
+            let written = profile_write_path(&cli.config_path);
+            persist_onboarding_config(&result, &written)?;
+            println!("Wrote {written}.");
             if result.skipped {
                 println!(
                     "Minimal configuration saved. Set your provider via environment variables or edit the config file."
@@ -1588,6 +1663,25 @@ fn serves_remote_callers(command: Option<&Commands>) -> bool {
             command: McpCommands::Serve
         })
     )
+}
+
+/// The profiles this run uses, after folder trust; reports what a trusted
+/// project's configuration was not allowed to change.
+fn load_run_profiles(config_path: &str) -> Result<ProfilesFile> {
+    let effective = load_effective_profiles(config_path)?;
+    if !effective.ignored.is_empty() {
+        eprintln!(
+            "zavora: project configuration can only tighten safety; ignored in {}: {}. Set these \
+             in ~/.zavora/config.toml if you want them.",
+            effective
+                .project_file
+                .as_deref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| PROJECT_CONFIG_PATH.to_string()),
+            effective.ignored.join(", ")
+        );
+    }
+    Ok(effective.profiles)
 }
 
 fn approve_runtime_tools(_runtime_tools: &ResolvedRuntimeTools, always_approve: bool) {

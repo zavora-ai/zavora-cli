@@ -5,6 +5,12 @@ Claude Code instruction files into the default agent context. Instruction
 discovery is model-independent: the same project rules apply when Zavora runs
 OpenAI, Gemini, Anthropic, DeepSeek, Groq, or Ollama models.
 
+Project instruction files load only in a [trusted folder](FOLDER_TRUST.md). In
+an untrusted folder, the home-level files (`~/.zavora/AGENTS.md`,
+`~/.claude/CLAUDE.md`, `~/.gemini/GEMINI.md`, ...) still load; the project's
+files are not read into the prompt, the model is told only that they exist, and
+`instructions list` reports them under `warnings`.
+
 ## Resolution order
 
 Instructions are additive. Broad sources load first and instructions closest

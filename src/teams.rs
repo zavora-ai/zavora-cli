@@ -20,7 +20,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{AgentSource, ResolvedAgent, RuntimeConfig};
-use crate::runner::{ResolvedRuntimeTools, build_single_agent_with_tools};
+use crate::runner::{ResolvedRuntimeTools, build_team_member_agent};
 
 pub const TEAM_API_VERSION: &str = "zavora.ai/v1alpha1";
 
@@ -316,6 +316,15 @@ fn builtin_teams() -> Vec<ResolvedTeam> {
 }
 
 pub fn team_roots(workspace: &Path) -> Vec<(PathBuf, TeamSource)> {
+    team_roots_scoped(
+        workspace,
+        crate::governance::trust::project_inputs_allowed(),
+    )
+}
+
+/// Team directories: the user's always, the project's only when
+/// `include_project` (the folder is trusted).
+pub fn team_roots_scoped(workspace: &Path, include_project: bool) -> Vec<(PathBuf, TeamSource)> {
     let mut roots = Vec::new();
     if let Some(config_home) = std::env::var_os("XDG_CONFIG_HOME") {
         roots.push((
@@ -328,9 +337,37 @@ pub fn team_roots(workspace: &Path) -> Vec<(PathBuf, TeamSource)> {
             TeamSource::Global,
         ));
     }
-    roots.push((workspace.join(".zavora/teams"), TeamSource::Local));
-    roots.push((workspace.join(".agents/teams"), TeamSource::Local));
+    if include_project {
+        roots.push((workspace.join(".zavora/teams"), TeamSource::Local));
+        roots.push((workspace.join(".agents/teams"), TeamSource::Local));
+    }
     roots
+}
+
+/// Names of the project's own team definitions, for the folder-trust summary.
+pub fn project_team_names(workspace: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    for root in [
+        workspace.join(".zavora/teams"),
+        workspace.join(".agents/teams"),
+    ] {
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for path in entries
+            .filter_map(std::result::Result::ok)
+            .map(|entry| entry.path())
+        {
+            if is_team_file(&path) {
+                match load_team_file(&path) {
+                    Ok(definition) => names.push(definition.name().to_string()),
+                    Err(_) => names.push(path.display().to_string()),
+                }
+            }
+        }
+    }
+    names.sort();
+    names
 }
 
 pub fn discover_teams(workspace: &Path) -> Result<BTreeMap<String, ResolvedTeam>> {
@@ -605,7 +642,7 @@ pub async fn build_team(
         );
         let confirmation =
             crate::runner::resolve_tool_confirmation_settings(&member_cfg, runtime_tools);
-        let agent = build_single_agent_with_tools(
+        let agent = build_team_member_agent(
             model,
             &scoped_tools,
             confirmation.policy,

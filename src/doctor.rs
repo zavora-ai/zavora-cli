@@ -10,6 +10,13 @@ pub async fn run_doctor(cfg: &RuntimeConfig) -> Result<()> {
         "Active profile: '{}' (config: {})",
         cfg.profile, cfg.config_path
     );
+    if let Some(trust) = crate::governance::trust::current() {
+        println!(
+            "Folder trust: {} ({})",
+            trust.status_line(),
+            trust.root.display()
+        );
+    }
 
     let checks = [
         ("GOOGLE_API_KEY", env_present("GOOGLE_API_KEY")),

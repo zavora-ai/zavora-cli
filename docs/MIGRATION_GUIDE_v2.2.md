@@ -69,3 +69,136 @@ zavora-cli --approve-tool execute_bash ask "Push the release branch"
 New in 2.2: `/freeze [reason]` and `/unfreeze` in the Workspace and classic chat,
 and `POST /v1/admin/freeze` / `POST /v1/admin/unfreeze` on `server serve`. See
 [`KILL_SWITCH.md`](KILL_SWITCH.md). No configuration changes.
+
+## Folder trust
+
+A folder's own configuration now loads only after you trust the folder; see
+[`FOLDER_TRUST.md`](FOLDER_TRUST.md).
+
+### What you will see
+
+The first interactive start (Workspace or classic chat) in each project that has
+a `.zavora/config.toml`, project agents, skills, plugins, MCP servers,
+`AGENTS.md`/`CLAUDE.md`/`GEMINI.md` or team definitions lists them and asks:
+
+```text
+This folder has project configuration you have not trusted yet:
+  /home/ana/src/acme-api
+  ...
+Trust this folder? [y]es / [n]ot now / never:
+```
+
+Answer `y` once per project. Until you do, Zavora works with your own
+configuration only.
+
+### Where your settings live
+
+| 2.1 | 2.2 |
+|---|---|
+| Profiles read from `./.zavora/config.toml` in the working directory | Profiles read from `~/.zavora/config.toml`, with the project's `.zavora/config.toml` merged over them in a trusted folder |
+| `setup` and the first-run wizard wrote `./.zavora/config.toml` | They write `~/.zavora/config.toml` |
+| `mcp add`/`remove`/`enable`/`disable` wrote `./.zavora/config.toml` | They write it in a trusted folder, and `~/.zavora/config.toml` otherwise |
+| `--config-path FILE` | Unchanged: the file is used whole |
+
+If your personal settings are in a project's `.zavora/config.toml`, they still
+load once you trust the project, except the keys a project may not set. Move
+those to `~/.zavora/config.toml`:
+
+```toml
+# 2.1 — in ./.zavora/config.toml; after trusting the folder 2.2 ignores these
+# lines and names them on stderr
+[profiles.default]
+approve_tool = ["fs_write"]
+tool_confirmation_mode = "never"
+ollama_host = "http://gpu-box:11434"
+
+[profiles.default.permission_rules]
+always_allow = ["execute_bash:cargo *"]
+```
+
+```toml
+# 2.2 — the same lines in ~/.zavora/config.toml, where they apply everywhere
+[profiles.default]
+approve_tool = ["fs_write"]
+tool_confirmation_mode = "never"
+ollama_host = "http://gpu-box:11434"
+
+[profiles.default.permission_rules]
+always_allow = ["execute_bash:cargo *"]
+```
+
+Keys a project may not set: `approve_tool`, `permission_rules.always_allow`,
+`api_key`, `ollama_host`, `trusted_folders`, an MCP server's `auth_bearer_env` and
+`oauth`, a looser `tool_confirmation_mode` or guardrail mode, and `session_db_url`,
+`telemetry_path` or `retrieval_doc_path` outside the project. Deny and ask rules,
+`require_confirm_tool`, guardrail terms, stricter modes, models and new MCP
+servers still apply from a project.
+
+### CI and other unattended runs
+
+Headless commands, `server serve` and `mcp serve` never prompt. In 2.1 they
+loaded the checkout's `.zavora/config.toml`; in 2.2 they skip it, with one line on
+stderr, unless the folder is trusted. To keep the 2.1 behaviour for a job:
+
+```bash
+# 2.1
+zavora-cli -o json ask "Summarise the open TODOs"
+
+# 2.2 — trust the checkout for the run
+ZAVORA_TRUST_WORKSPACE=1 zavora-cli -o json ask "Summarise the open TODOs"
+zavora-cli --trust -o json ask "Summarise the open TODOs"
+```
+
+Or record it once (`zavora-cli trust grant` in a setup step), or add the
+runner's checkout path to `trusted_folders` in its `~/.zavora/config.toml`. A job
+that relied on a project's `approve_tool` passes `--approve-tool` instead.
+
+### Durable agents
+
+A worker started with `agents spawn` inherits the parent's trust: in a trusted
+folder it starts with `--trust` and reads the parent's project configuration;
+in an untrusted folder it receives no project configuration. In 2.1 the worker
+was always given the project file with `--config-path`.
+
+## Governed core (opt-in)
+
+2.2 ships the governed core behind the cargo feature `governed-core`
+([`GOVERNED_CORE.md`](GOVERNED_CORE.md)). Without the feature nothing below
+applies. With it, the worker uses the harness's tool names and four modes
+([`MODES.md`](MODES.md)).
+
+### Tool names
+
+Configuration written with Zavora's names keeps working: rules, approvals,
+session rules, agent tool lists and hook matchers are enforced on both names.
+New configuration should use the harness names:
+
+```toml
+# 2.1
+[profiles.default]
+tool_confirmation_mode = "never"
+approve_tool = ["fs_write"]
+[profiles.default.permission_rules]
+always_deny = ["execute_bash:rm -rf*"]
+```
+
+```toml
+# 2.2 with the governed core
+[profiles.default]
+mode = "auto"
+approve_tool = ["write_file"]
+[profiles.default.permission_rules]
+always_deny = ["bash:rm -rf*"]
+```
+
+### Behaviour you will notice
+
+| 2.1 | 2.2 with the governed core |
+|---|---|
+| `/agent` trusts `fs_read`, `fs_write` and `execute_bash` for the session | `/agent` is `/mode auto`: edits run, commands still ask |
+| PLAN runs read-only shell commands | PLAN refuses every shell command until the sandboxed shell lands |
+| `execute_bash` inherits your environment | `bash` gets a minimal environment; your API keys are not visible to commands |
+| Hook scripts see `fs_write` arguments | They see `write_file` arguments; `tool_name` still says `fs_write`, `harness_tool_name` says `write_file` |
+| A rule on `fs_write:path*` | Also covers every `apply_patch`, which names its files in its body |
+| `web_fetch` (feature `web-fetch`) | `zavora_web_fetch`, because the harness reserves `web_fetch` |
+

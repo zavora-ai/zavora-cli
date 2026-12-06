@@ -55,6 +55,7 @@ pub(crate) enum InteractiveCommandKind {
     Agent,
     Freeze,
     Unfreeze,
+    Trust,
     Memory,
     Time,
     Exit,
@@ -181,7 +182,7 @@ define_interactive_commands! {
     shared(Help, "help", [], "/help", "Show the command reference", "Workspace", "");
     shared(Status, "status", [], "/status", "Show the active runtime and session", "Workspace", "");
     tui_only(Clear, "clear", [], "/clear", "Clear the visible conversation", "Workspace", "");
-    tui_only(Mode, "mode", [], "/mode <build|plan>", "Switch between build and read-only planning", "Workspace", "");
+    tui_only(Mode, "mode", [], "/mode <build|plan|auto|read-only>", "Switch mode (auto and read-only need the governed core)", "Workspace", "");
     shared(Tools, "tools", [], "/tools", "Inspect connected tools and approval policy", "Runtime", "");
     tui_only(Shell, "shell", [], "/shell", "Toggle direct shell mode (`!command` also works)", "Workspace", "");
     shared(Capabilities, "capabilities", [], "/capabilities", "Browse work capability packs", "Runtime", "");
@@ -224,9 +225,10 @@ define_interactive_commands! {
     shared(AutoCompact, "autocompact", [], "/autocompact", "Toggle automatic context compaction", "Settings", "");
     shared(Allow, "allow", [], "/allow <tool-pattern>", "Trust a tool pattern for this session", "Safety", "/allow <pattern> (e.g. 'execute_bash:git *', 'fs_read:*')");
     shared(Deny, "deny", [], "/deny <tool-pattern>", "Record a denied tool pattern", "Safety", "/deny <pattern> (e.g. 'execute_bash:rm -rf *', 'fs_write:/etc/*')");
-    shared(Agent, "agent", [], "/agent", "Enable trusted agent mode after confirmation", "Safety", "");
+    shared(Agent, "agent", [], "/agent", "Enable trusted agent mode after confirmation (governed core: /mode auto)", "Safety", "");
     shared(Freeze, "freeze", [], "/freeze [reason]", "Kill switch: stop every tool and model call in this process", "Safety", "");
     shared(Unfreeze, "unfreeze", [], "/unfreeze", "Lift the kill switch", "Safety", "");
+    shared(Trust, "trust", [], "/trust [grant|revoke]", "Show this folder's trust and what its project configuration would activate", "Safety", "");
     shared(Memory, "memory", [], "/memory <recall|remember|forget> <text>", "Use the durable memory service", "Utilities", "");
     shared(Time, "time", [], "/time [relative expression]", "Show or resolve date and time", "Utilities", "");
     shared(Exit, "exit", [], "/exit", "Close the workspace", "Workspace", "");

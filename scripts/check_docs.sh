@@ -70,8 +70,10 @@ while IFS=$'\t' read -r file line block; do
   rm -rf "${workdir}"
   mkdir -p "${workdir}/.zavora"
   printf '%s' "${block}" | base64 --decode > "${workdir}/.zavora/config.toml"
+  # Named explicitly, the file is loaded whole and validated; as an untrusted
+  # project file it would be skipped and nothing would be checked.
 
-  if ! output="$(cd "${workdir}" && NO_COLOR=1 "${BIN}" profiles show 2>&1)"; then
+  if ! output="$(cd "${workdir}" && NO_COLOR=1 "${BIN}" --config-path .zavora/config.toml profiles show 2>&1)"; then
     echo "FAIL: ${file}:${line} configuration example did not load." >&2
     echo "${output}" | head -3 >&2
     failures=$((failures + 1))

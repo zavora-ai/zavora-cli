@@ -73,6 +73,7 @@ pub enum ChatCommand {
     Deny(String),
     Freeze(String),
     Unfreeze,
+    Trust(String),
     Undo,
 }
 
@@ -155,6 +156,7 @@ pub fn parse_chat_command(input: &str) -> ParsedChatCommand {
         Kind::Deny => required_argument(spec, arg, |value| ChatCommand::Deny(value.to_string())),
         Kind::Freeze => ParsedChatCommand::Command(ChatCommand::Freeze(arg.to_string())),
         Kind::Unfreeze => ParsedChatCommand::Command(ChatCommand::Unfreeze),
+        Kind::Trust => ParsedChatCommand::Command(ChatCommand::Trust(arg.to_string())),
         Kind::Undo => ParsedChatCommand::Command(ChatCommand::Undo),
         Kind::Provider => {
             required_argument(spec, arg, |value| ChatCommand::Provider(value.to_string()))
@@ -708,6 +710,12 @@ pub async fn dispatch_chat_command(
             println!(
                 "  {DIM}Kill switch:{RESET} {}",
                 crate::governance::status_line()
+            );
+            println!(
+                "  {DIM}Folder trust:{RESET} {}",
+                crate::governance::trust::current()
+                    .map(crate::governance::trust::ProjectTrust::status_line)
+                    .unwrap_or_else(|| "undecided".to_string())
             );
             println!();
             Ok(ChatCommandAction::Continue)
@@ -1419,6 +1427,18 @@ pub async fn dispatch_chat_command(
             }
             Ok(ChatCommandAction::Continue)
         }
+        #[cfg(feature = "governed-core")]
+        ChatCommand::Agent => {
+            match crate::governed::set_session_mode(cfg, crate::governance::WorkMode::Auto).await {
+                Ok(()) => println!(
+                    "  {DIM}Mode is now AUTO (`/agent` is `--mode auto` with the governed core): \
+                     edits run without asking; commands and tools with effects still ask.{RESET}"
+                ),
+                Err(error) => eprintln!("{}", format_cli_error(&error, cfg.show_sensitive_config)),
+            }
+            Ok(ChatCommandAction::Continue)
+        }
+        #[cfg(not(feature = "governed-core"))]
         ChatCommand::Agent => {
             use crate::tools::confirming::{is_agent_mode, trust_tool};
             if is_agent_mode() {
@@ -1544,6 +1564,13 @@ pub async fn dispatch_chat_command(
         ChatCommand::Unfreeze => {
             crate::governance::unfreeze();
             println!("Kill switch lifted; tools and models run again.");
+            Ok(ChatCommandAction::Continue)
+        }
+        ChatCommand::Trust(argument) => {
+            println!(
+                "{}",
+                crate::governance::trust::interactive_command(&argument)
+            );
             Ok(ChatCommandAction::Continue)
         }
         ChatCommand::Undo => {

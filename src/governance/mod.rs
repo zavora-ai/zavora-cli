@@ -9,11 +9,21 @@
 //! | Profile `always_deny` and `always_ask` rules | `ToolPolicy` (a `DeclarativePolicy` underneath) | [`rules`] |
 //! | Who answers a call a rule holds | `ToolConfirmationHandler` | [`approvals`] |
 //! | The kill switch | `GovernanceControl` | this module |
+//! | Modes of the governed core | `HarnessMode` (with `governed-core`) | [`mode`] |
 //!
-//! [`run_config_layer`] puts all three on a run's `RunConfig`.
+//! [`run_config_layer`] puts the first three on a run's `RunConfig`.
 
 pub mod approvals;
+pub mod mode;
 pub mod rules;
+pub mod trust;
+
+pub use mode::WorkMode;
+
+/// Whether this build runs the governed core: the worker is ADK-Rust's harness
+/// agent and the modes are enforced by its policy (cargo feature
+/// `governed-core`, off by default).
+pub const GOVERNED_CORE: bool = cfg!(feature = "governed-core");
 
 use std::sync::{Arc, LazyLock};
 

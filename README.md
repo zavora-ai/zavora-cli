@@ -57,7 +57,7 @@ ZAVORA_CLASSIC=1 zavora-cli chat
 ## Moving around
 
 ```text
-Shift+Tab   switch BUILD / PLAN (PLAN refuses changes)
+Shift+Tab   switch BUILD / PLAN (PLAN refuses changes; AUTO too with the governed core)
 Enter       send
 Ctrl+J      add a line
 PageUp/Down scroll half a screen
@@ -158,7 +158,10 @@ Credential environment variables are `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GOO
 
 ## Profile configuration
 
-Role-specific settings live in `.zavora/config.toml`:
+Your settings live in `~/.zavora/config.toml`, which loads in every folder; `setup`
+writes there. A project can add its own `.zavora/config.toml`, merged over yours
+only once you trust the folder, and then only to tighten safety (see
+[Folder trust](#folder-trust)). Role-specific settings:
 
 ```toml
 [profiles.default]
@@ -183,6 +186,25 @@ want the planner to follow, set the planner role explicitly.
 
 The v1 `provider` and `model` settings are still accepted as worker aliases. New
 setup runs store API keys in the OS credential vault rather than project TOML.
+
+## Folder trust
+
+A repository's own configuration — `.zavora/config.toml`, agents and their hooks,
+skills, plugins, MCP servers, `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` instruction
+files, teams — loads only after you trust its folder. The first interactive start
+in such a folder lists what it would activate and asks; headless runs, `server
+serve` and `mcp serve` never ask and skip it, with one line on stderr. A trusted
+project can add deny and ask rules and stricter modes, but its approvals
+(`approve_tool`, `always_allow`), credentials and looser modes are ignored. A
+change to its hooks, MCP servers or plugins asks again.
+
+```bash
+zavora-cli trust show     # what this folder would activate, and whether it is trusted
+zavora-cli trust grant    # trust it
+zavora-cli --trust ask "Review the diff"   # trust it for one run (CI); or ZAVORA_TRUST_WORKSPACE=1
+```
+
+See [`docs/FOLDER_TRUST.md`](docs/FOLDER_TRUST.md).
 
 ## Everyday commands
 
@@ -290,7 +312,7 @@ Once the servers are configured the workspace reconnects between turns, so a cap
 Zavora reports capability state from the live runtime rather than relying on a static prompt:
 
 - `AGENTS.md`, `GEMINI.md`, and `CLAUDE.md` families supply additive, scope-resolved project instructions. Native `AGENTS.override.md` takes precedence in its directory; Gemini custom context names, Claude local/rules files, imports, deduplication, and inspection are supported.
-- `.agents/skills/<name>/SKILL.md` is the preferred portable skill layout. Zavora's essential skills are embedded in every distribution; compatible `.zavora`, Claude, Gemini, Grok, and OpenCode skill roots are then discovered with deterministic precedence. Skills support install/link/update/enable/disable/uninstall and are injected through ADK-Rust's plugin runtime for every model provider.
+- `.agents/skills/<name>/SKILL.md` is the preferred portable skill layout. Zavora's essential skills are embedded in every distribution; compatible `.zavora`, Claude, Gemini, Grok, and OpenCode skill roots are then discovered with deterministic precedence (project roots only in a trusted folder). Skills support install/link/update/enable/disable/uninstall and are injected through ADK-Rust's plugin runtime for every model provider.
 - Plugins normalize native Zavora, Codex, Claude, Gemini, Grok, and OpenCode packages. Enabled packages contribute namespaced skills, portable Markdown agents/commands, and MCP servers. JavaScript/TypeScript entrypoints are reported but require an explicit trusted runtime; discovery never silently executes package code.
 - Specialist subagents cover productivity artifacts, development, research, operations/devices, and independent review.
 - Portable governed teams add exact delegation/handoff policy, deterministic workflows, blackboard councils, registry-selected rosters, aggregate budgets, semantic receipts, topology inspection, and multi-provider member routes through ADK-Rust 3.0. See [`docs/TEAMS.md`](docs/TEAMS.md).
@@ -322,6 +344,7 @@ Write, shell, GitHub, and externally supplied MCP tools pass through confirmatio
 - `permission_rules.always_deny` in the profile refuses matching calls whatever else is approved, including `--always-approve`; `always_ask` asks on every matching call. Both are enforced by ADK-Rust's governed tool path (`authorize_tool_call`) before the tool runs, and a pattern it cannot enforce stops the configuration from loading.
 - The kill switch stops every tool call and model call in the process: `/freeze` in the Workspace or classic chat, or `POST /v1/admin/freeze` on the server ([`docs/KILL_SWITCH.md`](docs/KILL_SWITCH.md)).
 - PLAN mode in the Workspace refuses writes, edits, and mutating shell commands until you switch back to BUILD.
+- The governed core (opt-in, `cargo install zavora-cli --features governed-core`) runs the worker as ADK-Rust's harness agent: four modes (READ-ONLY, PLAN, BUILD, AUTO) enforced by the harness's mode table for the worker and every delegate, and the harness's file and shell tools under the same rules ([`docs/GOVERNED_CORE.md`](docs/GOVERNED_CORE.md), [`docs/MODES.md`](docs/MODES.md)).
 - Headless commands, `server serve`, and `mcp serve` never wait for an approval; unapproved calls are refused with an error naming `--approve-tool`.
 
 [`docs/PERMISSIONS.md`](docs/PERMISSIONS.md) describes the whole evaluation order. The system prompt never commits or pushes unless the developer asks.

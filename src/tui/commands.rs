@@ -246,6 +246,16 @@ pub(super) async fn dispatch_tui_command(
             crate::governance::unfreeze();
             app.push_system("Kill switch lifted; tools and models run again.");
         }
+        ChatCommand::Trust(argument) => {
+            app.push_system(crate::governance::trust::interactive_command(&argument));
+        }
+        ChatCommand::Agent if crate::governance::GOVERNED_CORE => {
+            app.mode = super::Mode::Auto;
+            app.push_system(
+                "`/agent` is `/mode auto` with the governed core: edits run without asking; \
+                 commands and tools with effects still ask.",
+            );
+        }
         ChatCommand::Agent => {
             if crate::tools::confirming::is_agent_mode() {
                 app.push_system("Agent mode is already active.");
@@ -1137,7 +1147,7 @@ pub(super) async fn handle_memory_command(app: &mut App, subcommand: &str) {
 
 pub(super) fn format_status_markdown(cfg: &RuntimeConfig, app: &App) -> String {
     format!(
-        "## Workspace status\n\n- **Profile:** `{}`\n- **Agent:** `{}` ({})\n- **Mode:** {}\n- **Worker:** {} / `{}`\n- **Planner:** {} / `{}`\n- **Session:** `{}`\n- **Context:** {}%\n- **Auto-compact:** {}\n- **Run history:** {}\n- **Mouse capture:** {}\n- **Kill switch:** {}",
+        "## Workspace status\n\n- **Profile:** `{}`\n- **Agent:** `{}` ({})\n- **Mode:** {}\n- **Worker:** {} / `{}`\n- **Planner:** {} / `{}`\n- **Session:** `{}`\n- **Context:** {}%\n- **Auto-compact:** {}\n- **Run history:** {}\n- **Mouse capture:** {}\n- **Kill switch:** {}\n- **Folder trust:** {}",
         cfg.profile,
         cfg.agent_name,
         cfg.agent_source.label(),
@@ -1159,7 +1169,10 @@ pub(super) fn format_status_markdown(cfg: &RuntimeConfig, app: &App) -> String {
         } else {
             "off (mouse selection available)"
         },
-        crate::governance::status_line()
+        crate::governance::status_line(),
+        crate::governance::trust::current()
+            .map(crate::governance::trust::ProjectTrust::status_line)
+            .unwrap_or_else(|| "undecided".to_string())
     )
 }
 

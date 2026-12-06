@@ -284,6 +284,39 @@ fn expand_instruction_file(
 }
 
 pub fn resolve_instructions_from(cwd: &Path, home: Option<&Path>) -> Result<ResolvedInstructions> {
+    resolve_instructions_scoped(cwd, home, true)
+}
+
+/// Project instruction files from the project root down to `cwd`, without
+/// reading them: what folder trust lists before the folder is trusted.
+pub fn project_instruction_files(cwd: &Path) -> Vec<PathBuf> {
+    let Ok(cwd) = cwd.canonicalize() else {
+        return Vec::new();
+    };
+    let root = project_root(&cwd);
+    let gemini_names = read_gemini_context_names(&root, None);
+    let mut deferred = Vec::new();
+    let mut files = Vec::new();
+    for directory in directory_chain(&root, &cwd) {
+        files.extend(instruction_candidates(
+            &directory,
+            &gemini_names,
+            &mut deferred,
+        ));
+    }
+    files.extend(deferred);
+    files
+}
+
+/// Instructions for `cwd`: the user's own files always, and project files from
+/// the project root down to `cwd` only when `include_project` (the folder is
+/// trusted). An untrusted project's files are never read into the prompt,
+/// because a cloned repository could use them to steer the agent.
+pub fn resolve_instructions_scoped(
+    cwd: &Path,
+    home: Option<&Path>,
+    include_project: bool,
+) -> Result<ResolvedInstructions> {
     let cwd = cwd
         .canonicalize()
         .with_context(|| format!("failed to resolve workspace '{}'", cwd.display()))?;
@@ -315,7 +348,12 @@ pub fn resolve_instructions_from(cwd: &Path, home: Option<&Path>) -> Result<Reso
             }
         }
     }
-    for directory in directory_chain(&root, &cwd) {
+    let project_directories = if include_project {
+        directory_chain(&root, &cwd)
+    } else {
+        Vec::new()
+    };
+    for directory in project_directories {
         candidates.extend(instruction_candidates(
             &directory,
             &gemini_names,
@@ -372,7 +410,37 @@ pub fn resolve_agents_instructions_from(
 
 pub fn resolve_workspace_instructions() -> Result<ResolvedInstructions> {
     let cwd = std::env::current_dir().context("failed to resolve current workspace")?;
-    resolve_instructions_from(&cwd, home_dir().as_deref())
+    let trusted = crate::governance::trust::project_inputs_allowed();
+    let mut resolved = resolve_instructions_scoped(&cwd, home_dir().as_deref(), trusted)?;
+    if !trusted {
+        let skipped = project_instruction_files(&cwd);
+        if !skipped.is_empty() {
+            let names = skipped
+                .iter()
+                .map(|path| {
+                    path.strip_prefix(&cwd)
+                        .unwrap_or(path)
+                        .display()
+                        .to_string()
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            resolved.warnings.push(format!(
+                "project instruction files were not loaded because this folder is not trusted: {names}"
+            ));
+            let note = format!(
+                "Project instruction files ({names}) exist but were not loaded, because this \
+                 folder is not trusted. If the user expects them to apply, tell them to run \
+                 `zavora-cli trust grant` and restart."
+            );
+            resolved.content = if resolved.content.is_empty() {
+                note
+            } else {
+                format!("{}\n\n{note}", resolved.content)
+            };
+        }
+    }
+    Ok(resolved)
 }
 
 pub fn format_instructions_markdown(show_content: bool) -> String {
