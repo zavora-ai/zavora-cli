@@ -79,10 +79,13 @@ pub(super) fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App, cfg: &Ru
                 .fg(Color::Black)
                 .bg(if app.shell_mode {
                     Color::Yellow
-                } else if app.mode == Mode::Plan {
-                    Color::Cyan
                 } else {
-                    Color::Green
+                    match app.mode {
+                        Mode::Plan => Color::Cyan,
+                        Mode::Build => Color::Green,
+                        Mode::Auto => Color::Magenta,
+                        Mode::ReadOnly => Color::Blue,
+                    }
                 })
                 .add_modifier(Modifier::BOLD),
         ),

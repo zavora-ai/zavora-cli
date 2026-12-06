@@ -20,6 +20,7 @@ every project-level input:
 | Instruction files | `AGENTS.md`, `AGENTS.override.md`, `CLAUDE.md`, `CLAUDE.local.md`, `.claude/CLAUDE.md`, `.claude/rules/*.md`, `GEMINI.md` and its configured names, from the project root down to the working directory | Add to the model's instructions |
 | Teams | `.zavora/teams`, `.agents/teams` | Define delegation |
 | Language servers (feature `lsp`) | `.zavora/lsp.json`, `.kiro/settings/lsp.json` | Start language-server commands |
+| Governed core settings (feature `governed-core`) | `.adk/harness.toml` | Choose a stricter mode; run hook commands on tool calls |
 
 Your own configuration always loads: `~/.zavora/config.toml`, `~/.zavora/agents.toml`,
 skills, plugins and agents under your home directory, `~/.config/zavora/teams`,
@@ -157,6 +158,7 @@ project profile and your own profile both set something, this decides:
 | `mcp_servers[].auth_bearer_env`, `mcp_servers[].oauth` | Ignored; the server is kept without your credentials |
 | An MCP server with the name of one of yours | Ignored; your definition stays |
 | `tool_confirmation_mode` | Applies only when stricter than yours (`never` < `mcp-only` < `always`) |
+| `mode` | Applies only when stricter than yours (`auto` < `ask` < `plan` < `read_only`); a stricter `tool_confirmation_mode` also floors your `mode` |
 | `guardrail_input_mode`, `guardrail_output_mode` | Apply only when stricter than yours (`disabled` < `observe` < `redact` < `block`) |
 | `session_db_url`, `telemetry_path`, `retrieval_doc_path` | Apply only when the path stays inside the project |
 | `permission_rules.always_deny`, `permission_rules.always_ask`, `require_confirm_tool`, `guardrail_terms` | Added to yours |
@@ -175,6 +177,12 @@ zavora: project configuration can only tighten safety; ignored in .zavora/config
 Command-line flags and `ZAVORA_*` environment variables are yours and are not
 restricted. A file named with `--config-path` (or `ZAVORA_CONFIG`) is your own
 choice and is used whole, as in 2.1; the folder's other inputs still need trust.
+
+A trusted folder's `.adk/harness.toml` (governed core only) follows the same
+rule: its `mode` applies only when stricter than the profile's, and `sandbox`
+turns `bash` off in this release, because the OS sandbox is not in it yet
+([`GOVERNED_CORE.md`](GOVERNED_CORE.md#folder-trust)). Any change to the file
+asks again, as a changed hook does.
 
 ## Your own configuration
 

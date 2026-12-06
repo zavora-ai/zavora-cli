@@ -783,6 +783,13 @@ pub struct Cli {
     #[arg(long, env = "ZAVORA_TOOL_CONFIRMATION_MODE", value_enum)]
     pub tool_confirmation_mode: Option<ToolConfirmationMode>,
 
+    /// The mode a session starts in: `read-only`, `plan`, `ask` (BUILD) or
+    /// `auto`. Enforced by builds with the governed core (`governed-core`); see
+    /// docs/MODES.md. Default: the profile's `mode`, else `auto` for
+    /// `--tool-confirmation-mode never` and `ask` otherwise.
+    #[arg(long, env = "ZAVORA_MODE", value_parser = parse_work_mode)]
+    pub mode: Option<crate::governance::WorkMode>,
+
     /// Tool pattern that asks before every matching call, like
     /// `permission_rules.always_ask` (`execute_bash:git push*`). Content may end in
     /// one `*`; a `*` elsewhere in it is refused. May be repeated.
@@ -920,6 +927,15 @@ pub enum Commands {
         #[command(subcommand)]
         command: PluginCommands,
     },
+    /// Runs an agent hook for the governed core, keeping Zavora's hook contract
+    /// (internal; started by the harness, never by a person).
+    #[command(name = "hook-shim", hide = true)]
+    HookShim {
+        /// `pre_tool` or `post_tool`.
+        point: String,
+        /// The hook's command, run with `bash -c`.
+        command: String,
+    },
     #[command(
         about = "Show, grant, revoke, or list folder trust (project configuration loads only in trusted folders)"
     )]
@@ -992,6 +1008,7 @@ pub fn command_label(command: &Commands) -> String {
         Commands::ReleasePlan { .. } => "release-plan".to_string(),
         Commands::Doctor => "doctor".to_string(),
         Commands::Migrate => "migrate".to_string(),
+        Commands::HookShim { .. } => "hook-shim".to_string(),
         Commands::Trust { command } => match command {
             TrustCommands::Show { .. } => "trust.show".to_string(),
             TrustCommands::Grant { .. } => "trust.grant".to_string(),
@@ -1106,4 +1123,9 @@ pub fn command_label(command: &Commands) -> String {
         Commands::LspInit => "lsp.init".to_string(),
         Commands::Ralph { .. } => "ralph".to_string(),
     }
+}
+
+fn parse_work_mode(value: &str) -> Result<crate::governance::WorkMode, String> {
+    crate::governance::WorkMode::parse(value)
+        .ok_or_else(|| format!("unknown mode '{value}': use read-only, plan, ask (build) or auto"))
 }

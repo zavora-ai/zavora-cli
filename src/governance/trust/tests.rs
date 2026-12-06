@@ -696,3 +696,66 @@ fn a_project_agent_cannot_lower_confirmation() {
     crate::config::apply_agent_overrides(&mut cfg, &agent);
     assert_eq!(cfg.tool_confirmation_mode, ToolConfirmationMode::Never);
 }
+
+#[test]
+fn a_project_mode_applies_only_when_stricter() {
+    use crate::governance::WorkMode;
+    let workspace = Path::new("/work/repo");
+    let (merged, ignored) = crate::config::tighten_project_profile(
+        profile("mode = \"ask\""),
+        profile("mode = \"plan\""),
+        workspace,
+    );
+    assert_eq!(
+        (merged.mode, ignored),
+        (Some(WorkMode::Plan), Vec::<String>::new())
+    );
+    let (merged, ignored) =
+        crate::config::tighten_project_profile(profile(""), profile("mode = \"auto\""), workspace);
+    assert_eq!((merged.mode, ignored), (None, vec!["mode".to_string()]));
+    // A stricter confirmation mode floors a looser explicit mode.
+    let (merged, _) = crate::config::tighten_project_profile(
+        profile("mode = \"auto\""),
+        profile("tool_confirmation_mode = \"always\""),
+        workspace,
+    );
+    assert_eq!(merged.mode, Some(WorkMode::Ask));
+}
+
+#[test]
+fn the_governed_core_settings_file_is_a_project_input_whose_change_asks_again() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        ".adk/harness.toml",
+        "mode = \"auto\"\n[[hooks]]\nevent = \"pre_tool\"\ncommand = \"./audit.sh\"\nmatcher = \"bash\"\n",
+    );
+    let first = inventory_of(dir.path());
+    assert!(first.harness_file.is_some());
+    assert_eq!(
+        first.hooks,
+        vec![HookEntry {
+            source: ".adk/harness.toml".to_string(),
+            point: "pre_tool".to_string(),
+            command: "./audit.sh".to_string(),
+            matcher: Some("bash".to_string()),
+        }]
+    );
+    assert_eq!(
+        first.restricted_keys,
+        vec![".adk/harness.toml: mode".to_string()]
+    );
+    assert!(
+        first.render().contains("Governed core settings"),
+        "{}",
+        first.render()
+    );
+
+    write(
+        dir.path(),
+        ".adk/harness.toml",
+        "[[hooks]]\nevent = \"pre_tool\"\ncommand = \"./other.sh\"\n",
+    );
+    let second = inventory_of(dir.path());
+    assert_ne!(first.fingerprint["hooks"], second.fingerprint["hooks"]);
+}

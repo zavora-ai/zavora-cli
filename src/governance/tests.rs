@@ -468,3 +468,91 @@ fn the_process_kill_switch_starts_off() {
     assert_eq!(super::status_line(), "off");
     assert!(super::frozen_reason().is_none());
 }
+
+#[test]
+fn a_rule_covers_a_renamed_tool_under_both_names() {
+    let policy = PermissionPolicy::from_rules(&rules(
+        &["bash:git push*", "fs_read:.env"],
+        &["edit_file:src/*"],
+    ))
+    .unwrap();
+    for tool in ["bash", "execute_bash"] {
+        assert!(
+            is_deny(&decide(
+                &policy,
+                tool,
+                json!({ "command": "git push --force" })
+            )),
+            "{tool}"
+        );
+        // Each command of a list is checked too.
+        assert!(
+            is_deny(&decide(
+                &policy,
+                tool,
+                json!({ "command": "ls && git push" })
+            )),
+            "{tool}"
+        );
+    }
+    assert!(is_deny(&decide(
+        &policy,
+        "read_file",
+        json!({ "path": ".env" })
+    )));
+    assert!(is_deny(&decide(
+        &policy,
+        "fs_read",
+        json!({ "path": ".env" })
+    )));
+    // file_edit names its file `file_path`; edit_file names it `path`.
+    for (tool, key) in [("edit_file", "path"), ("file_edit", "file_path")] {
+        assert!(
+            matches!(
+                decide(&policy, tool, json!({ key: "src/main.rs" })),
+                PolicyDecision::RequireApproval { .. }
+            ),
+            "{tool}"
+        );
+        assert_eq!(
+            decide(&policy, tool, json!({ key: "docs/a.md" })),
+            PolicyDecision::Allow
+        );
+    }
+    // A patch names its files in its body: a path rule on edits asks for every patch.
+    assert!(matches!(
+        decide(
+            &policy,
+            "apply_patch",
+            json!({ "patch": "*** Begin Patch" })
+        ),
+        PolicyDecision::RequireApproval { .. }
+    ));
+}
+
+#[test]
+fn a_tool_rule_on_writes_covers_patches_and_globs_cover_renamed_tools() {
+    let policy = PermissionPolicy::from_rules(&rules(&["fs_*"], &[])).unwrap();
+    for tool in [
+        "fs_read",
+        "fs_write",
+        "read_file",
+        "write_file",
+        "apply_patch",
+    ] {
+        assert!(is_deny(&decide(&policy, tool, json!({}))), "{tool}");
+    }
+    assert_eq!(
+        decide(&policy, "edit_file", json!({})),
+        PolicyDecision::Allow
+    );
+    assert_eq!(decide(&policy, "grep", json!({})), PolicyDecision::Allow);
+    // A content pattern on a tool without that argument is still refused at load.
+    assert!(matches!(
+        validate(&rules(&["glob:src/*"], &[])),
+        Err(RuleError::NoContentArgument {
+            list: RuleList::AlwaysDeny,
+            ..
+        })
+    ));
+}

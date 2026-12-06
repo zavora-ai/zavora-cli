@@ -6,6 +6,28 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
 
 ## [Unreleased]
 
+### Added
+
+- Governed core (cargo feature `governed-core`, off by default): the worker runs
+  as ADK-Rust's harness agent at the root of Zavora's runner, with the harness's
+  `read_file`, `write_file`, `edit_file`, `apply_patch`, `glob`, `grep` and
+  `bash` in place of Zavora's file and shell tools. Specialists, configured
+  subagents, `time_agent`, `memory_agent` and `plan_work` are harness delegates
+  whose calls are governed under their own names. See `docs/GOVERNED_CORE.md`.
+- Modes: `--mode`, `ZAVORA_MODE` and profile `mode` (`read_only`, `plan`, `ask`,
+  `auto`). With the governed core the harness's mode table enforces them for
+  every call, each session's mode is kept in `~/.zavora/modes/`, `Shift+Tab`
+  cycles BUILD, PLAN and AUTO, `/mode` accepts `auto` and `read-only`, and an
+  approved `exit_plan_mode` switches the session out of PLAN. See
+  `docs/MODES.md`.
+- Permission rules, `--approve-tool`, `always_allow`, session rules, agent
+  `allow_tools`/`deny_tools` and hook matchers accept the harness tool names and
+  are enforced on both names; a rule on writes or edits also covers
+  `apply_patch`.
+- `.adk/harness.toml` is listed and fingerprinted by folder trust; with the
+  governed core its `mode` applies only when stricter and its hooks run only in
+  a trusted folder. A project profile's `mode` applies only when stricter.
+
 ### Security
 
 - Folder trust: a folder's own configuration — `.zavora/config.toml`, project
@@ -120,6 +142,10 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
   path and which patterns deny and ask rules accept.
 - Added `docs/FOLDER_TRUST.md`; the migration guide covers the trust prompt,
   where settings now live, and pre-trusting folders in CI.
+- Added `docs/GOVERNED_CORE.md` (the flag, tool names before and after, what
+  breaks) and `docs/MODES.md` (modes, standing approvals); PERMISSIONS,
+  REFERENCE, TUI, HEADLESS, SUBAGENTS, FOLDER_TRUST, README, QUICKSTART and the
+  migration guide describe the governed core.
 
 ## [2.1.0] — 2026-08-25
 

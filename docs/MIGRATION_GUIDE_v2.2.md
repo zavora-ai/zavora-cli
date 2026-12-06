@@ -159,3 +159,46 @@ A worker started with `agents spawn` inherits the parent's trust: in a trusted
 folder it starts with `--trust` and reads the parent's project configuration;
 in an untrusted folder it receives no project configuration. In 2.1 the worker
 was always given the project file with `--config-path`.
+
+## Governed core (opt-in)
+
+2.2 ships the governed core behind the cargo feature `governed-core`
+([`GOVERNED_CORE.md`](GOVERNED_CORE.md)). Without the feature nothing below
+applies. With it, the worker uses the harness's tool names and four modes
+([`MODES.md`](MODES.md)).
+
+### Tool names
+
+Configuration written with Zavora's names keeps working: rules, approvals,
+session rules, agent tool lists and hook matchers are enforced on both names.
+New configuration should use the harness names:
+
+```toml
+# 2.1
+[profiles.default]
+tool_confirmation_mode = "never"
+approve_tool = ["fs_write"]
+[profiles.default.permission_rules]
+always_deny = ["execute_bash:rm -rf*"]
+```
+
+```toml
+# 2.2 with the governed core
+[profiles.default]
+mode = "auto"
+approve_tool = ["write_file"]
+[profiles.default.permission_rules]
+always_deny = ["bash:rm -rf*"]
+```
+
+### Behaviour you will notice
+
+| 2.1 | 2.2 with the governed core |
+|---|---|
+| `/agent` trusts `fs_read`, `fs_write` and `execute_bash` for the session | `/agent` is `/mode auto`: edits run, commands still ask |
+| PLAN runs read-only shell commands | PLAN refuses every shell command until the sandboxed shell lands |
+| `execute_bash` inherits your environment | `bash` gets a minimal environment; your API keys are not visible to commands |
+| Hook scripts see `fs_write` arguments | They see `write_file` arguments; `tool_name` still says `fs_write`, `harness_tool_name` says `write_file` |
+| A rule on `fs_write:path*` | Also covers every `apply_patch`, which names its files in its body |
+| `web_fetch` (feature `web-fetch`) | `zavora_web_fetch`, because the harness reserves `web_fetch` |
+

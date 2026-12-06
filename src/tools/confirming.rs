@@ -163,6 +163,34 @@ pub async fn confirm_runtime_action(agent: &str, action: &str, detail: &str) -> 
     decision
 }
 
+/// The session's answer for a call to a tool known by any of `names`, without
+/// asking: session trust (`t`, `/allow`, `/agent`, `--always-approve`) approves,
+/// a session deny (`/deny`) refuses, and `None` leaves the call to a person.
+pub fn session_answer(
+    agent: &str,
+    names: &[&str],
+    content: Option<&str>,
+) -> Option<ApprovalDecision> {
+    let decisions = names
+        .iter()
+        .map(|name| session_permission_decision(name, content))
+        .collect::<Vec<_>>();
+    if decisions.contains(&crate::tool_policy::PermissionDecision::Deny) {
+        return Some(ApprovalDecision::Deny);
+    }
+    if names.iter().any(|name| tool_is_trusted(agent, name))
+        || decisions.contains(&crate::tool_policy::PermissionDecision::Allow)
+    {
+        return Some(ApprovalDecision::AllowOnce);
+    }
+    None
+}
+
+/// Trust `name` for `agent` for the remainder of the session (a `t` answer).
+pub fn trust_tool_for(agent: &str, name: &str) {
+    trust_tool_for_agent(agent, name);
+}
+
 /// Ask a person about one call: the Workspace approval card, else the classic
 /// `[y/n/t]` prompt. Refuses without asking when nobody can answer.
 ///
@@ -586,8 +614,8 @@ fn render_diff(old: &str, new: &str, hl: &mut Option<()>) -> String {
 /// shell, the path for the file tools.
 pub fn policy_content(tool_name: &str, args: &Value) -> Option<String> {
     let key = match tool_name {
-        "execute_bash" => "command",
-        "fs_read" | "fs_write" => "path",
+        "execute_bash" | "bash" => "command",
+        "fs_read" | "fs_write" | "read_file" | "write_file" | "edit_file" => "path",
         "file_edit" => "file_path",
         _ => return None,
     };

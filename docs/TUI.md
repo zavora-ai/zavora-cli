@@ -12,7 +12,7 @@ Zavora's full-screen terminal workspace is the primary interactive product surfa
 | Recall older/newer prompts | `↑` / `↓` |
 | Move or delete by word | `Alt+B`, `Alt+F`, `Ctrl+W` |
 | Add a prompt line | `Shift+Enter` or `Ctrl+J` |
-| Switch BUILD/PLAN | `Shift+Tab` or `/mode` |
+| Switch BUILD/PLAN (and AUTO with the governed core) | `Shift+Tab` or `/mode` |
 | Direct shell mode | `!`, `/shell`, or `!command` |
 | Scroll half a screen | `PageUp` / `PageDown`, or the mouse wheel |
 | Scroll a whole screen | `Shift+PageUp` / `Shift+PageDown` |
@@ -139,6 +139,21 @@ mutating shell commands, MCP tools that do not declare themselves read-only, and
 explanation, even when they are approved. Reads, searches, the task list,
 `plan_work`, and shell commands that need no approval still run. The mode in
 force when a turn starts applies to the whole turn.
+
+With the governed core ([`GOVERNED_CORE.md`](GOVERNED_CORE.md)) the Workspace has
+four modes, enforced by the harness's mode table ([`MODES.md`](MODES.md)):
+
+| Header | Mode | Reach it with |
+|---|---|---|
+| BUILD (green) | `ask`: edits and commands ask | `Shift+Tab`, `/mode build` |
+| PLAN (cyan) | `plan`: no edits or commands; `exit_plan_mode` asks to leave | `Shift+Tab`, `/mode plan` |
+| AUTO (magenta) | `auto`: edits run, commands and tools with effects ask | `Shift+Tab`, `/mode auto`, `/agent` |
+| READ-ONLY (blue) | `read_only`: reads only | `/mode read-only` |
+
+`Shift+Tab` cycles BUILD, PLAN, AUTO. The Workspace opens in the session's last
+mode, else the profile's. When you approve a plan (`exit_plan_mode`), the header
+switches to BUILD and a line says so. PLAN refuses shell commands while the
+shell runs on the host.
 
 ## Cancelling a turn
 
