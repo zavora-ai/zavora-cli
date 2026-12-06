@@ -355,3 +355,93 @@ async fn chat_switch_path_builds_runner_for_ollama_without_losing_session_servic
     assert_eq!(provider, Provider::Ollama);
     assert_eq!(model_name, "llama3.2");
 }
+
+/// `(role, text)` for each content of one request.
+type RecordedRequest = Vec<(String, String)>;
+
+/// Records the text of every content in each request it receives.
+struct ContentRecordingLlm {
+    seen: Arc<std::sync::Mutex<Vec<RecordedRequest>>>,
+}
+
+#[async_trait]
+impl Llm for ContentRecordingLlm {
+    fn name(&self) -> &str {
+        "content-recorder"
+    }
+
+    async fn generate_content(
+        &self,
+        req: adk_rust::LlmRequest,
+        _stream: bool,
+    ) -> adk_rust::Result<adk_rust::LlmResponseStream> {
+        let contents = req
+            .contents
+            .iter()
+            .map(|content| {
+                let text = content
+                    .parts
+                    .iter()
+                    .filter_map(|part| part.text())
+                    .collect::<Vec<_>>()
+                    .join("");
+                (content.role.clone(), text)
+            })
+            .collect();
+        self.seen.lock().unwrap().push(contents);
+        let response = LlmResponse::new(Content::new("model").with_text("BETA"));
+        Ok(Box::pin(adk_rust::futures::stream::once(async move {
+            Ok(response)
+        })))
+    }
+}
+
+/// D-M11: after a cancelled turn, the next request carries the cancellation as
+/// the agent's reply, so the model does not take up the cancelled request again.
+#[tokio::test]
+async fn a_cancelled_turn_is_closed_before_the_next_request() {
+    let mut cfg = base_cfg();
+    cfg.session_id = "cancelled-turn".to_string();
+    let telemetry = test_telemetry(&cfg);
+    let session_service = build_session_service(&cfg).await.expect("session service");
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let model: Arc<dyn Llm> = Arc::new(ContentRecordingLlm { seen: seen.clone() });
+    let runner = build_runner_with_session_service(
+        build_single_agent(model).expect("agent should build"),
+        &cfg,
+        session_service.clone(),
+        None,
+    )
+    .await
+    .expect("runner should build");
+
+    // The cancelled request reached the session; its answer never did.
+    let mut cancelled = Event::new("cancelled-invocation");
+    cancelled.author = "user".into();
+    cancelled.llm_response.content =
+        Some(Content::new("user").with_text("Write a 1500-word essay about lighthouses."));
+    session_service
+        .append_event(&cfg.session_id, cancelled)
+        .await
+        .expect("user event");
+    crate::session::record_cancelled_turn(&session_service, &cfg.session_id, "assistant")
+        .await
+        .expect("cancel recorded");
+
+    run_prompt(&runner, &cfg, "Reply with the word BETA.", &telemetry)
+        .await
+        .expect("next prompt runs");
+    let request = seen
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .expect("a request was made");
+    let essay = request
+        .iter()
+        .position(|(_, text)| text.contains("1500-word essay"))
+        .expect("history carries the cancelled request");
+    let (role, text) = &request[essay + 1];
+    assert_eq!(role, "model", "{request:?}");
+    assert_eq!(text, crate::session::CANCELLED_TURN_NOTE);
+}

@@ -573,7 +573,7 @@ const CLI_EXAMPLES: &str = "Examples:\n\
   zavora-cli ask --output-format json \"Summarize this repository\"\n\
   git diff | zavora-cli ask --output-format stream-json \"Review this patch\"\n\
   zavora-cli ask --file README.md --file Cargo.toml \"Compare the project metadata\"\n\
-  zavora-cli --provider openai --model gpt-4.1 chat\n\
+  zavora-cli --worker-provider anthropic --worker-model claude-sonnet-5-5 chat\n\
   zavora-cli workflow sequential \"Plan a v0.2.0 rollout\"\n\
   zavora-cli --session-backend sqlite --session-db-url sqlite://.zavora/sessions.db sessions list\n\
   zavora-cli --session-backend sqlite --session-db-url sqlite://.zavora/sessions.db sessions prune --keep 20 --dry-run\n\
@@ -608,7 +608,7 @@ const CLI_EXAMPLES: &str = "Examples:\n\
 \n\
 Switching behavior:\n\
   - Use --agent <name> to select a named agent profile for this invocation.\n\
-  - Use --provider/--model to switch runtime model selection per invocation.\n\
+  - Use --worker-provider/--worker-model and --planner-provider/--planner-model per invocation.\n\
   - In chat, use /help for command discovery and /capabilities, /mcps, /skills, /plugins, /agents, /teams, /inspect, /doctor.";
 
 #[derive(Debug, Parser)]
@@ -643,13 +643,17 @@ pub struct Cli {
     #[arg(long, global = true, conflicts_with = "stdin")]
     pub no_stdin: bool,
 
-    /// Explicitly approve every available tool for this process.
+    /// Approve every tool for this process, including MCP tools and tools connected
+    /// later. `permission_rules.always_deny` and PLAN mode still refuse calls.
     #[arg(long, global = true, alias = "yolo")]
     pub always_approve: bool,
 
+    /// Legacy worker provider; `--worker-provider` takes precedence. `auto` follows
+    /// the credentials that are set (Anthropic first).
     #[arg(long, env = "ZAVORA_PROVIDER", value_enum, default_value_t = Provider::Auto)]
     pub provider: Provider,
 
+    /// Legacy worker model; `--worker-model` takes precedence.
     #[arg(long, env = "ZAVORA_MODEL")]
     pub model: Option<String>,
 
@@ -673,84 +677,119 @@ pub struct Cli {
     #[arg(long, env = "ZAVORA_PLANNER_CALL_BUDGET")]
     pub planner_call_budget: Option<u32>,
 
+    /// Agent definition to run as (see `zavora-cli agents list`).
     #[arg(long, env = "ZAVORA_AGENT")]
     pub agent: Option<String>,
 
+    /// Profile in the configuration file.
     #[arg(long, env = "ZAVORA_PROFILE", default_value = "default")]
     pub profile: String,
 
+    /// Profile configuration file.
     #[arg(long, env = "ZAVORA_CONFIG", default_value = ".zavora/config.toml")]
     pub config_path: String,
 
+    /// Application name sessions are stored under (default `zavora-cli`).
     #[arg(long, env = "ZAVORA_APP_NAME")]
     pub app_name: Option<String>,
 
+    /// User id sessions are stored under (default `local-user`).
     #[arg(long, env = "ZAVORA_USER_ID")]
     pub user_id: Option<String>,
 
+    /// Session to read and continue (default `default-session`).
     #[arg(long, env = "ZAVORA_SESSION_ID")]
     pub session_id: Option<String>,
 
+    /// Where sessions are kept: `memory` (lost on exit, the default) or `sqlite`.
     #[arg(long, env = "ZAVORA_SESSION_BACKEND", value_enum)]
     pub session_backend: Option<SessionBackend>,
 
+    /// SQLite URL for the `sqlite` backend (default `sqlite://.zavora/sessions.db`).
     #[arg(long, env = "ZAVORA_SESSION_DB_URL")]
     pub session_db_url: Option<String>,
 
+    /// Show session database URLs unredacted in output and errors.
     #[arg(long, env = "ZAVORA_SHOW_SENSITIVE_CONFIG", default_value_t = false)]
     pub show_sensitive_config: bool,
 
+    /// Retrieval for prompt context: `disabled` (default), `local` or `semantic`.
     #[arg(long, env = "ZAVORA_RETRIEVAL_BACKEND", value_enum)]
     pub retrieval_backend: Option<RetrievalBackend>,
 
+    /// Document file or directory retrieval reads.
     #[arg(long, env = "ZAVORA_RETRIEVAL_DOC_PATH")]
     pub retrieval_doc_path: Option<String>,
 
+    /// Most retrieved chunks added to a prompt (default 3).
     #[arg(long, env = "ZAVORA_RETRIEVAL_MAX_CHUNKS")]
     pub retrieval_max_chunks: Option<usize>,
 
+    /// Most retrieved characters added to a prompt (default 4000, minimum 256).
     #[arg(long, env = "ZAVORA_RETRIEVAL_MAX_CHARS")]
     pub retrieval_max_chars: Option<usize>,
 
+    /// Lowest retrieval score a chunk needs (default 1).
     #[arg(long, env = "ZAVORA_RETRIEVAL_MIN_SCORE")]
     pub retrieval_min_score: Option<usize>,
 
+    /// When tools ask before running: `mcp-only` (default) and `always` ask for
+    /// every tool that changes anything; `never` lets local file and shell tools run
+    /// without asking. Egress and MCP tools ask in every mode.
     #[arg(long, env = "ZAVORA_TOOL_CONFIRMATION_MODE", value_enum)]
     pub tool_confirmation_mode: Option<ToolConfirmationMode>,
 
+    /// Tool name pattern that always asks. May be repeated.
     #[arg(long, env = "ZAVORA_REQUIRE_CONFIRM_TOOL")]
     pub require_confirm_tool: Vec<String>,
 
+    /// Tool name pattern that runs without asking, for example `fs_write` or
+    /// `mcp:server:tool`. May be repeated.
     #[arg(long, env = "ZAVORA_APPROVE_TOOL")]
     pub approve_tool: Vec<String>,
 
+    /// Seconds a tool call may run (default 45).
     #[arg(long, env = "ZAVORA_TOOL_TIMEOUT_SECS")]
     pub tool_timeout_secs: Option<u64>,
 
+    /// Attempts for MCP connection and discovery (default 2).
     #[arg(long, env = "ZAVORA_TOOL_RETRY_ATTEMPTS")]
     pub tool_retry_attempts: Option<u32>,
 
+    /// Delay between MCP retries in milliseconds (default 500).
     #[arg(long, env = "ZAVORA_TOOL_RETRY_DELAY_MS")]
     pub tool_retry_delay_ms: Option<u64>,
 
+    /// Write telemetry events (`true` by default).
     #[arg(long, env = "ZAVORA_TELEMETRY_ENABLED", action = clap::ArgAction::Set)]
     pub telemetry_enabled: Option<bool>,
 
+    /// Telemetry JSONL file (default `.zavora/telemetry/events.jsonl`).
     #[arg(long, env = "ZAVORA_TELEMETRY_PATH")]
     pub telemetry_path: Option<String>,
 
+    /// Guardrail on prompts: `disabled` (default), `observe`, `block` or `redact`.
     #[arg(long, env = "ZAVORA_GUARDRAIL_INPUT_MODE", value_enum)]
     pub guardrail_input_mode: Option<GuardrailMode>,
 
+    /// Guardrail on answers: `disabled` (default), `observe`, `block` or `redact`.
     #[arg(long, env = "ZAVORA_GUARDRAIL_OUTPUT_MODE", value_enum)]
     pub guardrail_output_mode: Option<GuardrailMode>,
 
+    /// Term the guardrails match, case-insensitively. May be repeated.
     #[arg(long, env = "ZAVORA_GUARDRAIL_TERM")]
     pub guardrail_term: Vec<String>,
 
+    /// Text that replaces a redacted term (default `[REDACTED]`).
     #[arg(long, env = "ZAVORA_GUARDRAIL_REDACT_REPLACEMENT")]
     pub guardrail_redact_replacement: Option<String>,
 
+    /// Largest prompt, in characters, a command accepts after files and stdin
+    /// are added (default 256000; 0 removes the limit).
+    #[arg(long, env = "ZAVORA_MAX_PROMPT_CHARS")]
+    pub max_prompt_chars: Option<usize>,
+
+    /// Log filter, written to stderr (for example `debug` or `info,adk_model=debug`).
     #[arg(long, env = "RUST_LOG", default_value = "error")]
     pub log_filter: String,
 
@@ -766,7 +805,9 @@ pub enum Commands {
     Chat,
     #[command(about = "List model roles, quota pools, and selectable models")]
     Models,
-    #[command(about = "Run a workflow mode (single, sequential, parallel, loop) for a prompt")]
+    #[command(
+        about = "Run a workflow mode (single, sequential, parallel, loop, graph) for a prompt"
+    )]
     Workflow {
         #[arg(value_enum)]
         mode: WorkflowMode,

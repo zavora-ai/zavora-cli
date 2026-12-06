@@ -57,7 +57,7 @@ ZAVORA_CLASSIC=1 zavora-cli chat
 ## Moving around
 
 ```text
-Shift+Tab   switch BUILD / PLAN
+Shift+Tab   switch BUILD / PLAN (PLAN refuses changes)
 Enter       send
 Ctrl+J      add a line
 PageUp/Down scroll half a screen
@@ -66,7 +66,7 @@ Ctrl+T/B    jump to the top / bottom of the conversation
 Ctrl+P      search every action
 Ctrl+L      repaint the screen
 /keys       list the shortcuts this terminal can send
-Esc         request cancellation
+Esc         cancel the running turn (Ctrl+C exits when idle)
 ```
 
 `PageUp` and `PageDown` move half a screen rather than a whole one, so the previous half stays on screen and you keep your place. A view scrolled away from the newest output holds its position while a response streams in, and the bottom border reports how far from the tail it is.
@@ -215,7 +215,8 @@ git diff | zavora-cli ask --output-format stream-json "Review this patch"
 ```
 
 See [`docs/HEADLESS.md`](docs/HEADLESS.md) for schemas, events, approvals, and
-exit codes.
+exit codes, and [`docs/REFERENCE.md`](docs/REFERENCE.md) for every command, flag,
+environment variable, configuration key, and slash command.
 
 ## The Zavora team advantage
 
@@ -259,13 +260,15 @@ A capability is a curated set of MCP servers plus the specialist agent that uses
 $ zavora-cli capabilities list
 
 Productivity:
-  skills: brand-guidelines, canvas-design, docx, email-operations, pdf, pptx, xlsx
-    productivity.office          certified risk=high     mcp=0/5 — Create and edit Word documents, presentations, spreadsheets, PDFs, and diagrams.
-    productivity.communication   preview   risk=high     mcp=0/5 — Work with email, calendars, Slack, messaging, and notifications.
-    productivity.work-management preview   risk=medium   mcp=0/6 — Manage tasks, projects, schedules, workflows, forms, and surveys.
+  skills: docx, email-operations, pdf, pptx, xlsx
+    productivity.office               certified risk=high mcp=0/5 — Create and edit Word documents, presentations, spreadsheets, PDFs, and diagrams.
+    productivity.communication        preview risk=high mcp=0/5 — Work with email, calendars, Slack, messaging, and notifications.
+    productivity.work-management      preview risk=medium mcp=0/6 — Manage tasks, projects, schedules, workflows, forms, and surveys.
 Development:
-    development.core             core      risk=high     mcp=0/5 — Repository, code search, testing, dependency, and security advisory tools.
-    development.delivery         preview   risk=critical mcp=0/6 — Operate CI/CD, containers, databases, infrastructure, and observability.
+  skills: repository-development
+    development.core                  core risk=high mcp=0/5 — Repository, code search, testing, dependency, and security advisory tools.
+    development.delivery              preview risk=critical mcp=0/6 — Operate CI/CD, containers, databases, infrastructure, environments, and observability.
+...
 ```
 
 The agent can find the capability a request needs and turn it on. `capability_status` is read-only and reports, per capability, its risk, its specialist agent, and for each MCP server whether it is installed and configured. `capability_enable` installs the missing packages, writes them into the profile, and enables the capability — behind an approval that names the exact commands:
@@ -300,7 +303,7 @@ The exact instruction discovery and precedence contract is documented in [`docs/
 
 ## Tools and operating controls
 
-The standard runtime includes workspace-aware file reading and editing, glob and ripgrep search, shell execution, GitHub operations, todos, time, memory, release planning, and tool discovery. Optional features add web fetching, LSP, browser automation, sandboxed code execution, and RAG.
+The standard runtime includes workspace-aware file reading and editing, glob and ripgrep search, shell execution, GitHub operations, todos, time, memory, release planning, and tool discovery. Every turn declares the whole tool surface to the model; when it grows past 15 tools, `tool_search` helps the model find the right one. Optional features add web fetching, LSP, browser automation, sandboxed code execution, and RAG.
 
 ```bash
 cargo install zavora-cli --features "web-fetch,lsp,oauth,browser,sandbox,rag"
@@ -309,11 +312,18 @@ cargo install zavora-cli --features "web-fetch,lsp,oauth,browser,sandbox,rag"
 MCP works in both directions:
 
 - As a client, Zavora discovers tools from configured stdio or HTTP MCP servers. `mcp catalog`, `mcp add`, and `mcp remove` provide comment-preserving configuration for curated productivity, development, research, device, and registry servers.
-- As a server, `zavora-cli mcp serve` exposes the built-in tool surface over stdio.
+- As a server, `zavora-cli mcp serve` exposes the built-in tool surface over stdio. Approval comes only from how the server was started (`--approve-tool`, `--always-approve`, or the profile); `approved` or `allow_dangerous` arguments from the MCP client are discarded.
 
 Stdio tool discovery prefers the MCP `2026-07-28` `server/discover` lifecycle, falls back to `2025-11-25` for compliant legacy servers, advertises tool-call task support, and bounds the handshake by the server timeout. `zavora-cli mcp protocol --json` reports remaining transport and authorization gates instead of overstating compatibility.
 
-Write, shell, GitHub, and externally supplied MCP tools pass through confirmation and permission policy. The system prompt never commits or pushes unless the developer asks.
+Write, shell, GitHub, and externally supplied MCP tools pass through confirmation and permission policy:
+
+- Shell commands run without asking only when they are plain reads inside the workspace — allowlisted programs, no shell syntax, no option that writes or runs a program, and no path outside the workspace. Everything else asks.
+- `permission_rules.always_deny` in the profile refuses matching calls whatever else is approved, including `--always-approve`.
+- PLAN mode in the Workspace refuses writes, edits, and mutating shell commands until you switch back to BUILD.
+- Headless commands, `server serve`, and `mcp serve` never wait for an approval; unapproved calls are refused with an error naming `--approve-tool`.
+
+[`docs/PERMISSIONS.md`](docs/PERMISSIONS.md) describes the whole evaluation order. The system prompt never commits or pushes unless the developer asks.
 
 ## Handing the terminal back
 
@@ -321,7 +331,7 @@ The workspace puts the terminal into states a shell cannot undo on its own: raw 
 
 ## ADK-Rust 3.0 architecture
 
-Zavora uses the v2 `Runner`, typed events, `AgentTool`, portable governed teams, session services, tool traits, model clients, skills, memory, guardrails, telemetry, MCP integration, A2A server support, and compaction APIs. The team surface currently consumes the local sibling ADK-Rust 3.0 workspace through `make local-adk` (ADK 3.0 is not on crates.io yet; the version pins resolve once it publishes); see [`docs/TEAMS.md`](docs/TEAMS.md). The old `adk-ralph` 0.5 dependency and duplicate ADK runtime graph have been removed; Ralph now runs through the same v2 worker/planner runtime as chat.
+Zavora builds on ADK-Rust 3.0 from crates.io: the `Runner`, typed events, `AgentTool`, portable governed teams, session services, tool traits, model clients, skills, memory, guardrails, telemetry, MCP integration, and compaction APIs. `make local-adk` patches every ADK crate to a sibling working tree for framework development; see [`docs/TEAMS.md`](docs/TEAMS.md). Ralph runs through the same worker/planner runtime as chat. The HTTP server is Zavora's own; its `/v1/a2a/ping` endpoint is a legacy smoke contract, not ADK's A2A server.
 
 See the implementation specification in [`.kiro/specs/v2-upgrade/`](.kiro/specs/v2-upgrade/) and the v1 migration notes in [`docs/MIGRATION_GUIDE_v2.md`](docs/MIGRATION_GUIDE_v2.md).
 

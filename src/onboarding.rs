@@ -1,4 +1,4 @@
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -69,6 +69,18 @@ pub fn parse_provider_selection(input: &str) -> Result<Option<Provider>> {
         ),
     }
 }
+/// Reads one answer, failing when input has ended rather than treating the
+/// end as an empty answer, which made the menus loop forever.
+fn read_answer(reader: &mut impl BufRead, line: &mut String) -> Result<()> {
+    if reader.read_line(line)? == 0 {
+        bail!(
+            "setup input ended before it finished. Run `zavora-cli setup` in an interactive \
+             terminal, or set a provider key such as ANTHROPIC_API_KEY in the environment instead."
+        );
+    }
+    Ok(())
+}
+
 /// Displays the provider selection menu and reads user input in a loop.
 ///
 /// Returns `Ok(Some(Provider))` when a valid provider is selected,
@@ -105,7 +117,7 @@ pub fn prompt_provider_selection(default: Option<Provider>) -> Result<Option<Pro
         io::stdout().flush()?;
 
         let mut line = String::new();
-        reader.read_line(&mut line)?;
+        read_answer(&mut reader, &mut line)?;
 
         match parse_provider_selection(&line) {
             Ok(result) => return Ok(result),
@@ -193,7 +205,7 @@ pub fn prompt_model_selection(provider: Provider, default_model: Option<&str>) -
         io::stdout().flush()?;
 
         let mut line = String::new();
-        reader.read_line(&mut line)?;
+        read_answer(&mut reader, &mut line)?;
 
         match parse_model_selection(&line, &options) {
             Ok(None) => return Ok(options[default_index].id.to_string()),
@@ -257,7 +269,7 @@ pub fn prompt_ollama_host(default: &str) -> Result<String> {
     io::stdout().flush()?;
 
     let mut line = String::new();
-    reader.read_line(&mut line)?;
+    read_answer(&mut reader, &mut line)?;
 
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -367,6 +379,13 @@ pub fn format_summary(result: &OnboardingResult) -> String {
 /// If `existing` is `Some`, pre-populates selections for re-run via `setup` command.
 /// Returns `OnboardingResult` with `skipped=true` if the user chooses to skip.
 pub fn run_onboarding_wizard(existing: Option<&ProfileConfig>) -> Result<OnboardingResult> {
+    // The API key is read keystroke by keystroke, which needs a terminal.
+    if !io::stdin().is_terminal() {
+        bail!(
+            "`zavora-cli setup` needs an interactive terminal. Run it in a terminal, or set a \
+             provider key such as ANTHROPIC_API_KEY in the environment instead."
+        );
+    }
     println!();
     println!("Welcome to zavora! Let's set up your AI provider.");
     println!();
@@ -422,7 +441,7 @@ pub fn run_onboarding_wizard(existing: Option<&ProfileConfig>) -> Result<Onboard
         let stdin = io::stdin();
         let mut reader = stdin.lock();
         let mut line = String::new();
-        reader.read_line(&mut line)?;
+        read_answer(&mut reader, &mut line)?;
 
         let answer = line.trim().to_lowercase();
         if answer.is_empty() || answer == "y" || answer == "yes" {
@@ -498,6 +517,15 @@ pub fn persist_onboarding_config(result: &OnboardingResult, config_path: &str) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// D-M9: the end of input is an error, not an empty answer to repeat.
+    #[test]
+    fn ended_input_is_an_error_not_an_empty_answer() {
+        let mut reader = std::io::Cursor::new(Vec::<u8>::new());
+        let mut line = String::new();
+        let error = read_answer(&mut reader, &mut line).expect_err("end of input must fail");
+        assert!(error.to_string().contains("input ended"), "{error}");
+    }
 
     #[test]
     fn test_parse_provider_selection_valid() {

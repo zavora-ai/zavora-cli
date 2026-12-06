@@ -46,9 +46,7 @@ pub async fn run_ralph(
         }
     }
     if always_approve {
-        for tool in runtime_tools.tools() {
-            crate::tools::confirming::trust_tool(tool.name());
-        }
+        crate::tools::confirming::approve_all_tools();
     }
     let confirmation = crate::runner::resolve_tool_confirmation_settings(cfg, &runtime_tools);
     let session_service = crate::session::build_session_service(cfg).await?;

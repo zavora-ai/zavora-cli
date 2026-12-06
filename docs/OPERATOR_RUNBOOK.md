@@ -1,6 +1,6 @@
 # Operator Runbook (GA)
 
-This runbook covers baseline operations for `zavora-cli` in GA (`v1.0.0`) environments.
+This runbook covers baseline operations for `zavora-cli` 2.x.
 
 ## Scope
 
@@ -13,7 +13,7 @@ This runbook covers baseline operations for `zavora-cli` in GA (`v1.0.0`) enviro
 ## Runtime Prerequisites
 
 - Rust runtime with `zavora-cli` binary available
-- Provider credentials configured in environment (`OPENAI_API_KEY`, `GOOGLE_API_KEY`, etc.)
+- Provider credentials in the environment (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_API_KEY`, ...) or in the OS credential vault through `zavora-cli setup`
 - Persistent session store configured if cross-run history is required (`sqlite`)
 - Writable directories for:
   - `.zavora/sessions.db` (when sqlite backend is used)
@@ -24,8 +24,10 @@ This runbook covers baseline operations for `zavora-cli` in GA (`v1.0.0`) enviro
 
 ```toml
 [profiles.default]
-provider = "openai"
-model = "gpt-4o-mini"
+worker_provider = "anthropic"
+worker_model = "claude-sonnet-5-5"
+planner_provider = "anthropic"
+planner_model = "claude-opus-5-5"
 session_backend = "sqlite"
 session_db_url = "sqlite://.zavora/sessions.db"
 telemetry_enabled = true
@@ -34,6 +36,9 @@ tool_confirmation_mode = "mcp-only"
 guardrail_input_mode = "observe"
 guardrail_output_mode = "redact"
 guardrail_terms = ["password", "secret", "api key", "private key"]
+
+[profiles.default.permission_rules]
+always_deny = ["execute_bash:git push*"]
 ```
 
 ## Start/Stop Procedures
@@ -49,6 +54,10 @@ zavora-cli chat
 ```bash
 zavora-cli server serve --host 127.0.0.1 --port 8787
 ```
+
+The server refuses tool calls that need approval instead of waiting for one;
+start it with `--approve-tool NAME` for the tools it should run. A non-loopback
+bind requires `ZAVORA_SERVER_AUTH_TOKEN`.
 
 Health checks:
 
@@ -87,7 +96,10 @@ zavora-cli --session-backend sqlite --session-db-url sqlite://.zavora/sessions.d
 ```bash
 zavora-cli doctor
 zavora-cli telemetry report --limit 2000
+RUST_LOG=info zavora-cli ask --no-stdin "health check" 2> zavora.log
 ```
+
+Logs are written to stderr in every output format.
 
 - Watch for:
   - elevated `command.failed`

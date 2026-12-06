@@ -16,8 +16,9 @@ zavora-cli ralph --output-format stream-json "Implement the accepted issue"
 ```
 
 `--output-format` accepts `text`, `json`, and `stream-json`. `jsonl` and
-`streaming-json` are aliases for `stream-json`. Structured output is written
-only to stdout; logs and tool diagnostics use stderr.
+`streaming-json` are aliases for `stream-json`. In every format, stdout carries
+only the command's output; logs (`RUST_LOG`), errors, and tool diagnostics use
+stderr.
 
 When no subcommand is supplied, piped stdin or a structured output flag selects
 one-shot `ask` behavior:
@@ -38,8 +39,11 @@ cat issue.md | zavora-cli ask --file Cargo.toml "Propose a fix"
 - `--stdin` forces an stdin read, including from a terminal.
 - `--no-stdin` disables automatic piped-stdin consumption.
 - `--file PATH`/`-f PATH` may be repeated.
-- Each stdin or file input is limited to 16 MiB, and the assembled prompt still
-  respects the configured prompt-character limit.
+- Each stdin or file input is limited to 16 MiB. The assembled prompt is
+  limited to 256,000 characters by default; `--max-prompt-chars`,
+  `ZAVORA_MAX_PROMPT_CHARS`, or `max_prompt_chars` in the profile changes it,
+  and `0` removes it. A longer prompt fails with exit code 42 before any model
+  request.
 
 ## JSON result
 
@@ -52,8 +56,8 @@ cat issue.md | zavora-cli ask --file Cargo.toml "Propose a fix"
   "success": true,
   "command": "ask",
   "session_id": "default-session",
-  "provider": "openai",
-  "model": "gpt-5",
+  "provider": "anthropic",
+  "model": "claude-sonnet-5-5",
   "response": "...",
   "stats": {
     "duration_ms": 431,
@@ -94,18 +98,31 @@ and exit code. Exit codes are stable:
 | 10 | Provider/configuration failure |
 | 11 | Session/storage failure |
 | 12 | Tool, MCP, or retrieval failure |
-| 42 | Invalid or missing input |
+| 42 | Invalid or missing input, including a prompt over the character limit |
 | 70 | Internal failure |
 
 ## Tool approvals
 
-Automation never waits for an interactive approval. Read-only or explicitly
-allowed tools can run; an unapproved mutating tool returns a tool error. Use a
-narrow approval where possible:
+Automation never waits for an interactive approval. Read-only tools,
+explicitly approved tools, and shell commands that need no approval run; any
+other call returns a tool error to the model naming `--approve-tool` and
+`--always-approve`. Approval flags are global options, so they go before the
+command name. Use a narrow approval where possible:
 
 ```bash
-zavora-cli ask --approve-tool fs_write "Create the requested file"
+zavora-cli --approve-tool fs_write ask "Create the requested file"
+zavora-cli --approve-tool "mcp:docs:search" ask "Find the release date in the docs"
 ```
 
-`--always-approve` (alias `--yolo`) explicitly approves every available tool
-for the process. It is intended only for an already isolated environment.
+MCP tools are approved by their `mcp:<server>:<tool>` name, the name the error
+prints. `--always-approve` (alias `--yolo`) approves every tool for the process,
+including MCP tools; it is intended only for an already isolated environment.
+Profile `permission_rules.always_deny` still refuses matching calls. See
+[`PERMISSIONS.md`](PERMISSIONS.md).
+
+## Logging
+
+`RUST_LOG` (or `--log-filter`) sets the log filter, for example
+`RUST_LOG=debug` or `RUST_LOG=info,adk_model=debug`. Logs are written to stderr,
+so they never mix with structured output. The `h2` HTTP/2 crate stays at `info`
+unless the filter names it, because its debug output stalls model requests.

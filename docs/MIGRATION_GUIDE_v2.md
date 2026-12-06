@@ -1,6 +1,6 @@
 # Migrating Zavora CLI from v1 to v2
 
-Zavora CLI v2.1 uses ADK-Rust 2.1 throughout the application. The visible configuration change from v1 is the split between the model that performs everyday work and the model that plans complex work.
+Zavora CLI v2.1 used ADK-Rust 2.1 throughout the application; v2.1.1 and later build on ADK-Rust 3.0. The visible configuration change from v1 is the split between the model that performs everyday work and the model that plans complex work.
 
 ## Toolchain
 
@@ -63,7 +63,7 @@ To keep an existing provider for both roles, set both role fields explicitly or 
 
 ## Ralph and automation
 
-The old `adk-ralph` 0.5 runtime has been removed. `zavora-cli ralph` now uses the same ADK-Rust 2.1 runner, tools, sessions, worker, and bounded planner as interactive chat. Review automation that relied on internal Ralph phase behavior; the public CLI flags remain available.
+The old `adk-ralph` 0.5 runtime has been removed. `zavora-cli ralph` now uses the same ADK-Rust runner, tools, sessions, worker, and bounded planner as interactive chat. Review automation that relied on internal Ralph phase behavior; the public CLI flags remain available.
 
 Zavora no longer tells an agent to run `git add -A`, commit, or push as a default completion step. Ask for those operations explicitly when required.
 

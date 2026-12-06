@@ -99,7 +99,7 @@ pub fn command_reads_environment(argv0: &str) -> bool {
 /// Lexical normalization is deliberate: the target may not exist yet, and
 /// `canonicalize` would fail or follow a symlink. `..` is popped so that
 /// `docs/../.env` cannot slip past the file-name check.
-fn normalize_lexically(path: &Path) -> PathBuf {
+pub(crate) fn normalize_lexically(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {

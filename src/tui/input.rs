@@ -216,6 +216,17 @@ pub(super) async fn handle_key(
                 abort.abort();
             }
             runner.interrupt(&cfg.session_id);
+            let author = if cfg.agent_name == "default" {
+                "assistant"
+            } else {
+                cfg.agent_name.as_str()
+            };
+            if let Err(error) =
+                crate::session::record_cancelled_turn(session_service, &cfg.session_id, author)
+                    .await
+            {
+                tracing::warn!(%error, "cancelled turn was not recorded");
+            }
             app.busy = false;
             app.current_assistant = None;
             app.active_agent = "idle".into();
@@ -566,6 +577,9 @@ pub(super) async fn submit_input(
             "mode": app.mode.label().to_ascii_lowercase(),
         }),
     );
+    // The prompt says what PLAN means; the surface enforces it, refusing any
+    // call that could change files or run a mutating command.
+    runtime_tools.set_plan_mode(app.mode == Mode::Plan);
     let prompt = if app.mode == Mode::Plan {
         format!(
             "Planning mode. Use plan_work when it materially helps. Inspect and explain only; do not modify files.\n\n{raw}"

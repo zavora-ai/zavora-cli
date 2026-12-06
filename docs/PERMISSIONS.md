@@ -1,0 +1,153 @@
+# Tool permissions and approvals
+
+Every tool call the model makes passes through one policy wrapper on the sealed
+tool surface. This page describes what that wrapper decides, in the order it
+decides it. The same rules apply to the worker, the built-in specialists,
+configured subagents, teams, and Ralph, because they all receive tools from the
+same sealed surface.
+
+## Evaluation order
+
+| Step | Check | Result |
+|---:|---|---|
+| 1 | `approved` and `allow_dangerous` arguments supplied by the model | Removed. Only the wrapper sets them, after an approval. |
+| 2 | Profile `permission_rules.always_deny` | A pattern naming the tool removes it from the surface. A `tool:content` pattern refuses matching calls. Deny wins over every approval below, including `--always-approve`. |
+| 3 | PLAN mode (Workspace only) | Calls that could change anything are refused until you switch back to BUILD. |
+| 4 | Session `/deny` patterns | Refused. |
+| 5 | Approval that already exists | Runs without asking — see [Approvals that already exist](#approvals-that-already-exist). |
+| 6 | Shell commands that need no approval | Run without asking — see [Shell commands that need no approval](#shell-commands-that-need-no-approval). |
+| 7 | Nobody to ask | Refused with an error naming `--approve-tool` and `--always-approve`. Applies to headless commands, `server serve`, and `mcp serve`. |
+| 8 | Somebody to ask | The Workspace shows an approval card (`Y` allow once, `T` trust for the session, `N` deny); classic chat asks `[y/n/t]`. |
+
+A call that runs then passes through `pre_tool` hooks (exit code `2` blocks it),
+executes, and passes through `post_tool` hooks.
+
+## Approvals that already exist
+
+A call runs without asking when any of these applies:
+
+- **Read-only tool:** the tool declares itself read-only (`fs_read`, `glob`,
+  `grep`, `current_unix_time`, `capability_status`, and similar built-ins).
+- **Named approval:** `--approve-tool PATTERN`, `ZAVORA_APPROVE_TOOL`, profile
+  `approve_tool`, or profile `permission_rules.always_allow` names the tool.
+- **`never` mode:** `tool_confirmation_mode = "never"` and the tool is a local
+  built-in that changes files or runs commands (`fs_write`, `file_edit`,
+  `execute_bash`, `todo_list`, ...).
+- **Session trust:** `T` on an approval card, `t` at the classic prompt,
+  `/allow PATTERN`, or `/agent` (trusts `fs_read`, `fs_write`, and
+  `execute_bash`).
+- **Process-wide approval:** `--always-approve` (alias `--yolo`) approves every
+  tool for the process, including MCP tools and tools connected later.
+
+Even an approved shell call keeps the shell's own denylist (`rm -rf`, `mkfs`,
+`dd if=`, `shutdown`, ...). No approval overrides it: the model cannot set
+`allow_dangerous`, and the approval layer never sets it.
+
+## Confirmation modes
+
+| Mode | Local built-ins that change state | Network egress, MCP, plugin, and feature-gated tools |
+|---|---|---|
+| `mcp-only` (default) | Ask | Ask |
+| `always` | Ask | Ask |
+| `never` | Run without asking | Ask |
+
+Read-only built-ins never ask in any mode. `always` currently behaves exactly as
+`mcp-only`.
+
+## Patterns
+
+A pattern is a tool name with optional `*` wildcards, or `tool:content`.
+
+| Pattern | Matches |
+|---|---|
+| `fs_write` | The `fs_write` tool |
+| `mcp:docs:*` | Every tool of the MCP server named `docs` |
+| `mcp:docs:search` | One MCP tool. MCP tools are named `mcp:<server>:<tool>`; this is the name approval errors print. |
+| `execute_bash:git status*` | Shell commands starting with `git status` (session `/allow` and `/deny`, and `always_deny`) |
+| `fs_write:/etc/*` | Writes to paths under `/etc` |
+
+The provider-facing name of an MCP tool (`mcp__docs__search`) is only a display
+alias; patterns match the `mcp:<server>:<tool>` name.
+
+For `always_deny`, the content of a shell call is matched as the whole command
+and as each command of a list or pipeline, with the program's directory removed,
+so `execute_bash:rm *` also refuses `cd build && /bin/rm -r out`. Shell rules
+remain best-effort: a command can always be written in a form no pattern
+anticipates (`sh -c ...`, `find -delete`).
+
+Profile `always_allow` and `always_ask` patterns match tool names only; their
+`tool:content` forms are not evaluated per call.
+
+```toml
+[profiles.default]
+tool_confirmation_mode = "mcp-only"
+approve_tool = ["mcp:docs:search"]
+
+[profiles.default.permission_rules]
+always_deny = ["github_ops", "execute_bash:git push*", "fs_write:.github/*"]
+always_ask = ["file_edit"]
+```
+
+## Shell commands that need no approval
+
+`execute_bash` runs a command without asking only when every part of it is a
+plain read inside the workspace. Anything the check cannot read with certainty
+needs approval, in every mode, including headless runs.
+
+| Rule | Detail |
+|---|---|
+| Programs | `ls`, `cat`, `echo`, `pwd`, `which`, `head`, `tail`, `find`, `grep`, `rg`, `wc`, `stat`, `file`, `diff`, `sort`, `uniq`, `tr`, `cut`, `uname`, `whoami`, `id`, `date`, `basename`, `dirname`, `realpath`, `readlink`, `sha256sum`, `md5sum`, `du`, `df`, and `git` with a read-only subcommand |
+| Shell syntax | None: no quotes, `$`, backticks, redirection, `;`, `&`, `&&`, `\|\|`, subshells, braces, globs (`*`, `?`, `[`), `#`, `!`, backslashes, or a leading `~`. Plain pipelines (`a \| b`) are allowed and every command in them is checked. |
+| Paths | Every operand and `--option=value` must resolve inside the workspace, following symlinks, as `fs_read` resolves paths. `cat ../notes.txt` and `cat /etc/hosts` need approval. Files `fs_read` refuses, such as `.env`, are refused too. |
+| Options refused | `find -exec/-execdir/-ok/-okdir/-delete/-fprint*/-fls`; `sort -o`/`--output`/`--compress-program`; `rg --pre/--pre-glob/-z`; `grep -P`; `uniq` with an output file; `date` with anything but `+FORMAT` or `-u` |
+| Git | `status`, `diff`, `log`, `show`, `blame`, `shortlog`, `describe`, `rev-parse`, `rev-list`, `ls-files`, `ls-tree`, `cat-file`, `diff-tree`, `diff-files`, `diff-index`, `merge-base`, `grep`, `count-objects`, `name-rev`, `for-each-ref`, `whatchanged`, `cherry`; `branch` and `remote` only in listing forms; `stash list/show`; `reflog [show]`. No global options (`-c`, `-C`), and no `--output`, `--ext-diff`, `--no-index`, `-O`/`--open-files-in-pager`, `--exec`, `--upload-pack`, `--receive-pack`. |
+
+Programs such as `awk`, `xxd`, `jq`, `yq`, `less`, `strings`, and `ldd` always
+need approval, because some of their forms run programs, write files, or print
+the environment.
+
+## PLAN mode
+
+`Shift+Tab` or `/mode plan` switches the Workspace to PLAN. In PLAN, a call is
+refused with an explanation unless it cannot change anything: read-only tools,
+`todo_list`, and shell commands that need no approval. Writes, edits, mutating
+shell commands, MCP tools that do not declare themselves read-only, and
+background agents are refused even when they are approved. Switch back with `Shift+Tab` or `/mode build`.
+
+## Runs with nobody to ask
+
+`ask`, `workflow`, `release-plan`, `agents run`, `agents parallel`, durable agent
+workers, `teams run`, `ralph`, `server serve`, and `mcp serve` never wait for an
+approval. A call that would ask is refused, and the refusal is returned to the
+model (and, for the server, to the HTTP caller). Approve narrowly before the
+command name:
+
+```bash
+zavora-cli --approve-tool fs_write ask "Create the requested file"
+zavora-cli --approve-tool "mcp:docs:*" ask "Search the docs for the release date"
+```
+
+## `mcp serve`
+
+`zavora-cli mcp serve` exposes the built-in tools to an MCP client. Approval
+comes only from how the server was started; the client's arguments cannot grant
+it.
+
+- `approved` and `allow_dangerous` in a client's arguments are discarded.
+- Read-only tools, and shell commands that need no approval, run.
+- Any other call is refused unless the server was started with
+  `--always-approve`, `--approve-tool NAME`, or a profile `approve_tool` or
+  `permission_rules.always_allow` entry naming it.
+- `permission_rules.always_deny` refuses calls whatever else applies.
+- The shell denylist applies, as it does everywhere.
+- Failed calls are returned with `isError: true`.
+
+```bash
+zavora-cli --approve-tool fs_write --approve-tool file_edit mcp serve
+```
+
+## `server serve`
+
+`/v1/ask` runs with nobody to ask: an unapproved call is refused and the refusal
+reaches the HTTP caller in the answer. Binding anything but a loopback address
+requires `ZAVORA_SERVER_AUTH_TOKEN`; see [`SERVER_MODE.md`](SERVER_MODE.md).

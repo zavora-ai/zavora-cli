@@ -7,7 +7,7 @@ These instructions apply to the repository. A deeper `AGENTS.md` or `AGENTS.over
 ## Development
 
 - Preserve unrelated work in the working tree.
-- Prefer focused, idiomatic Rust changes and reuse ADK-Rust v2 abstractions before adding parallel infrastructure.
+- Prefer focused, idiomatic Rust changes and reuse ADK-Rust abstractions before adding parallel infrastructure.
 - Keep skills, MCP connectivity, authorization, and catalog recipes as separate states. Never describe a configured or enabled integration as connected without runtime evidence.
 - Treat `.agents/skills/<name>/SKILL.md` as executable capability guidance and this file as project policy.
 - Run focused tests before the full suite. Use the Rust version declared by `rust-version` in `Cargo.toml`.

@@ -35,9 +35,9 @@ rag = ["dep:adk-rag"]
 lsp = ["dep:lsp-types"]
 
 [dependencies]
-# Zavora's governed team plane uses the ADK-Rust 3.0 APIs. ADK 3.0 is
-# not published to crates.io yet, so `make local-adk` (the sibling tree)
-# is required until it ships; the 3.0.0 pins then resolve unchanged.
+# ADK-Rust 3.0 from crates.io. `make local-adk` patches every adk-* crate to a
+# sibling working tree for local framework development.
+# Keep `ADK_RUST_VERSION` in src/lib.rs equal to this pin.
 adk-rust = { version = "3.0.0", features = ["standard", "openai", "anthropic", "deepseek", "groq", "ollama", "muse", "graph"] }
 adk-session = { version = "3.0.0", features = ["database"] }
 adk-skill = { version = "3.0.0" }

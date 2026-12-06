@@ -4,7 +4,7 @@ use adk_rust::ToolExecutionStrategy;
 use adk_rust::prelude::*;
 use anyhow::Result;
 
-use crate::capabilities::{CapabilityCategory, CapabilityToolset};
+use crate::capabilities::CapabilityCategory;
 
 struct SpecialistSpec {
     name: &'static str,
@@ -108,18 +108,15 @@ pub fn build_specialist_agents(
     SPECIALISTS
         .iter()
         .map(|spec| {
-            let toolset = CapabilityToolset::specialist(
-                format!("{}-capabilities", spec.name),
-                spec.category,
-                tools.to_vec(),
-            );
             let mut builder = LlmAgentBuilder::new(spec.name)
                 .description(spec.description)
                 .instruction(format!("{}{}", spec.instruction, workspace))
                 .model(model.clone())
-                .toolset(Arc::new(toolset))
                 .tool_execution_strategy(ToolExecutionStrategy::Auto)
                 .max_iterations(12);
+            for tool in crate::capabilities::specialist_tools(spec.category, tools) {
+                builder = builder.tool(tool);
+            }
             let allowed = spec
                 .skills
                 .iter()

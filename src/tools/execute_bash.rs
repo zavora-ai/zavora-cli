@@ -13,12 +13,18 @@ pub const EXECUTE_BASH_DENIED_PATTERNS: &[&str] = &[
     "rm -rf", "mkfs", "shutdown", "reboot", "poweroff", "halt", ":(){", "dd if=",
 ];
 
-/// Shell-level dangerous patterns that can smuggle writes (Q CLI pattern).
-pub const DANGEROUS_PATTERNS: &[&str] = &[
-    "<(", "$(", "`", ">", "&&", "||", "&", ";", "\n", "\r", "IFS",
+/// Characters that give a command line meaning beyond plain words: expansion,
+/// substitution, redirection, lists, subshells, globbing, comments and escapes.
+/// A command containing any of them is not judged here; it needs approval.
+const SHELL_SYNTAX_CHARS: &[char] = &[
+    '$', '`', '<', '>', ';', '&', '(', ')', '{', '}', '\\', '#', '*', '?', '[', ']', '!', '\n',
+    '\r', '\'', '"',
 ];
 
-/// Commands that are always safe to auto-approve (no side effects).
+/// Commands that run without approval when every argument passes the checks in
+/// [`is_read_only_command`]. Each one reads files or prints facts and has no
+/// option that writes a file, runs a program or changes configuration, other
+/// than those [`argument_is_refused`] rejects.
 pub const READONLY_COMMANDS: &[&str] = &[
     "ls",
     "cat",
@@ -30,8 +36,6 @@ pub const READONLY_COMMANDS: &[&str] = &[
     "find",
     "grep",
     "rg",
-    "dir",
-    "type",
     "wc",
     "stat",
     "file",
@@ -40,40 +44,23 @@ pub const READONLY_COMMANDS: &[&str] = &[
     "uniq",
     "tr",
     "cut",
-    "awk",
-    "less",
-    "more",
-    // `env` and `printenv` were removed deliberately: they dump credentials,
-    // and no path check can contain their output. See
-    // `secret_policy::ENVIRONMENT_READING_COMMANDS`.
     "uname",
     "whoami",
     "id",
     "date",
-    "cal",
-    "df",
-    "du",
-    "free",
-    "uptime",
-    "hostname",
-    "arch",
-    "realpath",
-    "dirname",
     "basename",
+    "dirname",
+    "realpath",
     "readlink",
     "sha256sum",
     "md5sum",
-    "xxd",
-    "hexdump",
-    "strings",
-    "nm",
-    "ldd",
-    "otool",
-    "jq",
-    "yq",
+    "du",
+    "df",
 ];
 
-/// Git subcommands that are read-only (no repo mutation).
+/// Git subcommands that only read the repository with the options
+/// [`argument_is_refused`] allows. `branch`, `remote`, `stash` and `reflog`
+/// are read-only only in the listing forms checked in [`git_form_is_read_only`].
 pub const READONLY_GIT_SUBCOMMANDS: &[&str] = &[
     "status",
     "diff",
@@ -82,34 +69,27 @@ pub const READONLY_GIT_SUBCOMMANDS: &[&str] = &[
     "blame",
     "shortlog",
     "describe",
-    "branch",
-    "tag",
-    "remote",
     "rev-parse",
     "rev-list",
-    "name-rev",
-    "for-each-ref",
-    "symbolic-ref",
     "ls-files",
     "ls-tree",
-    "ls-remote",
     "cat-file",
     "diff-tree",
     "diff-files",
     "diff-index",
-    "config",
-    "stash",
-    "reflog",
-    "whatchanged",
-    "cherry",
     "merge-base",
     "grep",
     "count-objects",
-    "fsck",
-    "verify-pack",
-    "help",
-    "version",
+    "name-rev",
+    "for-each-ref",
+    "whatchanged",
+    "cherry",
+    "branch",
+    "remote",
+    "stash",
+    "reflog",
 ];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecuteBashRequest {
     pub command: String,
@@ -241,117 +221,239 @@ pub fn parse_execute_bash_request(
     })
 }
 
+/// True when `command` may run without approval: a pipeline of allowlisted
+/// commands whose every argument is a plain word, whose options cannot write,
+/// execute or reconfigure anything, and whose paths stay inside the workspace.
+///
+/// Anything the check cannot read with certainty — quoting, expansion,
+/// redirection, globbing, lists, a path it cannot place — answers false, which
+/// means "ask", never "deny".
 pub fn is_read_only_command(command: &str) -> bool {
+    let Some(root) = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| cwd.canonicalize().ok())
+    else {
+        return false;
+    };
+    is_read_only_command_in(command, &root)
+}
+
+/// [`is_read_only_command`] with an explicit workspace root, which is also the
+/// directory relative paths are resolved against.
+pub fn is_read_only_command_in(command: &str, root: &std::path::Path) -> bool {
     let trimmed = command.trim();
-    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
+    if trimmed.is_empty() || trimmed.contains(SHELL_SYNTAX_CHARS) {
         return false;
     }
 
-    // Containment first: a command may be read-only in the sense of not
-    // mutating anything and still exfiltrate a credential. `cat .env` is the
-    // canonical case. `fs_read` refuses those paths, so the shell fast path
-    // must refuse them too, or the two subsystems disagree about the same
-    // secret. Requirement 7.4, 7.5; Property 6.
+    // `cat .env` exfiltrates a credential that `fs_read` refuses, so the shell
+    // must refuse it too. Requirement 7.4, 7.5; Property 6.
     if !crate::tools::secret_policy::scan_command(trimmed).is_contained() {
         return false;
     }
 
-    // Split by shell words; if shlex fails, treat as unsafe.
-    let Some(args) = shlex::split(trimmed) else {
+    // With quoting and every other shell syntax character excluded above,
+    // whitespace splitting is exactly how the shell will split the words.
+    let words = trimmed.split_whitespace().collect::<Vec<_>>();
+    let mut segments = Vec::new();
+    let mut current = Vec::new();
+    for word in words {
+        // A leading `~`, or one after `=` or `:`, expands to the home directory.
+        // Elsewhere (`HEAD~1`) it is literal.
+        if word.starts_with('~') || word.contains("=~") || word.contains(":~") {
+            return false;
+        }
+        if word == "|" {
+            if current.is_empty() {
+                return false;
+            }
+            segments.push(std::mem::take(&mut current));
+        } else if word.contains('|') {
+            return false;
+        } else {
+            current.push(word);
+        }
+    }
+    if current.is_empty() {
+        return false;
+    }
+    segments.push(current);
+
+    segments
+        .iter()
+        .all(|segment| segment_is_read_only(segment, root))
+}
+
+fn segment_is_read_only(words: &[&str], root: &std::path::Path) -> bool {
+    let Some((&program, args)) = words.split_first() else {
         return false;
     };
-
-    // Reject any token containing dangerous patterns.
+    if program == "git" {
+        return git_form_is_read_only(args, root);
+    }
+    if !READONLY_COMMANDS.contains(&program) {
+        return false;
+    }
     if args
         .iter()
-        .any(|a| DANGEROUS_PATTERNS.iter().any(|p| a.contains(p)))
+        .any(|argument| argument_is_refused(program, argument))
     {
         return false;
     }
 
-    // Split on pipes and check each command in the chain.
-    let mut current: Vec<&str> = Vec::new();
-    let mut commands: Vec<Vec<&str>> = Vec::new();
-    for arg in &args {
-        if arg == "|" {
-            if !current.is_empty() {
-                commands.push(current);
-            }
-            current = Vec::new();
-        } else if arg.contains('|') {
-            // Pipe embedded in token without spacing — unsafe.
-            return false;
-        } else {
-            current.push(arg);
-        }
-    }
-    if !current.is_empty() {
-        commands.push(current);
+    let positional = args
+        .iter()
+        .filter(|argument| !argument.starts_with('-'))
+        .count();
+    match program {
+        // `uniq INPUT OUTPUT` writes OUTPUT.
+        "uniq" if positional > 1 => return false,
+        // `date MMDDhhmm` and `date -s` set the clock; only `+FORMAT` and `-u` read it.
+        "date" if args.iter().any(|a| !a.starts_with('+') && *a != "-u") => return false,
+        _ => {}
     }
 
-    for cmd_args in &commands {
-        let Some(cmd) = cmd_args.first() else {
-            return false;
-        };
-
-        // `find` with mutation flags is unsafe.
-        if *cmd == "find"
-            && cmd_args.iter().any(|a| {
-                a.contains("-exec")
-                    || a.contains("-delete")
-                    || a.contains("-ok")
-                    || a.contains("-fprint")
-                    || a.contains("-fls")
-            })
+    // The first operand of grep and rg is a pattern, not a path, unless the
+    // pattern comes from `-e`/`-f`. Every other operand, and every
+    // `--option=value`, is checked as a path.
+    let pattern_from_option = args.iter().any(|a| {
+        matches!(*a, "-e" | "-f" | "--file" | "--regexp")
+            || a.starts_with("--regexp=")
+            || a.starts_with("--file=")
+    });
+    let mut skipped_pattern = !matches!(program, "grep" | "rg") || pattern_from_option;
+    for argument in args {
+        if let Some(value) = argument
+            .strip_prefix("--")
+            .and_then(|rest| rest.split_once('=').map(|(_, v)| v))
         {
-            return false;
-        }
-
-        // `grep -P` (perl regex) has RCE risk.
-        if *cmd == "grep" && cmd_args.iter().any(|a| *a == "-P" || *a == "--perl-regexp") {
-            return false;
-        }
-
-        // git: check subcommand against readonly list.
-        if *cmd == "git" {
-            if let Some(sub) = cmd_args.get(1) {
-                if !READONLY_GIT_SUBCOMMANDS.contains(sub) {
-                    return false;
-                }
-                // git stash: only "list" and "show" are readonly.
-                if *sub == "stash" {
-                    let action = cmd_args.get(2).map(|s| s.as_ref()).unwrap_or("list");
-                    if action != "list" && action != "show" {
-                        return false;
-                    }
-                }
-                // git config: only without --set/--unset/--add/--remove.
-                if *sub == "config"
-                    && cmd_args.iter().any(|a| {
-                        a.starts_with("--set")
-                            || a.starts_with("--unset")
-                            || a.starts_with("--add")
-                            || a.starts_with("--remove")
-                            || a.starts_with("--replace")
-                    })
-                {
-                    return false;
-                }
-                continue;
+            if !path_stays_inside(value, root) {
+                return false;
             }
-            return false; // bare `git` with no subcommand
+            continue;
         }
-
-        if !READONLY_COMMANDS.contains(cmd) {
+        if argument.starts_with('-') {
+            // A short option with a value attached (`-f../x`) cannot be placed.
+            if argument.contains('/') || argument.contains("..") {
+                return false;
+            }
+            continue;
+        }
+        if !skipped_pattern {
+            skipped_pattern = true;
+            continue;
+        }
+        if !path_stays_inside(argument, root) {
             return false;
         }
     }
-
     true
 }
 
-pub fn contains_command_chaining(command: &str) -> bool {
-    DANGEROUS_PATTERNS.iter().any(|p| command.contains(p))
+/// Options that make an otherwise read-only command write a file, run a
+/// program or read something other than its operands.
+fn argument_is_refused(program: &str, argument: &str) -> bool {
+    let long = |name: &str| argument == name || argument.starts_with(&format!("{name}="));
+    match program {
+        "find" => matches!(
+            argument,
+            "-exec"
+                | "-execdir"
+                | "-ok"
+                | "-okdir"
+                | "-delete"
+                | "-fprint"
+                | "-fprint0"
+                | "-fprintf"
+                | "-fls"
+        ),
+        // `sort -o FILE`, including clustered short options such as `-uo`.
+        "sort" => {
+            long("--output")
+                || long("--compress-program")
+                || (argument.starts_with('-')
+                    && !argument.starts_with("--")
+                    && argument.contains('o'))
+        }
+        // `rg --pre CMD` runs CMD on every file; `-z` runs decompressors.
+        "rg" => long("--pre") || long("--pre-glob") || argument == "-z" || long("--search-zip"),
+        "grep" => argument == "-P" || long("--perl-regexp"),
+        _ => false,
+    }
+}
+
+/// Git's read-only subcommands, without the global options (`-c`, `-C`,
+/// `--exec-path`) and per-command options that run programs, write files or
+/// read outside the repository.
+fn git_form_is_read_only(args: &[&str], root: &std::path::Path) -> bool {
+    let Some((&subcommand, rest)) = args.split_first() else {
+        return false;
+    };
+    if !READONLY_GIT_SUBCOMMANDS.contains(&subcommand) {
+        return false;
+    }
+    let refused = |argument: &&str| {
+        let long = |name: &str| *argument == name || argument.starts_with(&format!("{name}="));
+        long("--output")
+            || long("--ext-diff")
+            || long("--no-index")
+            || long("--open-files-in-pager")
+            || argument.starts_with("-O")
+            || long("--exec")
+            || long("--upload-pack")
+            || long("--receive-pack")
+            || long("--config-env")
+    };
+    if rest.iter().any(refused) {
+        return false;
+    }
+    let only = |allowed: &[&str]| rest.iter().all(|argument| allowed.contains(argument));
+    let listing = match subcommand {
+        "branch" => only(&[
+            "-a",
+            "--all",
+            "-r",
+            "--remotes",
+            "-v",
+            "-vv",
+            "--verbose",
+            "--list",
+            "-l",
+            "--show-current",
+        ]),
+        "remote" => only(&["-v", "--verbose"]),
+        "stash" => matches!(rest.first(), Some(&"list") | Some(&"show")),
+        "reflog" => matches!(rest.first(), None | Some(&"show")),
+        _ => true,
+    };
+    listing
+        && rest
+            .iter()
+            .filter(|argument| !argument.starts_with('-'))
+            .all(|argument| path_stays_inside(argument, root))
+        && rest.iter().all(|argument| {
+            argument
+                .strip_prefix("--")
+                .and_then(|r| r.split_once('=').map(|(_, v)| v))
+                .is_none_or(|value| path_stays_inside(value, root))
+        })
+}
+
+/// True when `word`, read as a path relative to `root`, names something inside
+/// `root`. Existing paths are resolved through symlinks, as `fs_read` resolves
+/// them; paths that do not exist are judged lexically, which is safe because a
+/// read-only command cannot create them.
+fn path_stays_inside(word: &str, root: &std::path::Path) -> bool {
+    let candidate = std::path::Path::new(word);
+    let absolute = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        root.join(candidate)
+    };
+    let resolved = absolute
+        .canonicalize()
+        .unwrap_or_else(|_| crate::tools::secret_policy::normalize_lexically(&absolute));
+    resolved.starts_with(root)
 }
 
 pub fn matched_denied_pattern(command: &str) -> Option<&'static str> {
@@ -365,13 +467,10 @@ pub fn matched_denied_pattern(command: &str) -> Option<&'static str> {
 pub fn evaluate_execute_bash_policy(
     request: &ExecuteBashRequest,
 ) -> Result<ExecuteBashPolicyDecision, ExecuteBashToolError> {
-    // Read-only fast path first. `is_read_only_command` is itself strict — it
-    // rejects newlines, dangerous tokens, non-allowlisted binaries, mutating
-    // git subcommands, and (since the containment fix) any argument that
-    // `fs_read` would refuse. Running it before the escalation pipeline means
-    // `ls | wc -l` and `git log --oneline | head` stop asking for approval just
-    // for containing a pipe, without widening what counts as read-only.
-    // Requirement 8.7; Correctness Property 10.
+    // Read-only fast path first. `is_read_only_command` refuses any shell
+    // syntax, options that write or execute, and paths outside the workspace,
+    // so running it before the escalation pipeline lets `ls | wc -l` skip
+    // approval without widening what counts as read-only. Property 10.
     if is_read_only_command(&request.command) {
         return Ok(ExecuteBashPolicyDecision {
             read_only_auto_allow: true,
@@ -385,7 +484,7 @@ pub fn evaluate_execute_bash_policy(
                 return Err(ExecuteBashToolError::new(
                     "denied_command",
                     format!(
-                        "execute_bash denied: {}. Set allow_dangerous=true and approved=true to override.",
+                        "execute_bash denied: {}. The command is on the shell denylist and is not run through the agent; run it yourself if it is intended.",
                         reason
                     ),
                 ));
@@ -422,7 +521,7 @@ pub fn evaluate_execute_bash_policy(
             return Err(ExecuteBashToolError::new(
                 "denied_command",
                 format!(
-                    "execute_bash denied command due to blocked pattern '{pattern}'. Set allow_dangerous=true and approved=true to override."
+                    "execute_bash denied command due to blocked pattern '{pattern}'. The command is on the shell denylist and is not run through the agent; run it yourself if it is intended."
                 ),
             ));
         }
@@ -967,6 +1066,133 @@ mod fast_path_order_tests {
             assert!(
                 !auto_allowed,
                 "'{command}' must not be auto-approved on the fast path"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod read_only_bypass_tests {
+    use super::*;
+
+    /// A workspace with one file inside and a sibling directory outside it.
+    fn workspace() -> (tempfile::TempDir, std::path::PathBuf) {
+        let base = tempfile::tempdir().expect("tempdir");
+        let root = base.path().join("workspace");
+        std::fs::create_dir_all(root.join("src")).expect("workspace");
+        std::fs::write(root.join("inside.txt"), "inside\n").expect("inside");
+        std::fs::create_dir_all(base.path().join("outside")).expect("outside");
+        std::fs::write(base.path().join("outside/o.txt"), "outside\n").expect("outside file");
+        let root = root.canonicalize().expect("canonical root");
+        (base, root)
+    }
+
+    /// D-B2: every one of these ran without approval because its program name
+    /// was on the allowlist. Each writes a file, runs a program, changes
+    /// repository configuration, or reads outside the workspace.
+    #[test]
+    fn writes_execution_and_outside_reads_need_approval() {
+        let (_base, root) = workspace();
+        for command in [
+            "awk 'BEGIN{system(\"touch x\")}'",
+            "awk -f payload.awk",
+            "sort -o ../outside/sorted.txt inside.txt",
+            "sort -uo out.txt inside.txt",
+            "sort --output=out.txt inside.txt",
+            "sort --compress-program=sh inside.txt",
+            "uniq inside.txt ../outside/uniq_out.txt",
+            "uniq inside.txt out.txt",
+            "xxd inside.txt ../outside/xxd_out.txt",
+            "git config core.hooksPath ../outside",
+            "git branch evil-branch",
+            "git tag v9",
+            "git checkout -b x",
+            "git -c core.pager=sh log",
+            "git -C .. status",
+            "git diff --output=../outside/gitdiff.txt",
+            "git log --output ../outside/log.txt",
+            "git diff --no-index ../outside/o.txt inside.txt",
+            "git diff --ext-diff",
+            "git grep -Ovi needle",
+            "git stash drop",
+            "git reflog expire --all",
+            "git remote add origin x",
+            "cat ../outside/o.txt",
+            "cat src/../../outside/o.txt",
+            "cat /etc/hosts",
+            "cat ~/notes.txt",
+            "head --lines=5 ../outside/o.txt",
+            "grep -f ../outside/o.txt inside.txt",
+            "grep -e needle ../outside/o.txt",
+            "rg --pre=sh needle",
+            "rg --pre sh needle",
+            "rg -z needle",
+            "find . -exec rm {} ;",
+            "find . -delete",
+            "find . -fprint ../outside/list.txt",
+            "date -s 2020-01-01",
+            "echo $(id)",
+            "cat {../outside/o.txt,inside.txt}",
+            "cat inside.txt > copy.txt",
+            "ls; rm inside.txt",
+            "ls && rm inside.txt",
+            "ls | sh",
+            "ls|sh",
+            "ls *",
+            "cat 'inside.txt'",
+            "FOO=bar ls",
+            "/bin/ls",
+            "less inside.txt",
+            "jq -n env",
+        ] {
+            assert!(
+                !is_read_only_command_in(command, &root),
+                "'{command}' must need approval"
+            );
+        }
+    }
+
+    /// D-B2: a path that resolves outside the workspace through a symlink is
+    /// treated as `fs_read` treats it.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_out_of_the_workspace_needs_approval() {
+        let (base, root) = workspace();
+        std::os::unix::fs::symlink(base.path().join("outside/o.txt"), root.join("link.txt"))
+            .expect("symlink");
+        assert!(!is_read_only_command_in("cat link.txt", &root));
+        assert!(is_read_only_command_in("cat inside.txt", &root));
+    }
+
+    /// The plain reads the fast path exists for still run without approval.
+    #[test]
+    fn plain_reads_inside_the_workspace_still_pass() {
+        let (_base, root) = workspace();
+        for command in [
+            "ls -la",
+            "ls src",
+            "pwd",
+            "cat inside.txt",
+            "wc -l inside.txt",
+            "head -n 5 inside.txt",
+            "grep -rn TODO src",
+            "rg -n needle src",
+            "find . -name inside.txt",
+            "sort -n inside.txt",
+            "sort -n inside.txt | uniq -c | head -n 3",
+            "git status",
+            "git status --short",
+            "git log --oneline -n 5",
+            "git diff HEAD~1 --stat",
+            "git branch --show-current",
+            "git remote -v",
+            "git stash list",
+            "date +%Y-%m-%d",
+            "du -sh .",
+        ] {
+            assert!(
+                is_read_only_command_in(command, &root),
+                "'{command}' should not need approval"
             );
         }
     }

@@ -3,10 +3,8 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use adk_rust::ReadonlyContext;
-use adk_rust::prelude::{Tool, Toolset};
+use adk_rust::prelude::Tool;
 use anyhow::{Context, Result};
-use async_trait::async_trait;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
@@ -642,18 +640,6 @@ pub fn search_packs(query: &str) -> Vec<&'static CapabilityPack> {
         .collect()
 }
 
-pub fn category_for_prompt(prompt: &str) -> BTreeSet<CapabilityCategory> {
-    let prompt = prompt.to_ascii_lowercase();
-    CapabilityCategory::ALL
-        .into_iter()
-        .filter(|category| {
-            category_keywords(*category)
-                .iter()
-                .any(|word| prompt.contains(word))
-        })
-        .collect()
-}
-
 fn category_keywords(category: CapabilityCategory) -> &'static [&'static str] {
     match category {
         CapabilityCategory::Productivity => &[
@@ -757,105 +743,44 @@ fn tool_matches_category(tool: &dyn Tool, category: CapabilityCategory) -> bool 
         .any(|keyword| haystack.contains(keyword))
 }
 
-/// Returns the user's own request from a message that skill injection rewrote.
+/// Built-in tools every agent keeps, whatever its category.
 ///
-/// ADK-Skill prepends the selected skill to the user message as
-/// `[skill:<name>]\n<body>\n[/skill]\n\n<request>`, and toolsets read the rewritten
-/// message. Routing on the skill body classifies its vocabulary instead of the
-/// request: the bundled `source-research` skill alone narrows the toolset to
-/// search tools and drops `fs_read`, `fs_write`, and `file_edit`.
-fn without_injected_skill(prompt: &str) -> &str {
-    prompt
-        .strip_prefix("[skill:")
-        .and_then(|rest| rest.split_once("\n[/skill]"))
-        .map_or(prompt, |(_, request)| request.trim_start())
-}
+/// Category matching reads tool names and descriptions, and the file, search
+/// and shell tools describe themselves in words no category lists, so matching
+/// them would strip a specialist of the tools it needs to do anything.
+pub const ALWAYS_AVAILABLE_TOOLS: &[&str] = &[
+    "fs_read",
+    "fs_write",
+    "file_edit",
+    "glob",
+    "grep",
+    "execute_bash",
+    "todo_list",
+    "time_agent",
+    "memory_agent",
+    "current_unix_time",
+    "capability_status",
+    "tool_search",
+    "plan_work",
+];
 
-fn is_core_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "time_agent" | "memory_agent" | "tool_search" | "plan_work" | "current_unix_time"
-    )
-}
-
-/// Resolves only the tool categories relevant to the current invocation.
-/// If no category can be inferred, it returns the complete set so routing never
-/// silently removes a capability from an ambiguous request.
-pub struct CapabilityToolset {
-    name: String,
-    tools: Vec<Arc<dyn Tool>>,
-    fixed_category: Option<CapabilityCategory>,
-}
-
-impl CapabilityToolset {
-    pub fn routed(name: impl Into<String>, tools: Vec<Arc<dyn Tool>>) -> Self {
-        Self {
-            name: name.into(),
-            tools,
-            fixed_category: None,
-        }
-    }
-
-    pub fn specialist(
-        name: impl Into<String>,
-        category: CapabilityCategory,
-        tools: Vec<Arc<dyn Tool>>,
-    ) -> Self {
-        Self {
-            name: name.into(),
-            tools,
-            fixed_category: Some(category),
-        }
-    }
-
-    fn select(&self, prompt: &str) -> Vec<Arc<dyn Tool>> {
-        let categories = self
-            .fixed_category
-            .map(|category| BTreeSet::from([category]))
-            .unwrap_or_else(|| category_for_prompt(without_injected_skill(prompt)));
-
-        if categories.is_empty() {
-            return self.tools.clone();
-        }
-
-        let selected = self
-            .tools
-            .iter()
-            .filter(|tool| {
-                is_core_tool(tool.name())
-                    || categories
-                        .iter()
-                        .any(|category| tool_matches_category(tool.as_ref(), *category))
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-
-        if selected.iter().any(|tool| !is_core_tool(tool.name())) {
-            selected
-        } else {
-            // A server may use domain-specific tool names that the catalog cannot
-            // classify yet. Falling back keeps that server usable until metadata is certified.
-            self.tools.clone()
-        }
-    }
-}
-
-#[async_trait]
-impl Toolset for CapabilityToolset {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    async fn tools(&self, ctx: Arc<dyn ReadonlyContext>) -> adk_rust::Result<Vec<Arc<dyn Tool>>> {
-        let prompt = ctx
-            .user_content()
-            .parts
-            .iter()
-            .filter_map(|part| part.text())
-            .collect::<Vec<_>>()
-            .join("\n");
-        Ok(self.select(&prompt))
-    }
+/// The tools a fixed-category specialist receives: every always-available
+/// built-in, plus the tools whose name or description matches its category.
+///
+/// The selection depends on the specialist's category and the tool metadata
+/// only, never on the request text, so a request cannot remove a tool.
+pub fn specialist_tools(
+    category: CapabilityCategory,
+    tools: &[Arc<dyn Tool>],
+) -> Vec<Arc<dyn Tool>> {
+    tools
+        .iter()
+        .filter(|tool| {
+            ALWAYS_AVAILABLE_TOOLS.contains(&tool.name())
+                || tool_matches_category(tool.as_ref(), category)
+        })
+        .cloned()
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -980,7 +905,7 @@ impl CapabilitySnapshot {
             .into_values()
             .map(|agent| {
                 let tool_scope = crate::agents::capability::specialist_category(&agent.name)
-                    .map(|category| format!("category-routed: {}", category.label()))
+                    .map(|category| format!("core + {}", category.label()))
                     .unwrap_or_else(|| {
                         if agent.config.allow_tools.is_empty() {
                             "all parent-permitted".to_string()
@@ -1466,48 +1391,32 @@ mod tests {
         );
     }
 
+    /// D-B1: a specialist keeps the core tools even though their descriptions
+    /// match none of its category keywords, and gains only matching extras.
     #[test]
-    fn prompt_router_selects_relevant_tools() {
-        let tools = vec![
-            named_tool("create_slide", "Create a PowerPoint presentation"),
-            named_tool("run_tests", "Run code tests"),
-        ];
-        let toolset = CapabilityToolset::routed("test", tools);
-        let selected = toolset.select("build a presentation");
-        assert_eq!(selected.len(), 1);
-        assert_eq!(selected[0].name(), "create_slide");
-    }
-
-    #[test]
-    fn prompt_router_routes_on_the_request_not_an_injected_skill() {
+    fn specialists_keep_core_tools_and_gain_only_matching_extras() {
         let tools = vec![
             named_tool(
                 "fs_write",
                 "Writes files within the workspace with safe modes.",
             ),
-            named_tool("grep", "Searches file contents by regex."),
+            named_tool("execute_bash", "Executes shell commands."),
             named_tool("create_slide", "Create a PowerPoint presentation"),
+            named_tool("run_tests", "Run code tests"),
         ];
-        let toolset = CapabilityToolset::routed("test", tools);
-        let names = |prompt: &str| {
-            toolset
-                .select(prompt)
+        let names = |category| {
+            specialist_tools(category, &tools)
                 .iter()
                 .map(|tool| tool.name().to_string())
                 .collect::<Vec<_>>()
         };
-        let skill = "[skill:source-research]\n# Research workflow\n\n\
-                     1. Prefer primary, authoritative, and current sources.\n[/skill]";
-
         assert_eq!(
-            names(&format!(
-                "{skill}\n\nRead src/lib.rs, then add a public function."
-            )),
-            ["fs_write", "grep", "create_slide"]
+            names(CapabilityCategory::Development),
+            ["fs_write", "execute_bash", "run_tests"]
         );
         assert_eq!(
-            names(&format!("{skill}\n\nbuild a presentation")),
-            ["create_slide"]
+            names(CapabilityCategory::Productivity),
+            ["fs_write", "execute_bash", "create_slide"]
         );
     }
 

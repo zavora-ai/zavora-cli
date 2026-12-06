@@ -408,6 +408,13 @@ impl AgentRunStore {
     }
 
     pub async fn get(&self, id: &str) -> Result<Option<AgentRun>> {
+        match self.get_recorded(id).await? {
+            Some(run) => Ok(Some(self.reconcile(run).await?)),
+            None => Ok(None),
+        }
+    }
+
+    async fn get_recorded(&self, id: &str) -> Result<Option<AgentRun>> {
         let row = sqlx::query("SELECT * FROM agent_runs WHERE id = ?")
             .bind(id)
             .fetch_optional(&self.pool)
@@ -420,7 +427,36 @@ impl AgentRunStore {
             .bind(i64::try_from(limit.max(1)).unwrap_or(i64::MAX))
             .fetch_all(&self.pool)
             .await?;
-        rows.into_iter().map(run_from_row).collect()
+        let mut runs = Vec::with_capacity(rows.len());
+        for row in rows {
+            runs.push(self.reconcile(run_from_row(row)?).await?);
+        }
+        Ok(runs)
+    }
+
+    /// Mark a run failed when its worker process is gone without having
+    /// recorded a result, so `runs`, `status` and `wait` report the failure
+    /// instead of showing it running forever.
+    async fn reconcile(&self, run: AgentRun) -> Result<AgentRun> {
+        let active = matches!(
+            run.status,
+            AgentRunStatus::Queued | AgentRunStatus::Running | AgentRunStatus::CancelRequested
+        );
+        let Some(pid) = run.pid.filter(|_| active) else {
+            return Ok(run);
+        };
+        if worker_alive(pid, &run.id) {
+            return Ok(run);
+        }
+        self.fail(
+            &run.id,
+            &format!(
+                "worker process {pid} exited without reporting a result; see {}",
+                run.log_path.display()
+            ),
+        )
+        .await?;
+        Ok(self.get_recorded(&run.id).await?.unwrap_or(run))
     }
 
     pub async fn children(&self, parent_run_id: &str) -> Result<Vec<AgentRun>> {
@@ -726,17 +762,7 @@ pub async fn launch_worker(
     );
     let mut command = Command::new(executable);
     command
-        .arg("--config")
-        .arg(config_path)
-        .arg("--profile")
-        .arg(&options.cfg.profile)
-        .arg("--output-format")
-        .arg("stream-json")
-        .arg("--no-stdin")
-        .arg("agents")
-        .arg("worker")
-        .arg("--run-id")
-        .arg(&run.id)
+        .args(worker_args(&config_path, &options.cfg.profile, &run.id))
         .current_dir(&run.workspace)
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout))
@@ -896,6 +922,45 @@ fn git_root(workspace: &Path) -> Result<PathBuf> {
     ))
 }
 
+/// Arguments that start a detached worker for one run.
+fn worker_args(config_path: &Path, profile: &str, run_id: &str) -> Vec<std::ffi::OsString> {
+    [
+        "--config-path".into(),
+        config_path.as_os_str().to_os_string(),
+        "--profile".into(),
+        profile.into(),
+        "--output-format".into(),
+        "stream-json".into(),
+        "--no-stdin".into(),
+        "agents".into(),
+        "worker".into(),
+        "--run-id".into(),
+        run_id.into(),
+    ]
+    .into()
+}
+
+/// True when `pid` is still this run's worker. A pid the operating system has
+/// reused for another program does not count.
+#[cfg(unix)]
+fn worker_alive(pid: u32, run_id: &str) -> bool {
+    Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "command="])
+        .output()
+        .is_ok_and(|inspection| {
+            inspection.status.success()
+                && String::from_utf8_lossy(&inspection.stdout)
+                    .contains(&format!("worker --run-id {run_id}"))
+        })
+}
+
+/// Process identity cannot be inspected the same way here, so a recorded
+/// worker is assumed alive and only an explicit cancel ends it.
+#[cfg(not(unix))]
+fn worker_alive(_pid: u32, _run_id: &str) -> bool {
+    true
+}
+
 #[cfg(unix)]
 fn terminate_pid(pid: u32, run_id: &str) -> Result<bool> {
     let inspection = Command::new("ps")
@@ -1001,6 +1066,58 @@ mod tests {
         let url = format!("sqlite://{}", temp.path().join("runs.db").display());
         let store = AgentRunStore::open(&url).await.unwrap();
         (temp, store)
+    }
+
+    /// D-M1: a worker that exits without recording a result (the spawn used a
+    /// flag the CLI does not accept) must not leave its run `running` forever.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_run_whose_worker_died_is_reported_failed() {
+        let (temp, store) = store().await;
+        let run = store
+            .create_run(
+                NewAgentRun {
+                    parent_run_id: None,
+                    parent_session_id: "parent-session".into(),
+                    agent: "reviewer_agent".into(),
+                    task: "review".into(),
+                    workspace: temp.path().into(),
+                    worktree: false,
+                    retry_of: None,
+                },
+                &SupervisorPolicy::default(),
+            )
+            .await
+            .unwrap();
+        let mut exited = std::process::Command::new("true").spawn().unwrap();
+        let pid = exited.id();
+        exited.wait().unwrap();
+        store.set_process(&run.id, pid).await.unwrap();
+
+        let reported = store.get(&run.id).await.unwrap().unwrap();
+        assert_eq!(reported.status, AgentRunStatus::Failed);
+        assert!(
+            reported
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("exited without reporting a result")),
+            "{reported:?}"
+        );
+    }
+
+    /// D-M1: the worker is launched with arguments the CLI accepts. It used to
+    /// pass `--config`, which clap rejects, so every worker exited at once.
+    #[test]
+    fn the_worker_command_parses() {
+        use clap::Parser;
+        let mut argv = vec![std::ffi::OsString::from("zavora-cli")];
+        argv.extend(worker_args(
+            Path::new("/tmp/config.toml"),
+            "default",
+            "ar-1",
+        ));
+        let parsed = crate::cli::Cli::try_parse_from(argv);
+        assert!(parsed.is_ok(), "{:?}", parsed.err());
     }
 
     #[tokio::test]

@@ -1,3 +1,7 @@
+/// The ADK-Rust release this build depends on, shown in banners and receipts.
+/// `adk_rust_version_matches_the_manifest` keeps it equal to `Cargo.toml`.
+pub const ADK_RUST_VERSION: &str = "3.0.0";
+
 pub mod agent_catalog;
 pub mod agent_supervisor;
 pub mod agents;
@@ -59,3 +63,16 @@ pub mod workflow;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod version_tests {
+    #[test]
+    fn adk_rust_version_matches_the_manifest() {
+        let manifest = include_str!("../Cargo.toml");
+        let pinned = format!("adk-rust = {{ version = \"{}\"", super::ADK_RUST_VERSION);
+        assert!(
+            manifest.contains(&pinned),
+            "Cargo.toml no longer pins {pinned}"
+        );
+    }
+}

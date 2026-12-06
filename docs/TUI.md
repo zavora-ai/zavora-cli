@@ -22,9 +22,9 @@ Zavora's full-screen terminal workspace is the primary interactive product surfa
 | Follow newest output | `Ctrl+End`, `Ctrl+B`, or `Ctrl+Alt+↓` |
 | Hand the wheel back to the terminal | `Ctrl+R` or `/mouse` |
 | Repaint the screen | `Ctrl+L` |
-| Cancel active work | `Esc` |
+| Cancel the running turn | `Esc` |
 | Clear visible transcript | `Ctrl+L` twice, or `/clear` |
-| Exit | `Ctrl+C`, `Ctrl+D` on an empty prompt, or `/exit` |
+| Exit | `Ctrl+C` or `Ctrl+D` on an empty prompt when no turn is running, or `/exit`; press `Esc` first to stop a running turn |
 
 Scrolling works while a turn is running, and a view scrolled away from the tail
 holds its position: lines arriving below it do not move it. The scroll position
@@ -125,11 +125,27 @@ The footer is generated from the same table the key handler dispatches through,
 so it cannot advertise a chord that is not bound or not deliverable. It sheds the
 lowest-priority hints rather than overflowing when the terminal is narrow.
 
-The header can be clicked to toggle BUILD/PLAN mode. Tool approvals stay inside the alternate screen: `Y` allows once, `T` trusts the tool for the session, and `N` denies the call.
+The header can be clicked to toggle BUILD/PLAN mode. Tool approvals stay inside the alternate screen: `Y` allows once, `T` trusts the tool for the session, and `N` (or `Esc`) denies the call. `Ctrl+C` does nothing while an approval card is open.
+
+## BUILD and PLAN
+
+BUILD inspects, edits, runs, and verifies. PLAN reasons through the work without
+changing anything, and the tool surface enforces it: in PLAN, writes, edits,
+mutating shell commands, MCP tools that do not declare themselves read-only, and background agents are refused with an
+explanation, even when they are approved. Reads, searches, the task list,
+`plan_work`, and shell commands that need no approval still run. The mode in
+force when a turn starts applies to the whole turn.
+
+## Cancelling a turn
+
+`Esc` stops the running turn and records the cancellation in the session as the
+agent's reply, so the next request is answered on its own rather than taken as
+a reason to resume the cancelled work. A tool call that already finished stays
+done; `/undo` reverts the most recent tracked file edit.
 
 ## Runtime commands
 
-The palette exposes runtime inspection (`/status`, `/tools`, `/capabilities`, `/mcp`, `/skills`, `/agents`, `/inspect`, `/doctor`), context and state controls (`/usage`, `/compact`, `/checkpoint`, `/tangent`, `/undo`), model routes (`/models`, `/provider`, `/model`, `/planner-provider`, `/planner`), and work commands (`/todos`, `/delegate`, `/orchestrate`, `/ralph`).
+The palette exposes runtime inspection (`/status`, `/tools`, `/capabilities`, `/mcp`, `/skills`, `/agents`, `/inspect`, `/doctor`), context and state controls (`/usage`, `/compact`, `/checkpoint`, `/tangent`, `/undo`), model routes (`/models`, `/provider`, `/model`, `/planner-provider`, `/planner`), work commands (`/todos`, `/delegate`, `/parallel`, `/spawn`, `/runs`, `/ralph`), and safety commands (`/allow`, `/deny`, `/agent`). [`REFERENCE.md`](REFERENCE.md#slash-commands) lists every command.
 
 `/sessions` lists persisted conversations, `/sessions switch ID` loads one into the workspace, and `/new [ID]` creates a clean session. `/export [path.md]` writes the visible transcript as Markdown. Shell output is bounded in the display and added to the active ADK session so follow-up agent prompts can refer to it.
 

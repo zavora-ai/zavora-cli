@@ -23,7 +23,7 @@ impl ErrorCategory {
     pub fn hint(self) -> &'static str {
         match self {
             ErrorCategory::Provider => {
-                "Set provider credentials (for example OPENAI_API_KEY) or run with --provider ollama."
+                "Set provider credentials (for example ANTHROPIC_API_KEY) or run with --provider ollama."
             }
             ErrorCategory::Session => {
                 "Check --session-backend/--session-db-url and run migrate for sqlite sessions."
@@ -67,6 +67,7 @@ pub fn categorize_error(err: &anyhow::Error) -> ErrorCategory {
         || msg.contains("no prompt input")
         || msg.contains("input limit")
         || msg.contains("not valid utf-8")
+        || msg.contains("prompt exceeds maximum length")
         || msg.contains("profile")
     {
         return ErrorCategory::Input;
