@@ -8,6 +8,24 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
 
 ### Security
 
+- Folder trust: a folder's own configuration — `.zavora/config.toml`, project
+  agents and their hooks (`.zavora/agents.toml`, `.zavora/agent-selection.toml`,
+  Markdown agents in every ecosystem directory), skills, plugins, MCP servers,
+  `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` instruction files, teams and language
+  servers — loads only after the folder is trusted. Interactive starts list what
+  it would activate and ask; headless runs, `server serve` and `mcp serve` never
+  ask and skip it, with one line on stderr. `--trust`, `ZAVORA_TRUST_WORKSPACE=1`
+  or `trusted_folders` in `~/.zavora/config.toml` trust a folder for a run.
+  Decisions are kept per user in `~/.zavora/trust/`, keyed by the canonical
+  project root, with a fingerprint of hooks, MCP servers, plugins and language
+  servers: a moved project is untrusted and a changed hook or server asks again.
+- A trusted project's configuration only tightens safety: `approve_tool`,
+  `permission_rules.always_allow`, `api_key`, `ollama_host`, `trusted_folders`,
+  MCP `auth_bearer_env`/`oauth`, a looser `tool_confirmation_mode` or guardrail
+  mode, and session, telemetry or retrieval paths outside the project are
+  ignored and named on stderr. A project agent cannot loosen
+  `tool_confirmation_mode`.
+
 - Profile `permission_rules.always_deny` and `always_ask` (and
   `require_confirm_tool`) are enforced by ADK-Rust's governed tool path
   (`adk_core::authorize_tool_call`) before a tool runs, for the worker,
@@ -75,7 +93,19 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
   `fs_read:*.env`) is refused when the configuration loads, with exit code `42`
   and an error naming the rule, instead of being matched by Zavora's own glob.
   See `docs/MIGRATION_GUIDE_v2.2.md` for rewrites.
-- `scripts/check_docs.sh` honours `CARGO_TARGET_DIR`.
+- `scripts/check_docs.sh` honours `CARGO_TARGET_DIR`, and loads documented
+  configuration with `--config-path` so folder trust cannot skip the check.
+- Profiles load from `~/.zavora/config.toml`, with the project's
+  `.zavora/config.toml` merged over them in a trusted folder; `setup` and the
+  first-run wizard write `~/.zavora/config.toml`. `--config-path` still names a
+  file used whole.
+- `mcp add`, `mcp remove`, `mcp enable`, `mcp disable` and `capability_enable`
+  write the project's file only in a trusted folder (refreshing its trust
+  fingerprint), and `~/.zavora/config.toml` otherwise.
+- Durable agent workers inherit the parent's folder trust instead of always
+  receiving the project file through `--config-path`.
+- New `zavora-cli trust show|grant|revoke|list`, `--trust`, `/trust`, and a
+  folder-trust line in `/status` and `doctor`.
 
 ### Documentation
 
@@ -88,6 +118,8 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
 - Added `docs/KILL_SWITCH.md` and `docs/MIGRATION_GUIDE_v2.2.md` (permission
   rule patterns, ask rules); `docs/PERMISSIONS.md` describes the governed tool
   path and which patterns deny and ask rules accept.
+- Added `docs/FOLDER_TRUST.md`; the migration guide covers the trust prompt,
+  where settings now live, and pre-trusting folders in CI.
 
 ## [2.1.0] — 2026-08-25
 

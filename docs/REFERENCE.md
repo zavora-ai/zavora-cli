@@ -20,7 +20,7 @@ The output and input options (`-o`, `-f`, `--stdin`, `--no-stdin`,
 | `ralph [PROMPT]... [--phase prd\|architect\|loop] [--resume] [--output-dir DIR]` | Ralph development loop |
 | `doctor` | Provider credentials, sessions, retrieval, tools, telemetry, MCP configuration |
 | `migrate` | Create or upgrade the SQLite session tables |
-| `setup` | Interactive provider setup; needs a terminal |
+| `setup` | Interactive provider setup; needs a terminal; writes `~/.zavora/config.toml` (or the `--config-path` file) |
 | `lsp-init` | Write `.zavora/lsp.json` (build feature `lsp`; other builds print how to enable it) |
 | `profiles list\|show` | Profiles in the configuration file; the resolved active profile |
 | `agents list\|show\|select\|run\|parallel` | Agent definitions; select the workspace agent; run one or several; see [`SUBAGENTS.md`](SUBAGENTS.md) |
@@ -32,6 +32,7 @@ The output and input options (`-o`, `-f`, `--stdin`, `--no-stdin`,
 | `sessions list\|show\|delete\|prune` | Session lifecycle (`delete` and `prune` need `--force`; `prune --dry-run` previews) |
 | `skills search\|list\|info\|validate\|install\|link\|update\|enable\|disable\|uninstall` | Skills; `search` and registry installs read a local registry (`ZAVORA_SKILLS_REGISTRY`, `./skills-registry`, `../skills-registry`, `~/.zavora/registries/skills`) |
 | `plugins` (alias `extensions`) `list\|info\|validate\|install\|link\|update\|enable\|disable\|uninstall\|doctor` | Cross-CLI plugins; see [`PLUGINS.md`](PLUGINS.md) |
+| `trust show\|grant\|revoke\|list` | Folder trust: what a folder's project configuration would activate, and the recorded decisions; see [`FOLDER_TRUST.md`](FOLDER_TRUST.md) |
 | `instructions list\|show` | AGENTS.md, GEMINI.md, and CLAUDE.md context; see [`PROJECT_INSTRUCTIONS.md`](PROJECT_INSTRUCTIONS.md) |
 | `telemetry report [--path P] [--limit N]` | Summarise the telemetry JSONL file |
 | `eval run [--dataset P] [--output P] [--benchmark-iterations N] [--fail-under X]` | Retrieval eval harness (default dataset path is relative to the repository) |
@@ -62,6 +63,8 @@ The output and input options (`-o`, `-f`, `--stdin`, `--no-stdin`,
 | `skills link\|update\|enable\|disable\|uninstall`, `plugins link\|update\|enable\|disable\|uninstall` | `--scope workspace\|user` |
 | `telemetry report` | `--path PATH`, `--limit N` (5000) |
 | `server serve` | `--host IP` (127.0.0.1), `--port N` (8787) |
+| `trust show\|grant\|revoke [PATH]` | `--json` (show); PATH defaults to the working directory |
+| `trust list` | `--json` |
 
 ## Global options
 
@@ -71,13 +74,14 @@ The output and input options (`-o`, `-f`, `--stdin`, `--no-stdin`,
 | `-f, --file PATH` (repeatable) | — | — | — |
 | `--stdin`, `--no-stdin` | — | — | piped stdin is read |
 | `--always-approve` (alias `--yolo`) | — | — | off |
+| `--trust` | `ZAVORA_TRUST_WORKSPACE=1` | `trusted_folders` (user configuration, top level) | off: an undecided folder is untrusted |
 | `--worker-provider P`, `--worker-model M` | `ZAVORA_WORKER_PROVIDER`, `ZAVORA_WORKER_MODEL` | `worker_provider`, `worker_model` | detected from credentials |
 | `--provider P`, `--model M` (legacy worker aliases) | `ZAVORA_PROVIDER`, `ZAVORA_MODEL` | `provider`, `model` | `auto` |
 | `--planner-provider P`, `--planner-model M` | `ZAVORA_PLANNER_PROVIDER`, `ZAVORA_PLANNER_MODEL` | `planner_provider`, `planner_model` | detected from credentials |
 | `--planner-call-budget N` | `ZAVORA_PLANNER_CALL_BUDGET` | `planner_call_budget` | 4 |
 | `--agent NAME` | `ZAVORA_AGENT` | — | selection file, else `default` |
 | `--profile NAME` | `ZAVORA_PROFILE` | — | `default` |
-| `--config-path PATH` | `ZAVORA_CONFIG` | — | `.zavora/config.toml` |
+| `--config-path PATH` | `ZAVORA_CONFIG` | — | `~/.zavora/config.toml`, with `.zavora/config.toml` merged over it in a trusted folder; a file named here is used whole |
 | `--app-name`, `--user-id`, `--session-id` | `ZAVORA_APP_NAME`, `ZAVORA_USER_ID`, `ZAVORA_SESSION_ID` | `app_name`, `user_id`, `session_id` | `zavora-cli`, `local-user`, `default-session` |
 | `--session-backend memory\|sqlite` | `ZAVORA_SESSION_BACKEND` | `session_backend` | `memory` |
 | `--session-db-url URL` | `ZAVORA_SESSION_DB_URL` | `session_db_url` | `sqlite://.zavora/sessions.db` |
@@ -98,8 +102,11 @@ The output and input options (`-o`, `-f`, `--stdin`, `--no-stdin`,
 
 ## Profile configuration
 
-`.zavora/config.toml` holds `[profiles.<name>]` tables. Unknown keys are
-rejected. Besides the keys in the table above:
+`~/.zavora/config.toml` (yours, loaded in every folder) and a project's
+`.zavora/config.toml` (merged over it only in a [trusted folder](FOLDER_TRUST.md),
+and only to tighten safety) hold `[profiles.<name>]` tables. Unknown keys are
+rejected. `setup` writes to `~/.zavora/config.toml`. Besides the keys in the table
+above:
 
 | Key | Meaning |
 |---|---|
@@ -108,6 +115,19 @@ rejected. Besides the keys in the table above:
 | `compaction_threshold`, `compaction_target` | Context fraction that triggers automatic compaction (0.75) and the fraction to compact towards (0.10) |
 | `permission_rules` | `always_allow`, `always_deny`, `always_ask` pattern lists; see [`PERMISSIONS.md`](PERMISSIONS.md). A deny or ask pattern whose content has a `*` before its end is refused at load (exit code `42`) |
 | `mcp_servers` | Array of MCP server tables, below |
+
+At the top level of `~/.zavora/config.toml` (ignored in a project's file):
+
+| Key | Meaning |
+|---|---|
+| `trusted_folders` | Project roots trusted without asking; `*` matches anything, for example `["/home/runner/work/*"]` |
+
+A trusted project's `.zavora/config.toml` cannot set `approve_tool`,
+`permission_rules.always_allow`, `api_key`, `ollama_host`, `trusted_folders`, or
+an MCP server's `auth_bearer_env`/`oauth`; can set `tool_confirmation_mode` and the
+guardrail modes only to something stricter, and `session_db_url`,
+`telemetry_path` and `retrieval_doc_path` only inside the project. The full
+table is in [`FOLDER_TRUST.md`](FOLDER_TRUST.md#a-trusted-folders-configuration-only-tightens).
 
 ### MCP server keys (`[[profiles.<name>.mcp_servers]]`)
 
@@ -154,6 +174,9 @@ command = "jq -e '.tool_input.path | startswith(\"docs/\")' >/dev/null || exit 2
 | `ANTHROPIC_BASE_URL`, `ANTHROPIC_ALLOW_INSECURE_HTTP` | Anthropic endpoint override, read by ADK-Rust; plain `http` needs the second |
 | `ZAVORA_*` | Global options, in the table above |
 | `ZAVORA_CLASSIC` | Use the line-oriented chat shell instead of the Workspace |
+| `ZAVORA_TRUST_WORKSPACE` | `1` or `true` trusts the working folder for this run (as `--trust`) |
+| `ZAVORA_TRUST_DIR` | Where folder-trust decisions are kept (default `~/.zavora/trust`) |
+| `ZAVORA_PROJECT_CONFIG` | Set by the supervisor for a durable worker: the parent's project configuration file; not for manual use |
 | `ZAVORA_SERVER_AUTH_TOKEN` | Bearer token for `server serve`; required for a non-loopback bind |
 | `ZAVORA_SKILLS_REGISTRY` | Local skill registry directory |
 | `ZAVORA_BUNDLED_SKILLS_DIR` | Where embedded skills are materialised (default `~/.zavora/bundled/skills`) |
@@ -181,7 +204,7 @@ Workspace) lists them with usage.
 | Work | `/teams`, `/todos`, `/delegate`, `/parallel`, `/spawn`, `/runs`, `/send`, `/cancel`, `/ralph` |
 | Models | `/models`, `/provider`, `/model`, `/worker`, `/planner-provider`, `/planner` |
 | Settings | `/width`, `/activity`, `/keys`, `/autocompact` |
-| Safety | `/allow PATTERN`, `/deny PATTERN`, `/agent`, `/freeze [reason]`, `/unfreeze` ([kill switch](KILL_SWITCH.md)) |
+| Safety | `/allow PATTERN`, `/deny PATTERN`, `/agent`, `/freeze [reason]`, `/unfreeze` ([kill switch](KILL_SWITCH.md)), `/trust [grant\|revoke]` ([folder trust](FOLDER_TRUST.md)) |
 | Utilities | `/memory recall\|remember\|forget`, `/time [expression]` |
 
 `/clear`, `/mode`, `/shell`, `/copy`, `/mouse`, `/export`, `/width`, `/activity`,

@@ -91,6 +91,7 @@ The coordinator receives governed `spawn_agent`, `list_agent_runs`, `agent_run_s
 
 - A child receives a reduction of the parent's already-sealed tool surface. It cannot add tools or bypass profile policy, confirmation wrappers, hooks, or provenance classification.
 - Tool and skill deny rules win over allow rules.
+- Agents defined by the project (`.zavora/agents.toml`, `.zavora/agent-selection.toml`, and project Markdown agents in every ecosystem directory) load only in a [trusted folder](FOLDER_TRUST.md), and cannot set a `tool_confirmation_mode` looser than the profile's. Durable workers inherit the parent's trust: a parent in a trusted folder starts its worker with `--trust`, and a parent in an untrusted folder passes no project configuration.
 - Child-agent deny rules win over `subagents`/`agents` allow patterns. The supervisor also enforces `ZAVORA_AGENT_MAX_DEPTH` (default 2) and `ZAVORA_AGENT_MAX_ACTIVE` (default 4 per parent).
 - “Trust for session” approvals are scoped to the requesting agent identity; trusting a tool for one child does not authorize its peers. Explicit global `/allow` and `--always-approve` remain process-wide by design. Profile `permission_rules.always_deny` and `always_ask`, the kill switch, and PLAN mode apply to children as they do to the coordinator: ADK-Rust's `AgentTool` hands each child the parent's tool policy, approval handler and governance control; see [`PERMISSIONS.md`](PERMISSIONS.md).
 - Configured agents called by the default coordinator run through ADK-Rust `AgentTool` with isolated invocation contexts.

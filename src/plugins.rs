@@ -471,9 +471,14 @@ fn scan_children(base: &Path, ecosystem: PluginEcosystem, output: &mut Vec<Plugi
     }
 }
 
-fn state_records() -> Result<Vec<PluginRecord>> {
+fn state_records(include_project: bool) -> Result<Vec<PluginRecord>> {
     let mut records = Vec::new();
-    for scope in [ExtensionScope::User, ExtensionScope::Workspace] {
+    let scopes = if include_project {
+        vec![ExtensionScope::User, ExtensionScope::Workspace]
+    } else {
+        vec![ExtensionScope::User]
+    };
+    for scope in scopes {
         let paths = plugin_paths(scope)?;
         records.extend(load_state(&paths.state)?.plugins);
     }
@@ -481,6 +486,62 @@ fn state_records() -> Result<Vec<PluginRecord>> {
 }
 
 pub fn discover_plugins() -> Result<Vec<PluginDescriptor>> {
+    discover_plugins_scoped(crate::governance::trust::project_inputs_allowed())
+}
+
+/// Project plugin directories, relative to the working directory.
+pub const PROJECT_PLUGIN_ROOTS: &[(&str, PluginEcosystem)] = &[
+    (".zavora/plugins", PluginEcosystem::Zavora),
+    (".agents/plugins", PluginEcosystem::Codex),
+    (".claude/plugins", PluginEcosystem::Claude),
+    (".gemini/extensions", PluginEcosystem::Gemini),
+    (".grok/plugins", PluginEcosystem::Grok),
+];
+
+/// Plugins the project itself supplies — found in its plugin directories or
+/// recorded in its `.zavora/plugins.toml` — for the folder-trust summary.
+pub fn project_plugins(cwd: &Path) -> Vec<PluginDescriptor> {
+    let mut descriptors = Vec::new();
+    for (relative, ecosystem) in PROJECT_PLUGIN_ROOTS {
+        scan_children(&cwd.join(relative), *ecosystem, &mut descriptors);
+    }
+    if let Ok(state) = load_state(&cwd.join(".zavora/plugins.toml")) {
+        for record in state.plugins {
+            let path = if record.path.is_absolute() {
+                record.path.clone()
+            } else {
+                cwd.join(&record.path)
+            };
+            if let Ok(descriptor) = inspect_plugin_root(&path) {
+                descriptors.push(descriptor);
+            }
+        }
+    }
+    descriptors.sort_by(|left, right| left.root.cmp(&right.root));
+    descriptors.dedup_by(|left, right| left.root == right.root);
+    descriptors
+}
+
+/// The MCP servers a plugin declares, inline or in its MCP files.
+pub fn plugin_mcp_servers(plugin: &PluginDescriptor) -> Vec<McpServerConfig> {
+    let mut servers = Vec::new();
+    if let Some(value) = &plugin.components.inline_mcp {
+        servers.extend(parse_mcp_servers(plugin, value));
+    }
+    for path in &plugin.components.mcp_files {
+        match read_json(path) {
+            Ok(value) => servers.extend(parse_mcp_servers(plugin, &value)),
+            Err(error) => {
+                tracing::warn!(plugin = %plugin.name, %error, "plugin MCP manifest unavailable")
+            }
+        }
+    }
+    servers
+}
+
+/// Plugins from the user's directories and state, and the project's only when
+/// `include_project` (the folder is trusted).
+pub fn discover_plugins_scoped(include_project: bool) -> Result<Vec<PluginDescriptor>> {
     let cwd = std::env::current_dir().context("failed to resolve current workspace")?;
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let mut descriptors = Vec::new();
@@ -494,17 +555,13 @@ pub fn discover_plugins() -> Result<Vec<PluginDescriptor>> {
             scan_children(&home.join(relative), ecosystem, &mut descriptors);
         }
     }
-    for (relative, ecosystem) in [
-        (".zavora/plugins", PluginEcosystem::Zavora),
-        (".agents/plugins", PluginEcosystem::Codex),
-        (".claude/plugins", PluginEcosystem::Claude),
-        (".gemini/extensions", PluginEcosystem::Gemini),
-        (".grok/plugins", PluginEcosystem::Grok),
-    ] {
-        scan_children(&cwd.join(relative), ecosystem, &mut descriptors);
+    if include_project {
+        for (relative, ecosystem) in PROJECT_PLUGIN_ROOTS {
+            scan_children(&cwd.join(relative), *ecosystem, &mut descriptors);
+        }
     }
 
-    let records = state_records()?;
+    let records = state_records(include_project)?;
     for record in &records {
         let mut descriptor =
             inspect_plugin_root(&record.path).unwrap_or_else(|error| PluginDescriptor {
@@ -767,17 +824,7 @@ pub fn enabled_plugin_mcp_servers() -> Result<Vec<McpServerConfig>> {
         .into_iter()
         .filter(|plugin| plugin.enabled)
     {
-        if let Some(value) = &plugin.components.inline_mcp {
-            servers.extend(parse_mcp_servers(&plugin, value));
-        }
-        for path in &plugin.components.mcp_files {
-            match read_json(path) {
-                Ok(value) => servers.extend(parse_mcp_servers(&plugin, &value)),
-                Err(error) => {
-                    tracing::warn!(plugin = %plugin.name, %error, "plugin MCP manifest unavailable")
-                }
-            }
-        }
+        servers.extend(plugin_mcp_servers(&plugin));
     }
     let mut by_name = BTreeMap::new();
     for server in servers {

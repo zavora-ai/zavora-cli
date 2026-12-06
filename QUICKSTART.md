@@ -39,6 +39,13 @@ Add validation to the user registration endpoint and run the relevant tests.
 Plan the database migration first, then wait for my approval.
 ```
 
+The first time you start Zavora in a repository that carries its own
+configuration (`.zavora/`, agents, skills, plugins, MCP servers, `AGENTS.md`), it
+lists what that configuration would activate and asks whether to trust the
+folder. Answer `y` to load it, or `n` to work without it; `zavora-cli trust show`
+shows the same list later. In CI, pass `--trust` or set `ZAVORA_TRUST_WORKSPACE=1`
+([`docs/FOLDER_TRUST.md`](docs/FOLDER_TRUST.md)).
+
 Zavora streams Markdown and tool activity as it works. File writes, shell commands, GitHub changes, and external MCP tools ask before they run; plain reads inside the workspace do not. `Shift+Tab` switches to PLAN, which refuses changes until you switch back. [`docs/PERMISSIONS.md`](docs/PERMISSIONS.md) explains approvals, `Esc` cancels a running turn, and `/freeze` stops every tool and model call until `/unfreeze` ([`docs/KILL_SWITCH.md`](docs/KILL_SWITCH.md)).
 
 ## 4. Control the two roles

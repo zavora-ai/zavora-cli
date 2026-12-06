@@ -67,6 +67,13 @@ The interactive CLI and TUI expose `/skills` and `/plugins` for live inspection.
 
 ## Trust boundary
 
+Project skills and plugins — those in the folder's own skill and plugin
+directories, `.zavora/skills.toml` and `.zavora/plugins.toml` — load only in a
+[trusted folder](FOLDER_TRUST.md); a folder you have not trusted contributes no
+skill, agent, MCP server or hook, and `zavora-cli trust show` lists what it
+would. Skills and plugins under your home directory always load. A change to a
+project plugin's set or manifest asks for trust again.
+
 Discovery is read-only. Declarative skills and MCP configuration are normalized, but connecting to an MCP server remains subject to Zavora's normal confirmations, authorization, and tool policy. Package paths cannot escape the package root and copied packages cannot contain symlinks.
 
 OpenCode npm modules and arbitrary JavaScript, TypeScript, shell hooks, binaries, and app code are not executed merely because a package was discovered or enabled. `plugins doctor` reports those entrypoints. A future trusted runtime can execute them only after explicit policy and integrity checks.

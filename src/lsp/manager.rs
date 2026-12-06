@@ -270,10 +270,17 @@ fn path_to_uri(path: &Path) -> String {
     format!("file://{}", path.display())
 }
 
-/// Load LSP config from .zavora/lsp.json or .kiro/settings/lsp.json.
+/// Project files that configure language servers, relative to the working
+/// directory. Each server is a command Zavora starts.
+pub const LSP_CONFIG_FILES: &[&str] = &[".zavora/lsp.json", ".kiro/settings/lsp.json"];
+
+/// Load LSP config from .zavora/lsp.json or .kiro/settings/lsp.json, only when
+/// the folder is trusted: the file names commands to run.
 pub fn load_lsp_config() -> Option<LspConfig> {
-    let candidates = [".zavora/lsp.json", ".kiro/settings/lsp.json"];
-    for path in &candidates {
+    if !crate::governance::trust::project_inputs_allowed() {
+        return None;
+    }
+    for path in LSP_CONFIG_FILES {
         if let Ok(content) = std::fs::read_to_string(path)
             && let Ok(config) = serde_json::from_str::<LspConfig>(&content)
         {

@@ -34,9 +34,12 @@ use crate::capabilities;
 /// configuration; these are the same environment variable and default that
 /// `--config` and `--profile` use, so a tool and a command see the same files.
 fn config_path() -> PathBuf {
-    std::env::var_os("ZAVORA_CONFIG")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(".zavora/config.toml"))
+    let configured = std::env::var("ZAVORA_CONFIG")
+        .ok()
+        .filter(|path| !path.is_empty())
+        .unwrap_or_else(|| crate::config::PROJECT_CONFIG_PATH.to_string());
+    // Where this run reads MCP servers: the project file only in a trusted folder.
+    crate::config::mcp_write_path(&configured)
 }
 
 fn profile() -> String {
@@ -267,6 +270,10 @@ async fn enable_with(args: &Value, install: Installer<'_>) -> Value {
                 "error": error.to_string(),
             })),
         }
+    }
+
+    if !configured.is_empty() {
+        crate::governance::trust::refresh_recorded_trust();
     }
 
     let enabled = capabilities::set_pack_enabled(&capabilities::state_path(), plan.pack_id, true);
