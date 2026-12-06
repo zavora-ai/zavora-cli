@@ -125,7 +125,9 @@ The footer is generated from the same table the key handler dispatches through,
 so it cannot advertise a chord that is not bound or not deliverable. It sheds the
 lowest-priority hints rather than overflowing when the terminal is narrow.
 
-The header can be clicked to toggle BUILD/PLAN mode. Tool approvals stay inside the alternate screen: `Y` allows once, `T` trusts the tool for the session, and `N` (or `Esc`) denies the call. `Ctrl+C` does nothing while an approval card is open.
+The header can be clicked to toggle BUILD/PLAN mode. Tool approvals stay inside the alternate screen: `Y` allows once, `T` trusts the tool for the session, and `N` (or `Esc`) denies the call. For a call a profile `always_ask` rule holds, `T` approves that call only; the rule asks again next time. `Ctrl+C` does nothing while an approval card is open.
+
+`/freeze [reason]` is the kill switch: no new tool call or model call starts in the process — the running turn included — until `/unfreeze`. `/status` shows whether it is on. See [`KILL_SWITCH.md`](KILL_SWITCH.md).
 
 ## BUILD and PLAN
 
@@ -145,7 +147,7 @@ done; `/undo` reverts the most recent tracked file edit.
 
 ## Runtime commands
 
-The palette exposes runtime inspection (`/status`, `/tools`, `/capabilities`, `/mcp`, `/skills`, `/agents`, `/inspect`, `/doctor`), context and state controls (`/usage`, `/compact`, `/checkpoint`, `/tangent`, `/undo`), model routes (`/models`, `/provider`, `/model`, `/planner-provider`, `/planner`), work commands (`/todos`, `/delegate`, `/parallel`, `/spawn`, `/runs`, `/ralph`), and safety commands (`/allow`, `/deny`, `/agent`). [`REFERENCE.md`](REFERENCE.md#slash-commands) lists every command.
+The palette exposes runtime inspection (`/status`, `/tools`, `/capabilities`, `/mcp`, `/skills`, `/agents`, `/inspect`, `/doctor`), context and state controls (`/usage`, `/compact`, `/checkpoint`, `/tangent`, `/undo`), model routes (`/models`, `/provider`, `/model`, `/planner-provider`, `/planner`), work commands (`/todos`, `/delegate`, `/parallel`, `/spawn`, `/runs`, `/ralph`), and safety commands (`/allow`, `/deny`, `/agent`, `/freeze`, `/unfreeze`). [`REFERENCE.md`](REFERENCE.md#slash-commands) lists every command.
 
 `/sessions` lists persisted conversations, `/sessions switch ID` loads one into the workspace, and `/new [ID]` creates a clean session. `/export [path.md]` writes the visible transcript as Markdown. Shell output is bounded in the display and added to the active ADK session so follow-up agent prompts can refer to it.
 

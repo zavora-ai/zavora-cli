@@ -38,6 +38,8 @@ pub struct ServerState {
     pub runner_cache: Arc<tokio::sync::RwLock<HashMap<String, Arc<Runner>>>>,
     pub auth_token: Option<String>,
     pub runner_cache_max: usize,
+    /// The kill switch every runner of this server is governed by.
+    pub governance: adk_rust::GovernanceControl,
 }
 
 #[derive(Debug, Serialize)]
@@ -202,6 +204,7 @@ pub async fn handle_server_ask(
     Json(request): Json<ServerAskRequest>,
 ) -> ApiResult<ServerAskResponse> {
     check_server_auth(&state, &headers)?;
+    refuse_if_frozen(&state.governance)?;
     let started_at = Instant::now();
     let mut cfg = state.cfg.clone();
     if let Some(session_id) = request.session_id {
@@ -304,6 +307,98 @@ pub fn process_a2a_ping(request: A2aPingRequest) -> Result<A2aPingResponse> {
     })
 }
 
+/// Body of `POST /v1/admin/freeze`; every field is optional.
+#[derive(Debug, Default, Deserialize)]
+pub struct FreezeRequest {
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// The kill switch's state, as the admin endpoints report it.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct GovernanceResponse {
+    pub frozen: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+fn governance_state(control: &adk_rust::GovernanceControl) -> GovernanceResponse {
+    GovernanceResponse {
+        frozen: control.is_frozen(),
+        reason: control.is_frozen().then(|| control.reason()).flatten(),
+    }
+}
+
+/// Freeze `control` with `reason` (a default when empty) and report its state.
+pub fn admin_freeze(
+    control: &adk_rust::GovernanceControl,
+    reason: Option<&str>,
+) -> GovernanceResponse {
+    let reason = reason
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+        .unwrap_or("frozen through POST /v1/admin/freeze");
+    tracing::warn!(reason, "kill switch: freezing every run of this server");
+    control.freeze(reason);
+    governance_state(control)
+}
+
+/// Lift a freeze on `control` and report its state.
+pub fn admin_unfreeze(control: &adk_rust::GovernanceControl) -> GovernanceResponse {
+    tracing::info!("kill switch: lifting the freeze on this server");
+    control.unfreeze();
+    governance_state(control)
+}
+
+/// Refuse new work while the kill switch is on.
+pub fn refuse_if_frozen(
+    control: &adk_rust::GovernanceControl,
+) -> std::result::Result<(), ApiError> {
+    if control.is_frozen() {
+        return Err(api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!(
+                "the kill switch is on ({}); no run starts until POST /v1/admin/unfreeze",
+                control.reason().unwrap_or_else(|| "frozen".to_string())
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// `POST /v1/admin/freeze`: stop every run of this server before its next tool
+/// or model call. Requires the bearer token when one is configured.
+pub async fn handle_admin_freeze(
+    State(state): State<Arc<ServerState>>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> ApiResult<GovernanceResponse> {
+    check_server_auth(&state, &headers)?;
+    let request = if body.iter().all(u8::is_ascii_whitespace) {
+        FreezeRequest::default()
+    } else {
+        serde_json::from_slice::<FreezeRequest>(&body).map_err(|error| {
+            api_error(
+                StatusCode::BAD_REQUEST,
+                format!("invalid freeze request: {error}"),
+            )
+        })?
+    };
+    Ok(Json(admin_freeze(
+        &state.governance,
+        request.reason.as_deref(),
+    )))
+}
+
+/// `POST /v1/admin/unfreeze`: lift the kill switch.
+pub async fn handle_admin_unfreeze(
+    State(state): State<Arc<ServerState>>,
+    headers: axum::http::HeaderMap,
+) -> ApiResult<GovernanceResponse> {
+    check_server_auth(&state, &headers)?;
+    Ok(Json(admin_unfreeze(&state.governance)))
+}
+
 #[derive(Debug, Deserialize)]
 pub struct InterruptRequest {
     pub session_id: String,
@@ -386,6 +481,8 @@ pub fn build_server_router(state: Arc<ServerState>) -> AxumRouter {
         .route("/healthz", get(handle_server_health))
         .route("/v1/ask", post(handle_server_ask))
         .route("/v1/interrupt", post(handle_interrupt))
+        .route("/v1/admin/freeze", post(handle_admin_freeze))
+        .route("/v1/admin/unfreeze", post(handle_admin_unfreeze))
         .route("/v1/a2a/ping", post(handle_a2a_ping))
         .with_state(state)
 }
@@ -446,6 +543,7 @@ pub async fn run_server(
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty()),
         runner_cache_max: cfg.server_runner_cache_max.max(1),
+        governance: crate::governance::process_control().clone(),
     });
 
     telemetry.emit(
@@ -580,5 +678,52 @@ mod exposure_tests {
                 "{routable} must not be treated as loopback"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod kill_switch_tests {
+    use super::*;
+
+    /// The admin endpoints freeze and lift the server's kill switch, and a
+    /// frozen server refuses new asks with 503 and the reason.
+    #[test]
+    fn freeze_refuses_new_runs_until_unfrozen() {
+        let control = adk_rust::GovernanceControl::new();
+        assert!(refuse_if_frozen(&control).is_ok());
+
+        let frozen = admin_freeze(&control, Some("  incident 12  "));
+        assert_eq!(
+            frozen,
+            GovernanceResponse {
+                frozen: true,
+                reason: Some("incident 12".to_string()),
+            }
+        );
+        let (status, Json(body)) = refuse_if_frozen(&control).expect_err("frozen");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            body["error"].as_str().unwrap().contains("incident 12"),
+            "{body}"
+        );
+
+        assert_eq!(
+            admin_unfreeze(&control),
+            GovernanceResponse {
+                frozen: false,
+                reason: None,
+            }
+        );
+        assert!(refuse_if_frozen(&control).is_ok());
+    }
+
+    #[test]
+    fn an_empty_reason_gets_a_default() {
+        let control = adk_rust::GovernanceControl::new();
+        let frozen = admin_freeze(&control, Some(""));
+        assert_eq!(
+            frozen.reason.as_deref(),
+            Some("frozen through POST /v1/admin/freeze")
+        );
     }
 }

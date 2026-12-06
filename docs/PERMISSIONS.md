@@ -1,26 +1,56 @@
 # Tool permissions and approvals
 
-Every tool call the model makes passes through one policy wrapper on the sealed
-tool surface. This page describes what that wrapper decides, in the order it
-decides it. The same rules apply to the worker, the built-in specialists,
-configured subagents, teams, and Ralph, because they all receive tools from the
-same sealed surface.
+Every tool call the model makes is decided in two places, in this order:
+
+1. **The governed tool path.** ADK-Rust runs every call through
+   `adk_core::authorize_tool_call` before the tool starts. Zavora gives it the
+   kill switch and the profile's `always_deny` and `always_ask` rules. A call
+   refused here never reaches the tool, whatever approval exists.
+2. **The approval wrapper** on the sealed tool surface, which decides whether a
+   call that may run needs a person's yes.
+
+The same rules apply to the worker, the built-in specialists, configured
+subagents, teams, Ralph and `mcp serve`, because they all run on the same
+sealed surface and the same run configuration.
 
 ## Evaluation order
 
-| Step | Check | Result |
-|---:|---|---|
-| 1 | `approved` and `allow_dangerous` arguments supplied by the model | Removed. Only the wrapper sets them, after an approval. |
-| 2 | Profile `permission_rules.always_deny` | A pattern naming the tool removes it from the surface. A `tool:content` pattern refuses matching calls. Deny wins over every approval below, including `--always-approve`. |
-| 3 | PLAN mode (Workspace only) | Calls that could change anything are refused until you switch back to BUILD. |
-| 4 | Session `/deny` patterns | Refused. |
-| 5 | Approval that already exists | Runs without asking — see [Approvals that already exist](#approvals-that-already-exist). |
-| 6 | Shell commands that need no approval | Run without asking — see [Shell commands that need no approval](#shell-commands-that-need-no-approval). |
-| 7 | Nobody to ask | Refused with an error naming `--approve-tool` and `--always-approve`. Applies to headless commands, `server serve`, and `mcp serve`. |
-| 8 | Somebody to ask | The Workspace shows an approval card (`Y` allow once, `T` trust for the session, `N` deny); classic chat asks `[y/n/t]`. |
+| Step | Where | Check | Result |
+|---:|---|---|---|
+| 1 | Governed path | [Kill switch](KILL_SWITCH.md) | While frozen, no tool call or model call starts; the run ends with the freeze reason. |
+| 2 | Governed path | Profile `permission_rules.always_deny` | A pattern naming the tool removes it from the surface. A `tool:content` pattern refuses matching calls. Deny wins over every approval below, including `--always-approve`. |
+| 3 | Governed path | Profile `permission_rules.always_ask` and `require_confirm_tool` | The call waits for an approval — see [Ask rules](#ask-rules). |
+| 4 | Wrapper | `approved` and `allow_dangerous` arguments supplied by the model | Removed. Only the wrapper sets them, after an approval. |
+| 5 | Wrapper | PLAN mode (Workspace only) | Calls that could change anything are refused until you switch back to BUILD. |
+| 6 | Wrapper | Session `/deny` patterns | Refused. |
+| 7 | Wrapper | Approval that already exists | Runs without asking — see [Approvals that already exist](#approvals-that-already-exist). |
+| 8 | Wrapper | Shell commands that need no approval | Run without asking — see [Shell commands that need no approval](#shell-commands-that-need-no-approval). |
+| 9 | Wrapper | Nobody to ask | Refused with an error naming `--approve-tool` and `--always-approve`. Applies to headless commands, `server serve`, and `mcp serve`. |
+| 10 | Wrapper | Somebody to ask | The Workspace shows an approval card (`Y` allow once, `T` trust for the session, `N` deny); classic chat asks `[y/n/t]`. |
 
 A call that runs then passes through `pre_tool` hooks (exit code `2` blocks it),
 executes, and passes through `post_tool` hooks.
+
+A refusal from steps 1–3 reaches the model as the call's result, for example
+`Tool 'execute_bash' denied by policy: denied by permission rule 'execute_bash:rm *'`.
+
+## Ask rules
+
+`permission_rules.always_ask` patterns, and names given to
+`require_confirm_tool` or `--require-confirm-tool`, hold a matching call on the
+governed path until it is approved:
+
+- In the Workspace or classic chat, you are asked on every matching call. Session
+  trust (`T`, `/allow`, `/agent`) and `always_allow` do not answer an ask rule, and
+  answering `T` approves that one call only.
+- `--approve-tool PATTERN` (or profile `approve_tool`) naming the tool, or
+  `--always-approve`, approves it without asking.
+- With nobody to ask (headless commands, `server serve`, `mcp serve`) the call is
+  refused, and the refusal names `--approve-tool` and `--always-approve`.
+- A call nobody answers within five minutes is refused.
+
+Ask rules are matched per call, including their `tool:content` form, so
+`always_ask = ["execute_bash:git push*"]` asks before every push and nothing else.
 
 ## Approvals that already exist
 
@@ -63,20 +93,49 @@ A pattern is a tool name with optional `*` wildcards, or `tool:content`.
 | `fs_write` | The `fs_write` tool |
 | `mcp:docs:*` | Every tool of the MCP server named `docs` |
 | `mcp:docs:search` | One MCP tool. MCP tools are named `mcp:<server>:<tool>`; this is the name approval errors print. |
-| `execute_bash:git status*` | Shell commands starting with `git status` (session `/allow` and `/deny`, and `always_deny`) |
-| `fs_write:/etc/*` | Writes to paths under `/etc` |
+| `execute_bash:git status*` | Shell commands starting with `git status` |
+| `fs_write:.github/*` | Writes to paths starting with `.github/` |
+| `file_edit:Cargo.lock` | Edits of exactly `Cargo.lock` |
 
 The provider-facing name of an MCP tool (`mcp__docs__search`) is only a display
-alias; patterns match the `mcp:<server>:<tool>` name.
+alias; patterns match the `mcp:<server>:<tool>` name. A pattern that starts with
+`mcp:` is always a tool name, never `tool:content`.
 
-For `always_deny`, the content of a shell call is matched as the whole command
-and as each command of a list or pipeline, with the program's directory removed,
-so `execute_bash:rm *` also refuses `cd build && /bin/rm -r out`. Shell rules
-remain best-effort: a command can always be written in a form no pattern
-anticipates (`sh -c ...`, `find -delete`).
+The content after `tool:` is the command for `execute_bash`, the `path` for
+`fs_read` and `fs_write`, and the `file_path` for `file_edit`. No other tool has
+content to match: name the tool alone to cover all of its calls.
 
-Profile `always_allow` and `always_ask` patterns match tool names only; their
-`tool:content` forms are not evaluated per call.
+### Patterns in `always_deny` and `always_ask`
+
+Deny and ask rules are enforced on the governed tool path, which matches content
+in two forms only:
+
+| Content | Meaning | Example |
+|---|---|---|
+| No `*` | Exactly this value | `fs_read:/etc/passwd` |
+| One `*` at the end | Starts with what comes before it | `execute_bash:git push*`, `fs_write:.github/*` |
+
+Content is compared with the argument as the call wrote it: `fs_write:docs/*`
+does not match a path written `./docs/notes.md`. Prefer a directory prefix to an
+exact path, and pair a shell rule with the matching file-tool rule.
+
+A `*` anywhere else in the content (`fs_read:*.env`, `execute_bash:git * --force`)
+is refused when the configuration loads, with exit code `42` and an error naming
+the rule. Rewrite it as a prefix or as one rule per exact value; the
+[migration note](MIGRATION_GUIDE_v2.2.md#permission-rule-patterns) has before
+and after examples. Tool names keep `*` anywhere (`mcp:*:delete_*`).
+
+For the shell, content is matched against the whole command and against each
+command of a list or pipeline, with the program's directory removed, so
+`execute_bash:rm *` also refuses `cd build && /bin/rm -r out`. Shell rules remain
+best-effort: a command can always be written in a form no pattern anticipates
+(`sh -c ...`, `find -delete`).
+
+### Patterns in `always_allow`, `approve_tool` and session rules
+
+`always_allow`, `approve_tool`, `/allow` and `/deny` are matched by the approval
+wrapper and accept `*` anywhere. Profile `always_allow` patterns match tool names
+only; their `tool:content` forms are not evaluated per call.
 
 ```toml
 [profiles.default]
@@ -134,11 +193,14 @@ comes only from how the server was started; the client's arguments cannot grant
 it.
 
 - `approved` and `allow_dangerous` in a client's arguments are discarded.
+- Every call passes the governed tool path first: the kill switch and
+  `permission_rules.always_deny` refuse it whatever else applies, and an
+  `always_ask` rule refuses it unless the server was started with
+  `--always-approve` or `--approve-tool NAME`.
 - Read-only tools, and shell commands that need no approval, run.
 - Any other call is refused unless the server was started with
   `--always-approve`, `--approve-tool NAME`, or a profile `approve_tool` or
   `permission_rules.always_allow` entry naming it.
-- `permission_rules.always_deny` refuses calls whatever else applies.
 - The shell denylist applies, as it does everywhere.
 - Failed calls are returned with `isError: true`.
 
@@ -149,5 +211,6 @@ zavora-cli --approve-tool fs_write --approve-tool file_edit mcp serve
 ## `server serve`
 
 `/v1/ask` runs with nobody to ask: an unapproved call is refused and the refusal
-reaches the HTTP caller in the answer. Binding anything but a loopback address
-requires `ZAVORA_SERVER_AUTH_TOKEN`; see [`SERVER_MODE.md`](SERVER_MODE.md).
+reaches the HTTP caller in the answer. `POST /v1/admin/freeze` stops every run of
+the server ([kill switch](KILL_SWITCH.md)). Binding anything but a loopback
+address requires `ZAVORA_SERVER_AUTH_TOKEN`; see [`SERVER_MODE.md`](SERVER_MODE.md).

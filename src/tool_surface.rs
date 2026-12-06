@@ -20,6 +20,7 @@ use adk_rust::prelude::*;
 
 use crate::cli::ToolConfirmationMode;
 use crate::config::RuntimeConfig;
+use crate::governance::rules::PermissionPolicy;
 use crate::tool_policy::{
     PermissionDecision, PermissionRules, ToolClass, ToolPattern, ToolProvenance, classify,
     filter_tools_by_policy, make_provider_safe_tool_names,
@@ -227,16 +228,24 @@ impl ToolSurface {
 
         // Deny rules drop tools outright: the agent's `deny_tools`, and profile
         // `always_deny` patterns that name a tool. Content-scoped denials
-        // (`execute_bash:rm *`) are refused call by call in the wrapper.
+        // (`execute_bash:rm *`) and asks are decided call by call on the
+        // governed tool path, through the policy built below.
         let permitted =
             filter_tools_by_policy(assembled, &cfg.agent_allow_tools, &cfg.agent_deny_tools)
                 .into_iter()
                 .filter(|tool| !rules.denies_tool(tool.name()))
                 .collect::<Vec<_>>();
 
+        // Rules are validated when the configuration loads, so a translation
+        // failure here means a surface built around that check: refuse every
+        // call rather than run without the rules.
+        let permission_policy = PermissionPolicy::from_rules(&rules).unwrap_or_else(|error| {
+            tracing::error!(%error, "permission rules could not be enforced; refusing every tool call");
+            PermissionPolicy::fail_closed(error.to_string())
+        });
+
         let guard = SurfaceGuard {
             hook_executor,
-            rules: Arc::new(rules.clone()),
             plan_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         let plan_mode = guard.plan_mode.clone();
@@ -279,7 +288,20 @@ impl ToolSurface {
                 )
             })
             .collect::<Vec<_>>();
+        let configured_names = wrapped
+            .iter()
+            .map(|tool| tool.name().to_string())
+            .collect::<Vec<_>>();
         let wrapped = make_provider_safe_tool_names(wrapped);
+        // Rules name tools as configured (`mcp:docs:search`); the governed path
+        // sees the alias the model called (`mcp__docs__search`).
+        let aliases = wrapped
+            .iter()
+            .zip(configured_names)
+            .filter(|(tool, configured)| tool.name() != configured.as_str())
+            .map(|(tool, configured)| (tool.name().to_string(), configured))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let permission_policy = Arc::new(permission_policy.with_names(aliases));
         classes.clear();
         mcp_names.clear();
         for (tool, (class, is_mcp)) in wrapped.iter().zip(metadata) {
@@ -295,6 +317,7 @@ impl ToolSurface {
             mcp_tool_names: mcp_names,
             connect_failures,
             plan_mode,
+            permission_policy,
         }
     }
 }
@@ -390,11 +413,19 @@ pub struct ResolvedRuntimeTools {
     mcp_tool_names: BTreeSet<String>,
     connect_failures: Vec<crate::mcp::McpConnectFailure>,
     plan_mode: Arc<std::sync::atomic::AtomicBool>,
+    /// Profile `always_deny`/`always_ask` rules for the governed tool path,
+    /// keyed by the names on this surface.
+    permission_policy: Arc<PermissionPolicy>,
 }
 
 impl ResolvedRuntimeTools {
     /// Enforce PLAN mode on every tool of this surface: calls that could change
     /// files or run mutating commands are refused until it is switched off.
+    /// The permission-rule policy every run over this surface is governed by.
+    pub fn permission_policy(&self) -> Arc<PermissionPolicy> {
+        self.permission_policy.clone()
+    }
+
     pub fn set_plan_mode(&self, enabled: bool) {
         self.plan_mode
             .store(enabled, std::sync::atomic::Ordering::SeqCst);
@@ -462,6 +493,7 @@ impl ResolvedRuntimeTools {
             mcp_tool_names,
             connect_failures: self.connect_failures.clone(),
             plan_mode: self.plan_mode.clone(),
+            permission_policy: self.permission_policy.clone(),
         }
     }
 
@@ -491,6 +523,10 @@ impl ResolvedRuntimeTools {
             mcp_tool_names,
             connect_failures: Vec::new(),
             plan_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            permission_policy: Arc::new(
+                PermissionPolicy::from_rules(&PermissionRules::default())
+                    .expect("empty rules translate"),
+            ),
         }
     }
 }

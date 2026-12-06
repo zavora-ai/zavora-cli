@@ -53,6 +53,8 @@ pub(crate) enum InteractiveCommandKind {
     Allow,
     Deny,
     Agent,
+    Freeze,
+    Unfreeze,
     Memory,
     Time,
     Exit,
@@ -223,6 +225,8 @@ define_interactive_commands! {
     shared(Allow, "allow", [], "/allow <tool-pattern>", "Trust a tool pattern for this session", "Safety", "/allow <pattern> (e.g. 'execute_bash:git *', 'fs_read:*')");
     shared(Deny, "deny", [], "/deny <tool-pattern>", "Record a denied tool pattern", "Safety", "/deny <pattern> (e.g. 'execute_bash:rm -rf *', 'fs_write:/etc/*')");
     shared(Agent, "agent", [], "/agent", "Enable trusted agent mode after confirmation", "Safety", "");
+    shared(Freeze, "freeze", [], "/freeze [reason]", "Kill switch: stop every tool and model call in this process", "Safety", "");
+    shared(Unfreeze, "unfreeze", [], "/unfreeze", "Lift the kill switch", "Safety", "");
     shared(Memory, "memory", [], "/memory <recall|remember|forget> <text>", "Use the durable memory service", "Utilities", "");
     shared(Time, "time", [], "/time [relative expression]", "Show or resolve date and time", "Utilities", "");
     shared(Exit, "exit", [], "/exit", "Close the workspace", "Workspace", "");

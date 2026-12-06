@@ -66,9 +66,47 @@ static TRUSTED_TOOLS: std::sync::LazyLock<Mutex<HashSet<String>>> =
 static SESSION_RULES: std::sync::LazyLock<Mutex<crate::tool_policy::PermissionRules>> =
     std::sync::LazyLock::new(|| Mutex::new(crate::tool_policy::PermissionRules::default()));
 static HEADLESS_MODE: AtomicBool = AtomicBool::new(false);
+/// `--always-approve` for this process.
+static ALWAYS_APPROVE: AtomicBool = AtomicBool::new(false);
+/// Call IDs the governed path's approval handler approved, so the wrapper does
+/// not ask about the same call a second time.
+static UPSTREAM_APPROVED: std::sync::LazyLock<Mutex<HashSet<String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
 
 pub fn set_headless_mode(enabled: bool) {
     HEADLESS_MODE.store(enabled, Ordering::SeqCst);
+}
+
+/// True when this run has nobody to ask (headless commands, `server serve`,
+/// `mcp serve`).
+pub fn headless_mode() -> bool {
+    HEADLESS_MODE.load(Ordering::SeqCst)
+}
+
+/// True after `--always-approve` (alias `--yolo`).
+pub fn always_approve_enabled() -> bool {
+    ALWAYS_APPROVE.load(Ordering::SeqCst)
+}
+
+/// Record that a person (or `--approve-tool`/`--always-approve`) approved the
+/// call `function_call_id` on the governed path, before it reached this
+/// wrapper.
+pub fn record_upstream_approval(function_call_id: &str) {
+    if !function_call_id.is_empty() {
+        UPSTREAM_APPROVED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(function_call_id.to_string());
+    }
+}
+
+/// Consume an approval recorded with [`record_upstream_approval`].
+pub fn take_upstream_approval(function_call_id: &str) -> bool {
+    !function_call_id.is_empty()
+        && UPSTREAM_APPROVED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(function_call_id)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,9 +153,23 @@ pub async fn confirm_runtime_action(agent: &str, action: &str, detail: &str) -> 
     {
         return ApprovalDecision::AllowOnce;
     }
-    if session_decision == crate::tool_policy::PermissionDecision::Deny
-        || HEADLESS_MODE.load(Ordering::SeqCst)
-    {
+    if session_decision == crate::tool_policy::PermissionDecision::Deny {
+        return ApprovalDecision::Deny;
+    }
+    let decision = ask_person(agent, action, detail).await;
+    if decision == ApprovalDecision::TrustSession {
+        trust_tool_for_agent(agent, action);
+    }
+    decision
+}
+
+/// Ask a person about one call: the Workspace approval card, else the classic
+/// `[y/n/t]` prompt. Refuses without asking when nobody can answer.
+///
+/// No session trust answers it; callers that honour trust check it first. A
+/// `TrustSession` answer is returned as is for the caller to apply or not.
+pub async fn ask_person(agent: &str, action: &str, detail: &str) -> ApprovalDecision {
+    if HEADLESS_MODE.load(Ordering::SeqCst) {
         return ApprovalDecision::Deny;
     }
     let approval_sender = { APPROVAL_SENDER.lock().unwrap().clone() };
@@ -134,29 +186,26 @@ pub async fn confirm_runtime_action(agent: &str, action: &str, detail: &str) -> 
         {
             return ApprovalDecision::Deny;
         }
-        let decision = response_rx.await.unwrap_or(ApprovalDecision::Deny);
-        if decision == ApprovalDecision::TrustSession {
-            trust_tool_for_agent(agent, action);
-        }
-        return decision;
+        return response_rx.await.unwrap_or(ApprovalDecision::Deny);
     }
 
     eprintln!(
-        "{DIM}Allow {action} for team member {agent}? [{GREEN}y{DIM}/{GREEN}n{DIM}/{GREEN}t{DIM}]:{RESET}"
+        "{DIM}Allow {action} for {agent}? [{GREEN}y{DIM}/{GREEN}n{DIM}/{GREEN}t{DIM}]:{RESET}"
     );
     eprintln!("{DIM}{detail}{RESET}");
     eprint!("{BOLD}> {RESET}");
     let _ = io::stderr().flush();
-    let mut answer = String::new();
-    if io::stdin().read_line(&mut answer).is_err() {
+    let answer = tokio::task::spawn_blocking(|| {
+        let mut buf = String::new();
+        io::stdin().read_line(&mut buf).map(|_| buf)
+    })
+    .await;
+    let Ok(Ok(answer)) = answer else {
         return ApprovalDecision::Deny;
-    }
+    };
     match answer.trim().to_ascii_lowercase().as_str() {
         "y" | "yes" => ApprovalDecision::AllowOnce,
-        "t" | "trust" => {
-            trust_tool_for_agent(agent, action);
-            ApprovalDecision::TrustSession
-        }
+        "t" | "trust" => ApprovalDecision::TrustSession,
         _ => ApprovalDecision::Deny,
     }
 }
@@ -166,8 +215,10 @@ pub async fn confirm_runtime_action(agent: &str, action: &str, detail: &str) -> 
 /// A session allow rule rather than a list of names: wrappers check the tool's
 /// own name, while the surface presents provider-safe aliases
 /// (`mcp:server:tool` becomes `mcp__server__tool`), and tools connected later
-/// in the session must be covered too. Deny rules are still checked first.
+/// in the session must be covered too. It also answers calls a permission
+/// rule asks about. Deny rules are decided before any approval.
 pub fn approve_all_tools() {
+    ALWAYS_APPROVE.store(true, Ordering::SeqCst);
     trust_tool("*");
 }
 
@@ -313,9 +364,6 @@ pub fn is_agent_mode() -> bool {
 #[derive(Clone, Default)]
 pub struct SurfaceGuard {
     pub hook_executor: Option<Arc<crate::hooks::HookExecutor>>,
-    /// Profile permission rules. A matching `always_deny` refuses the call
-    /// whatever approval exists, including `--always-approve` and session trust.
-    pub rules: Arc<crate::tool_policy::PermissionRules>,
     /// Set while the Workspace runs a PLAN-mode turn.
     pub plan_mode: Arc<AtomicBool>,
 }
@@ -379,6 +427,12 @@ impl ConfirmingTool {
         ctx: Arc<dyn ToolContext>,
         args: Value,
     ) -> adk_rust::Result<Value> {
+        // The kill switch may have been pressed while a person was deciding.
+        if let Some(Err(frozen)) = ctx.run_config().map(adk_rust::RunConfig::check_governance) {
+            return Ok(serde_json::json!({
+                "error": format!("Tool '{}' was not run: {frozen}", self.inner.name())
+            }));
+        }
         let executor = self
             .guard
             .hook_executor
@@ -591,6 +645,57 @@ impl Tool for ConfirmingTool {
         self.inner.is_concurrency_safe()
     }
 
+    // The rest of what the governed path reads about a tool is forwarded too:
+    // its publisher (`origin`), declared effect and annotations decide how a
+    // call is classified and what an approval binds to.
+    fn enhanced_description(&self) -> String {
+        self.inner.enhanced_description()
+    }
+
+    fn is_long_running(&self) -> bool {
+        self.inner.is_long_running()
+    }
+
+    fn is_builtin(&self) -> bool {
+        self.inner.is_builtin()
+    }
+
+    fn annotations(&self) -> Option<&Value> {
+        self.inner.annotations()
+    }
+
+    fn origin(&self) -> &str {
+        self.inner.origin()
+    }
+
+    fn required_scopes(&self) -> &[&str] {
+        self.inner.required_scopes()
+    }
+
+    fn effect(&self) -> adk_rust::ToolEffect {
+        self.inner.effect()
+    }
+
+    fn timeout_override(&self) -> Option<Option<std::time::Duration>> {
+        self.inner.timeout_override()
+    }
+
+    fn batch_group(&self) -> Option<adk_rust::BatchGroup> {
+        self.inner.batch_group()
+    }
+
+    fn is_agent_delegation(&self) -> bool {
+        self.inner.is_agent_delegation()
+    }
+
+    fn egress(&self, args: &Value) -> adk_rust::egress::ToolEgress {
+        self.inner.egress(args)
+    }
+
+    fn approval_evidence(&self, args: &Value) -> Vec<adk_rust::Evidence> {
+        self.inner.approval_evidence(args)
+    }
+
     async fn execute(&self, ctx: Arc<dyn ToolContext>, args: Value) -> adk_rust::Result<Value> {
         // Scrub model-supplied safety arguments before anything reads them.
         //
@@ -605,17 +710,11 @@ impl Tool for ConfirmingTool {
         let content = policy_content(self.inner.name(), &args);
         let content = content.as_deref();
 
-        // Deny wins over every approval: it is checked before session trust,
-        // display-only wrapping, `--approve-tool` and `--always-approve`.
-        if let Some(pattern) = self.guard.rules.denying_pattern(self.inner.name(), content) {
-            return Ok(serde_json::json!({
-                "error": format!(
-                    "Tool '{}' denied by permission rule '{}'",
-                    self.inner.name(),
-                    pattern.0
-                )
-            }));
-        }
+        // Profile `always_deny` and `always_ask` rules are decided before this
+        // wrapper runs, by the governed tool path (`crate::governance::rules`):
+        // a denied call never reaches it, and a call an ask rule held arrives
+        // already approved.
+        let approved_upstream = take_upstream_approval(ctx.function_call_id());
         if self.guard.plan_mode.load(Ordering::SeqCst)
             && !allowed_in_plan_mode(self.inner.as_ref(), &args)
         {
@@ -636,7 +735,8 @@ impl Tool for ConfirmingTool {
                 "error": format!("Tool '{}' denied by session policy", self.inner.name())
             }));
         }
-        let trusted = tool_is_trusted(&agent_name, self.inner.name())
+        let trusted = approved_upstream
+            || tool_is_trusted(&agent_name, self.inner.name())
             || session_decision == crate::tool_policy::PermissionDecision::Allow;
 
         theme::pause_spinner();

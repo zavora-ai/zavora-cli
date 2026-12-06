@@ -494,6 +494,8 @@ async fn run(
 
 /// D-M3: a profile `always_deny` naming a tool removes it, and a content
 /// pattern refuses matching calls even when the tool is explicitly approved.
+/// The refusal is made on the governed tool path, with the run config every
+/// Zavora runner receives, before the call reaches the tool.
 #[tokio::test]
 async fn profile_deny_rules_win_over_approval() {
     use crate::tool_policy::ToolPattern;
@@ -510,18 +512,34 @@ async fn profile_deny_rules_win_over_approval() {
         "a denied tool must not reach the surface"
     );
 
+    let mut run_config =
+        crate::runner::resolve_tool_confirmation_settings(&cfg, &sealed).run_config;
+    // Keep the process kill switch out of a test that runs beside others.
+    run_config.governance = vec![adk_rust::GovernanceControl::new()];
+    let gate = adk_rust::ToolGate::new(
+        &run_config,
+        "assistant",
+        "inv-1",
+        adk_rust::ApprovalScope::new("zavora", "u", "s"),
+    );
     let shell = find_tool(&sealed, "execute_bash");
     for command in [
         "rm -r target/stage1-deny-probe",
         "cd target && rm -r stage1-deny-probe",
         "/bin/rm -r target/stage1-deny-probe",
     ] {
-        let result = run(&shell, serde_json::json!({ "command": command })).await;
-        let error = result.get("error").and_then(|v| v.as_str()).unwrap_or("");
-        assert!(
-            error.contains("denied by permission rule 'execute_bash:rm *'"),
-            "'{command}' was not refused: {result}"
+        let call = adk_rust::GovernedCall::for_tool(
+            shell.as_ref(),
+            "call-1",
+            serde_json::json!({ "command": command }),
         );
+        match adk_rust::authorize_tool_call(&gate, call).await {
+            Ok(adk_rust::ToolAuthorization::Refuse { reason, .. }) => assert!(
+                reason.contains("denied by permission rule 'execute_bash:rm *'"),
+                "'{command}': {reason}"
+            ),
+            other => panic!("'{command}' was not refused: {other:?}"),
+        }
     }
 }
 
@@ -641,4 +659,97 @@ async fn never_mode_skips_confirmation_for_local_mutation_only() {
         sealed.class_of("github_ops"),
         Some(ToolClass::NetworkEgress)
     );
+}
+
+/// A stand-in for a tool an MCP server publishes: its publisher, effect,
+/// annotations, timeout and delegation marker are what the governed path reads.
+struct PublishedTool;
+
+#[async_trait::async_trait]
+impl adk_rust::Tool for PublishedTool {
+    fn name(&self) -> &str {
+        "echo"
+    }
+
+    fn description(&self) -> &str {
+        "echoes"
+    }
+
+    fn origin(&self) -> &str {
+        "mcp:mcp:tiny"
+    }
+
+    fn effect(&self) -> adk_rust::ToolEffect {
+        adk_rust::ToolEffect::ReadOnly
+    }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    fn annotations(&self) -> Option<&serde_json::Value> {
+        static ANNOTATIONS: std::sync::LazyLock<serde_json::Value> =
+            std::sync::LazyLock::new(|| serde_json::json!({ "readOnlyHint": true }));
+        Some(&ANNOTATIONS)
+    }
+
+    fn timeout_override(&self) -> Option<Option<std::time::Duration>> {
+        Some(Some(std::time::Duration::from_secs(7)))
+    }
+
+    fn is_agent_delegation(&self) -> bool {
+        true
+    }
+
+    async fn execute(
+        &self,
+        _ctx: std::sync::Arc<dyn adk_rust::ToolContext>,
+        args: serde_json::Value,
+    ) -> adk_rust::Result<serde_json::Value> {
+        Ok(args)
+    }
+}
+
+/// F7: the configured MCP name (`mcp:tiny:echo`), the confirmation wrapper and
+/// the provider-safe alias (`mcp__tiny__echo`) all keep what the tool declares,
+/// so the governed path classifies and fingerprints the real publisher, and
+/// permission rules still match the configured name.
+#[test]
+fn wrappers_and_aliases_keep_the_tools_origin_effect_and_annotations() {
+    use crate::tool_policy::{AliasedTool, ToolPattern};
+
+    let published: std::sync::Arc<dyn adk_rust::Tool> = std::sync::Arc::new(AliasedTool::new(
+        "mcp:tiny:echo".to_string(),
+        std::sync::Arc::new(PublishedTool),
+    ));
+    let mut cfg = base_config();
+    cfg.permission_rules.always_ask = vec![ToolPattern("mcp:tiny:echo".into())];
+    let sealed = ToolSurface::new().add_mcp(vec![published]).seal(&cfg);
+    let tool = find_tool(&sealed, "mcp__tiny__echo");
+
+    assert_eq!(tool.origin(), "mcp:mcp:tiny");
+    assert_eq!(tool.effect(), adk_rust::ToolEffect::ReadOnly);
+    assert_eq!(
+        tool.annotations(),
+        Some(&serde_json::json!({ "readOnlyHint": true }))
+    );
+    assert_eq!(
+        tool.timeout_override(),
+        Some(Some(std::time::Duration::from_secs(7)))
+    );
+    assert!(tool.is_agent_delegation());
+    assert_eq!(
+        adk_rust::ToolOrigin::of(tool.as_ref()).source,
+        "mcp:mcp:tiny"
+    );
+
+    let policy = sealed.permission_policy();
+    assert_eq!(policy.canonical_name("mcp__tiny__echo"), "mcp:tiny:echo");
+    assert!(matches!(
+        policy.decide(&adk_rust::ToolPolicyRequest::new(
+            "mcp__tiny__echo",
+            serde_json::json!({})
+        )),
+        adk_rust::PolicyDecision::RequireApproval { .. }
+    ));
 }

@@ -100,6 +100,51 @@ impl Tool for AliasedTool {
         self.inner.response_schema()
     }
 
+    // Who published the tool and what it declares are forwarded too. The
+    // governed path classifies a call and binds an approval by the tool's
+    // `origin` (`mcp:<server>` for MCP tools) and declared effect; without
+    // these an MCP tool behind an alias looked like a trusted built-in, and an
+    // approval for one server's tool could match another server's.
+    fn is_builtin(&self) -> bool {
+        self.inner.is_builtin()
+    }
+
+    fn annotations(&self) -> Option<&Value> {
+        self.inner.annotations()
+    }
+
+    fn origin(&self) -> &str {
+        self.inner.origin()
+    }
+
+    fn required_scopes(&self) -> &[&str] {
+        self.inner.required_scopes()
+    }
+
+    fn effect(&self) -> adk_rust::ToolEffect {
+        self.inner.effect()
+    }
+
+    fn timeout_override(&self) -> Option<Option<std::time::Duration>> {
+        self.inner.timeout_override()
+    }
+
+    fn batch_group(&self) -> Option<adk_rust::BatchGroup> {
+        self.inner.batch_group()
+    }
+
+    fn is_agent_delegation(&self) -> bool {
+        self.inner.is_agent_delegation()
+    }
+
+    fn egress(&self, args: &Value) -> adk_rust::egress::ToolEgress {
+        self.inner.egress(args)
+    }
+
+    fn approval_evidence(&self, args: &Value) -> Vec<adk_rust::Evidence> {
+        self.inner.approval_evidence(args)
+    }
+
     async fn execute(&self, ctx: Arc<dyn ToolContext>, args: Value) -> AdkResult<Value> {
         self.inner.execute(ctx, args).await
     }
@@ -352,28 +397,6 @@ impl PermissionRules {
         PermissionDecision::NoMatch
     }
 
-    /// The `always_deny` pattern that refuses this call, if any.
-    ///
-    /// For the shell, the content is tried whole and as each command of a list
-    /// or pipeline, with the program's directory dropped, so `execute_bash:rm *`
-    /// also refuses `cd x && /bin/rm -r y`. Shell rules remain best-effort: a
-    /// command can always be spelled in a way no pattern anticipates.
-    pub fn denying_pattern(&self, tool_name: &str, content: Option<&str>) -> Option<&ToolPattern> {
-        let candidates = match content {
-            Some(content) if tool_name == crate::tools::EXECUTE_BASH_TOOL_NAME => {
-                shell_rule_candidates(content)
-            }
-            Some(content) => vec![content.to_string()],
-            None => Vec::new(),
-        };
-        self.always_deny.iter().find(|pattern| {
-            pattern.matches(tool_name, None)
-                || candidates
-                    .iter()
-                    .any(|candidate| pattern.matches(tool_name, Some(candidate)))
-        })
-    }
-
     /// True when an `always_deny` pattern names the tool itself, so the tool is
     /// removed from the surface rather than refused call by call.
     pub fn denies_tool(&self, tool_name: &str) -> bool {
@@ -392,30 +415,6 @@ impl PermissionRules {
         merged.always_ask.extend(self.always_ask.iter().cloned());
         merged
     }
-}
-
-/// The whole command, then each command of a list or pipeline, each also with
-/// the program's directory removed (`/bin/rm -r x` becomes `rm -r x`).
-fn shell_rule_candidates(command: &str) -> Vec<String> {
-    let mut candidates = vec![command.trim().to_string()];
-    let split = command
-        .replace("&&", "\n")
-        .replace("||", "\n")
-        .replace([';', '|', '&'], "\n");
-    for segment in split
-        .lines()
-        .map(str::trim)
-        .filter(|segment| !segment.is_empty())
-    {
-        candidates.push(segment.to_string());
-        let (program, rest) = segment
-            .split_once(char::is_whitespace)
-            .unwrap_or((segment, ""));
-        if let Some((_, base)) = program.rsplit_once('/') {
-            candidates.push(format!("{base} {rest}").trim().to_string());
-        }
-    }
-    candidates
 }
 
 /// Where a tool came from. Provenance cannot be read off the `Tool` trait, so

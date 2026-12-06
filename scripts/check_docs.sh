@@ -21,7 +21,10 @@ DOCS=(README.md QUICKSTART.md)
 # explicitly not current, so their examples are not held to Property 12.
 while IFS= read -r doc; do DOCS+=("${doc}"); done < <(find docs -name '*.md' -not -path 'docs/history/*' | sort)
 
-BIN="target/debug/zavora-cli"
+# Honour CARGO_TARGET_DIR, relative to the repository when it is not absolute.
+TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+[[ "${TARGET_DIR}" = /* ]] || TARGET_DIR="${REPO_ROOT}/${TARGET_DIR}"
+BIN="${TARGET_DIR}/debug/zavora-cli"
 if [[ ! -x "${BIN}" ]]; then
   echo "==> building ${BIN}"
   cargo build --quiet
@@ -68,7 +71,7 @@ while IFS=$'\t' read -r file line block; do
   mkdir -p "${workdir}/.zavora"
   printf '%s' "${block}" | base64 --decode > "${workdir}/.zavora/config.toml"
 
-  if ! output="$(cd "${workdir}" && NO_COLOR=1 "${REPO_ROOT}/${BIN}" profiles show 2>&1)"; then
+  if ! output="$(cd "${workdir}" && NO_COLOR=1 "${BIN}" profiles show 2>&1)"; then
     echo "FAIL: ${file}:${line} configuration example did not load." >&2
     echo "${output}" | head -3 >&2
     failures=$((failures + 1))

@@ -35,7 +35,7 @@ The output and input options (`-o`, `-f`, `--stdin`, `--no-stdin`,
 | `instructions list\|show` | AGENTS.md, GEMINI.md, and CLAUDE.md context; see [`PROJECT_INSTRUCTIONS.md`](PROJECT_INSTRUCTIONS.md) |
 | `telemetry report [--path P] [--limit N]` | Summarise the telemetry JSONL file |
 | `eval run [--dataset P] [--output P] [--benchmark-iterations N] [--fail-under X]` | Retrieval eval harness (default dataset path is relative to the repository) |
-| `server serve [--host H] [--port P]`, `server a2a-smoke` | HTTP server; see [`SERVER_MODE.md`](SERVER_MODE.md) |
+| `server serve [--host H] [--port P]`, `server a2a-smoke` | HTTP server, with `/v1/admin/freeze` and `/v1/admin/unfreeze` for the [kill switch](KILL_SWITCH.md); see [`SERVER_MODE.md`](SERVER_MODE.md) |
 
 ### Subcommand options
 
@@ -106,7 +106,7 @@ rejected. Besides the keys in the table above:
 | `api_key` | Deprecated plaintext key; `setup` stores keys in the OS credential vault instead |
 | `ollama_host` | Ollama endpoint (otherwise `OLLAMA_HOST`, default `http://localhost:11434`) |
 | `compaction_threshold`, `compaction_target` | Context fraction that triggers automatic compaction (0.75) and the fraction to compact towards (0.10) |
-| `permission_rules` | `always_allow`, `always_deny`, `always_ask` pattern lists; see [`PERMISSIONS.md`](PERMISSIONS.md) |
+| `permission_rules` | `always_allow`, `always_deny`, `always_ask` pattern lists; see [`PERMISSIONS.md`](PERMISSIONS.md). A deny or ask pattern whose content has a `*` before its end is refused at load (exit code `42`) |
 | `mcp_servers` | Array of MCP server tables, below |
 
 ### MCP server keys (`[[profiles.<name>.mcp_servers]]`)
@@ -181,7 +181,7 @@ Workspace) lists them with usage.
 | Work | `/teams`, `/todos`, `/delegate`, `/parallel`, `/spawn`, `/runs`, `/send`, `/cancel`, `/ralph` |
 | Models | `/models`, `/provider`, `/model`, `/worker`, `/planner-provider`, `/planner` |
 | Settings | `/width`, `/activity`, `/keys`, `/autocompact` |
-| Safety | `/allow PATTERN`, `/deny PATTERN`, `/agent` |
+| Safety | `/allow PATTERN`, `/deny PATTERN`, `/agent`, `/freeze [reason]`, `/unfreeze` ([kill switch](KILL_SWITCH.md)) |
 | Utilities | `/memory recall\|remember\|forget`, `/time [expression]` |
 
 `/clear`, `/mode`, `/shell`, `/copy`, `/mouse`, `/export`, `/width`, `/activity`,

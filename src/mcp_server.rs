@@ -7,45 +7,101 @@ use rmcp::model::{
 use rmcp::{ErrorData as McpError, ServerHandler, ServiceExt, transport::stdio};
 use serde_json::Value;
 
+use crate::governance::approvals::ApprovalHandler;
+use crate::governance::rules::PermissionPolicy;
 use crate::tool_policy::{PermissionDecision, PermissionRules};
 use crate::tools::build_builtin_tools;
 use crate::tools::confirming::{
     policy_content, scrub_model_supplied_safety_args, strip_wrapper_safety_args,
+    take_upstream_approval,
 };
 
 /// Approval for `mcp serve`, decided only by the server's own configuration.
 ///
 /// The MCP client supplies tool arguments, so an `approved` or
-/// `allow_dangerous` argument from it is discarded. A call that changes
-/// anything runs only when the server was started with `--always-approve`, or
-/// with `--approve-tool`, `approve_tool` or `permission_rules.always_allow`
-/// naming it; `permission_rules.always_deny` refuses it whatever else applies.
-#[derive(Clone, Default)]
+/// `allow_dangerous` argument from it is discarded. Every call passes the
+/// governed tool path (`adk_core::authorize_tool_call`) first, where the kill
+/// switch, `permission_rules.always_deny` and `always_ask` are decided. A call
+/// that changes anything then runs only when the server was started with
+/// `--always-approve`, or with `--approve-tool`, `approve_tool` or
+/// `permission_rules.always_allow` naming it.
+#[derive(Clone)]
 pub struct McpServePolicy {
     always_approve: bool,
     rules: PermissionRules,
+    approve_tools: Vec<String>,
+    policy: Arc<PermissionPolicy>,
 }
 
+impl Default for McpServePolicy {
+    fn default() -> Self {
+        Self::new(PermissionRules::default(), Vec::new(), false)
+    }
+}
+
+/// IDs for the calls `mcp serve` authorizes; unique within the process.
+static NEXT_CALL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 impl McpServePolicy {
-    pub fn from_config(cfg: &crate::config::RuntimeConfig, always_approve: bool) -> Self {
+    /// A policy over `rules` (already merged with `approve_tool` and
+    /// `require_confirm_tool`), the `--approve-tool` patterns, and
+    /// `--always-approve`.
+    pub fn new(rules: PermissionRules, approve_tools: Vec<String>, always_approve: bool) -> Self {
+        let policy = PermissionPolicy::from_rules(&rules).unwrap_or_else(|error| {
+            tracing::error!(%error, "permission rules could not be enforced; refusing every tool call");
+            PermissionPolicy::fail_closed(error.to_string())
+        });
         Self {
             always_approve,
-            rules: crate::tool_surface::effective_permission_rules(cfg),
+            rules,
+            approve_tools,
+            policy: Arc::new(policy),
         }
     }
 
+    pub fn from_config(cfg: &crate::config::RuntimeConfig, always_approve: bool) -> Self {
+        Self::new(
+            crate::tool_surface::effective_permission_rules(cfg),
+            cfg.approve_tool.clone(),
+            always_approve,
+        )
+    }
+
     /// The arguments a call runs with, or the reason it is refused.
-    fn authorize(&self, tool: &dyn adk_rust::Tool, args: Value) -> Result<Value, String> {
+    async fn authorize(&self, tool: &dyn adk_rust::Tool, args: Value) -> Result<Value, String> {
         let name = tool.name();
-        let mut args = scrub_model_supplied_safety_args(args);
+        let args = scrub_model_supplied_safety_args(args);
+
+        let handler = ApprovalHandler::new(self.policy.clone(), &self.approve_tools)
+            .with_always_approve(self.always_approve)
+            .without_person();
+        let config = crate::governance::run_config_layer(
+            adk_rust::RunConfig::default(),
+            self.policy.clone(),
+            Arc::new(handler),
+        );
+        let gate = adk_rust::ToolGate::new(
+            &config,
+            "mcp-serve",
+            "mcp-serve",
+            adk_rust::ApprovalScope::new("zavora-cli", "mcp-client", "mcp-serve"),
+        );
+        let call_id = format!(
+            "mcp-serve-{}",
+            NEXT_CALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let call = adk_rust::GovernedCall::for_tool(tool, call_id.as_str(), args);
+        let mut args = match adk_rust::authorize_tool_call(&gate, call).await {
+            Ok(adk_rust::ToolAuthorization::Execute { args, .. }) => args,
+            Ok(adk_rust::ToolAuthorization::Refuse { reason, .. })
+            | Ok(adk_rust::ToolAuthorization::Pending { reason, .. }) => return Err(reason),
+            Err(error) => return Err(error.to_string()),
+        };
         let content = policy_content(name, &args);
-        if let Some(pattern) = self.rules.denying_pattern(name, content.as_deref()) {
-            return Err(format!(
-                "Tool '{name}' denied by permission rule '{}'",
-                pattern.0
-            ));
-        }
-        let approved = self.always_approve
+
+        // An `always_ask` rule answered on the governed path approves this call.
+        let approved = take_upstream_approval(&call_id)
+            || self.always_approve
             || self.rules.evaluate(name, content.as_deref()) == PermissionDecision::Allow;
         // The shell keeps its own gate: without approval it runs only commands
         // that need none, and dangerous patterns stay refused because
@@ -143,7 +199,7 @@ impl ServerHandler for ZavoraMcpServer {
                     McpError::invalid_params(format!("tool '{}' not found", tool_name), None)
                 })?;
 
-            let args = match self.policy.authorize(tool.as_ref(), args) {
+            let args = match self.policy.authorize(tool.as_ref(), args).await {
                 Ok(args) => args,
                 Err(reason) => {
                     return Ok(CallToolResult::error(vec![ContentBlock::text(reason)]).into());
@@ -205,14 +261,15 @@ mod tests {
     }
 
     /// D-M8: approval never comes from the client's arguments.
-    #[test]
-    fn client_supplied_approval_is_discarded() {
+    #[tokio::test]
+    async fn client_supplied_approval_is_discarded() {
         let policy = McpServePolicy::default();
         let args = policy
             .authorize(
                 tool("execute_bash").as_ref(),
                 json!({"command": "rm -rf ./x", "approved": true, "allow_dangerous": true}),
             )
+            .await
             .expect("the shell keeps its own gate");
         assert_eq!(args, json!({"command": "rm -rf ./x"}));
 
@@ -221,36 +278,65 @@ mod tests {
                 tool("fs_write").as_ref(),
                 json!({"path": "x", "content": "y", "approved": true}),
             )
+            .await
             .expect_err("an unapproved write is refused");
         assert!(refused.contains("--approve-tool fs_write"), "{refused}");
     }
 
-    /// D-M8: server-side configuration approves; deny still wins over it.
-    #[test]
-    fn server_configuration_approves_and_deny_wins() {
-        let approved = McpServePolicy {
-            always_approve: true,
-            rules: PermissionRules::default(),
-        };
+    /// D-M8: server-side configuration approves; deny still wins over it, on
+    /// the governed tool path.
+    #[tokio::test]
+    async fn server_configuration_approves_and_deny_wins() {
+        let approved = McpServePolicy::new(PermissionRules::default(), Vec::new(), true);
         let args = approved
             .authorize(
                 tool("execute_bash").as_ref(),
                 json!({"command": "touch x", "allow_dangerous": true}),
             )
+            .await
             .expect("approved by the server");
         assert_eq!(args, json!({"command": "touch x", "approved": true}));
 
-        let denied = McpServePolicy {
-            always_approve: true,
-            rules: PermissionRules {
+        let denied = McpServePolicy::new(
+            PermissionRules {
                 always_deny: vec![crate::tool_policy::ToolPattern("execute_bash:rm *".into())],
                 ..PermissionRules::default()
             },
-        };
-        assert!(
-            denied
-                .authorize(tool("execute_bash").as_ref(), json!({"command": "rm -r x"}))
-                .is_err()
+            Vec::new(),
+            true,
         );
+        for command in ["rm -r x", "cd tmp && /bin/rm -r x"] {
+            let refused = denied
+                .authorize(tool("execute_bash").as_ref(), json!({ "command": command }))
+                .await
+                .expect_err("deny wins over --always-approve");
+            assert!(
+                refused.contains("denied by permission rule 'execute_bash:rm *'"),
+                "{refused}"
+            );
+        }
+    }
+
+    /// An `always_ask` rule holds the call on the governed path; only a
+    /// server-side approval (`--approve-tool`, `--always-approve`) answers it,
+    /// and `mcp serve` never waits for a person.
+    #[tokio::test]
+    async fn ask_rules_need_a_server_side_approval() {
+        let rules = PermissionRules {
+            always_ask: vec![crate::tool_policy::ToolPattern("fs_read".into())],
+            ..PermissionRules::default()
+        };
+        let held = McpServePolicy::new(rules.clone(), Vec::new(), false);
+        let refused = held
+            .authorize(tool("fs_read").as_ref(), json!({ "path": "Cargo.toml" }))
+            .await
+            .expect_err("nobody can answer the ask");
+        assert!(refused.contains("asks before this call"), "{refused}");
+
+        let approved = McpServePolicy::new(rules, vec!["fs_read".into()], false);
+        approved
+            .authorize(tool("fs_read").as_ref(), json!({ "path": "Cargo.toml" }))
+            .await
+            .expect("--approve-tool answers the ask");
     }
 }

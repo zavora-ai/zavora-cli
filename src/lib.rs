@@ -18,6 +18,7 @@ pub mod error;
 pub mod essentials;
 pub mod eval;
 pub mod file_history;
+pub mod governance;
 pub mod guardrail;
 pub mod headless;
 pub mod hooks;

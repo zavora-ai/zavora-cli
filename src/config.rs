@@ -849,6 +849,13 @@ pub fn resolve_runtime_config_with_agents(
     let require_confirm_tool =
         merge_unique_names(&profile.require_confirm_tool, &cli.require_confirm_tool);
     let approve_tool = merge_unique_names(&profile.approve_tool, &cli.approve_tool);
+    // Deny and ask rules are enforced on the governed tool path; one that path
+    // cannot express is refused here rather than silently not enforced.
+    // One message rather than a context chain: the CLI prints only the outer
+    // message of an error.
+    validate_enforced_rules(&profile.permission_rules, &require_confirm_tool).map_err(|error| {
+        anyhow::anyhow!("profile '{selected}' in '{}': {error}", cli.config_path)
+    })?;
     let guardrail_terms = {
         let merged = merge_unique_names(&profile.guardrail_terms, &cli.guardrail_term);
         if merged.is_empty() {
@@ -1059,6 +1066,24 @@ pub fn child_agent_allowed(cfg: &RuntimeConfig, name: &str) -> bool {
         .iter()
         .any(|pattern| crate::tool_policy::matches_wildcard(pattern, name));
     allowed && !denied
+}
+
+/// Checks that every `always_deny`, `always_ask` and `require_confirm_tool`
+/// pattern can be enforced by the governed tool path.
+fn validate_enforced_rules(
+    rules: &crate::tool_policy::PermissionRules,
+    require_confirm_tool: &[String],
+) -> Result<()> {
+    let mut enforced = rules.clone();
+    enforced.always_allow.clear();
+    enforced.always_ask.extend(
+        require_confirm_tool
+            .iter()
+            .map(|name| name.trim())
+            .filter(|name| !name.is_empty())
+            .map(|name| crate::tool_policy::ToolPattern(name.to_string())),
+    );
+    crate::governance::rules::validate(&enforced).map_err(|error| anyhow::anyhow!("{error}"))
 }
 
 #[cfg(test)]
