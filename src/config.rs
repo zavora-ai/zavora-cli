@@ -806,13 +806,16 @@ pub fn resolve_runtime_config_with_agents(
         anyhow::anyhow!("resolved active agent '{}' is missing", active_agent_name)
     })?;
 
-    let provider = cli
-        .worker_provider
-        .or((cli.provider != Provider::Auto).then_some(cli.provider))
-        .or(active_agent.config.provider)
-        .or(profile.worker_provider)
-        .or(profile.provider)
-        .unwrap_or(Provider::Openai);
+    // `--provider` defaults to `auto`, which pins nothing, so an unset flag and an
+    // explicit `auto` both fall through to the agent and profile. Whatever stays
+    // unresolved, or resolves to `auto`, follows the credentials that are present.
+    let provider = crate::provider::resolve_provider_choice(
+        cli.worker_provider
+            .or((cli.provider != Provider::Auto).then_some(cli.provider))
+            .or(active_agent.config.provider)
+            .or(profile.worker_provider)
+            .or(profile.provider),
+    );
     let worker_model = cli
         .worker_model
         .clone()
@@ -824,10 +827,8 @@ pub fn resolve_runtime_config_with_agents(
             crate::model_catalog::default_model(provider, crate::model_catalog::ModelRole::Worker)
                 .to_string()
         });
-    let planner_provider = cli
-        .planner_provider
-        .or(profile.planner_provider)
-        .unwrap_or(Provider::Openai);
+    let planner_provider =
+        crate::provider::resolve_provider_choice(cli.planner_provider.or(profile.planner_provider));
     let planner_model = cli
         .planner_model
         .clone()

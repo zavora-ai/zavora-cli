@@ -32,17 +32,17 @@ brew install zavora-ai/tap/zavora-cli
 
 ## Start
 
-OpenAI is the default provider. Store a key in the operating-system credential vault:
+Choose a provider and store its key in the operating-system credential vault:
 
 ```bash
 zavora-cli setup
 zavora-cli chat
 ```
 
-Or provide it for the current shell:
+Or provide a key for the current shell. With no provider configured, Zavora uses the provider whose key is set, Anthropic first:
 
 ```bash
-export OPENAI_API_KEY="..."
+export ANTHROPIC_API_KEY="..."
 zavora-cli chat
 ```
 
@@ -77,23 +77,37 @@ The mouse wheel scrolls the transcript. That costs the terminal's own click-drag
 
 ## Planner and worker routing
 
-The worker owns the conversation, tools, and implementation. By default it uses `gpt-5.4-mini-2026-03-17`, from the larger shared daily token pool. The planner is an ADK-Rust `AgentTool` backed by `gpt-5.6-sol`. It has no mutation tools and is available only to produce a concise plan for complex work.
+The worker owns the conversation, tools, and implementation. The planner is an ADK-Rust `AgentTool` with no mutation tools, available only to produce a concise plan for complex work.
 
-The planner call budget defaults to four calls for one CLI process. It is a local guardrail, not a measurement of provider-side token usage. OpenAI remains authoritative for account limits.
+Each role uses the provider you configure. A role with no provider configured, or set to `auto`, uses the provider whose credential is set, checked in this order: Anthropic, OpenAI, DeepSeek, Groq, Baseten, Meta, Gemini, Ollama. With no credential set, Zavora uses Anthropic and reports the missing `ANTHROPIC_API_KEY`. Each provider has its own role defaults:
+
+| Provider | Worker default | Planner default |
+| --- | --- | --- |
+| Anthropic | `claude-sonnet-5-5` | `claude-opus-5-5` |
+| OpenAI | `gpt-5.4-mini-2026-03-17` | `gpt-5.6-sol` |
+| Gemini | `gemini-4-hydrogen` | `gemini-4-carbon` |
+| DeepSeek | `deepseek-flash` | `deepseek-v4-pro` |
+| Groq | `openai/gpt-oss-120b` | `openai/gpt-oss-120b` |
+| Meta | `muse-spark-1.3` | `muse-spark-1.3` |
+| Baseten | `meta-models/muse-spark-open-1026` | `meta-models/muse-spark-open-1026` |
+| Ollama | `llama4` | `qwen2.5-coder` |
+
+The planner call budget defaults to four calls for one CLI process. It is a local guardrail, not a measurement of provider-side token usage. The provider remains authoritative for account limits.
 
 ```text
 $ zavora-cli models
 
   Model routing
-  WORKER  OpenAI/gpt-5.6-sol  routine turns, tools, and implementation
-  PLANNER OpenAI/gpt-5.6-sol  complex plans only · max 4 calls/process
+  WORKER  Anthropic/claude-sonnet-5-5  routine turns, tools, and implementation
+  PLANNER Anthropic/claude-opus-5-5  complex plans only · max 4 calls/process
 
-  OpenAI models available to this project
-
-  1M shared daily pool · 250K on usage tiers 1–2
-  gpt-5.6-sol                     planner strongest planning default ← worker
-  gpt-5.5-2026-04-23              planner high-capability general reasoning
+  Anthropic models
+  claude-opus-5-5                 1M      most capable, planner default ← planner
+  claude-sonnet-5-5               1M      balanced, worker default ← worker
+  claude-haiku-5-5                1M      fast, low-cost
 ```
+
+With OpenAI on either role, `zavora-cli models` lists the OpenAI catalog by shared daily quota pool instead.
 
 Roles are set independently:
 
@@ -128,7 +142,7 @@ OpenAI, Anthropic, Gemini, DeepSeek, Groq, and Ollama remain supported. The work
 # Anthropic worker with an OpenAI planner
 zavora-cli \
   --worker-provider anthropic \
-  --worker-model claude-sonnet-4-20250514 \
+  --worker-model claude-sonnet-5-5 \
   --planner-provider openai \
   --planner-model gpt-5.6-sol \
   chat
@@ -163,9 +177,9 @@ Worker precedence is CLI/environment, selected agent, selected profile, then rol
 defaults. The planner resolves independently and only from planner-scoped
 settings — `--planner-provider`/`--planner-model`, `ZAVORA_PLANNER_*`, and
 `planner_provider`/`planner_model` in the profile. It does **not** inherit the
-worker provider or a bare `provider` setting, and defaults to OpenAI. If you move
-the worker to another provider and want the planner to follow, set the planner
-role explicitly.
+worker provider or a bare `provider` setting; when unset it follows the same
+credential detection as the worker. If you move the worker to another provider and
+want the planner to follow, set the planner role explicitly.
 
 The v1 `provider` and `model` settings are still accepted as worker aliases. New
 setup runs store API keys in the OS credential vault rather than project TOML.

@@ -70,7 +70,6 @@ const PREMIUM_MODELS: &[(&str, &str)] = &[
     ("gpt-4o-2024-11-20", "multimodal GPT-4o snapshot"),
     ("o3-2025-04-16", "deep reasoning"),
     ("o1-preview-2024-09-12", "legacy reasoning preview"),
-    ("o1-2024-12-17", "reasoning snapshot"),
 ];
 
 const THROUGHPUT_MODELS: &[(&str, &str, ModelRole)] = &[
@@ -115,18 +114,8 @@ const THROUGHPUT_MODELS: &[(&str, &str, ModelRole)] = &[
         ModelRole::Worker,
     ),
     (
-        "gpt-4.1-nano-2025-04-14",
-        "fast classification and extraction",
-        ModelRole::Utility,
-    ),
-    (
         "gpt-4o-mini-2024-07-18",
         "fast multimodal work",
-        ModelRole::Worker,
-    ),
-    (
-        "o4-mini-2025-04-16",
-        "efficient reasoning",
         ModelRole::Worker,
     ),
     (
@@ -141,6 +130,34 @@ const THROUGHPUT_MODELS: &[(&str, &str, ModelRole)] = &[
     ),
 ];
 
+/// Models OpenAI no longer serves, kept so a configured id fails with a clear reason.
+const RETIRED_MODELS: &[(&str, QuotaPool, ModelRole, &str)] = &[
+    (
+        "gpt-4.5-preview-2025-02-27",
+        QuotaPool::Premium1M,
+        ModelRole::Planner,
+        "retired on 2025-07-14",
+    ),
+    (
+        "o1-2024-12-17",
+        QuotaPool::Premium1M,
+        ModelRole::Planner,
+        "retired on 2026-10-23",
+    ),
+    (
+        "o4-mini-2025-04-16",
+        QuotaPool::Throughput10M,
+        ModelRole::Worker,
+        "retired on 2026-10-23",
+    ),
+    (
+        "gpt-4.1-nano-2025-04-14",
+        QuotaPool::Throughput10M,
+        ModelRole::Utility,
+        "retired on 2026-10-23",
+    ),
+];
+
 pub fn openai_models() -> Vec<ModelRecord> {
     let mut models = PREMIUM_MODELS
         .iter()
@@ -152,13 +169,17 @@ pub fn openai_models() -> Vec<ModelRecord> {
             active: true,
         })
         .collect::<Vec<_>>();
-    models.push(ModelRecord {
-        id: "gpt-4.5-preview-2025-02-27",
-        pool: QuotaPool::Premium1M,
-        recommended_role: ModelRole::Planner,
-        description: "retired on 2025-07-14",
-        active: false,
-    });
+    models.extend(
+        RETIRED_MODELS
+            .iter()
+            .map(|(id, pool, role, description)| ModelRecord {
+                id,
+                pool: *pool,
+                recommended_role: *role,
+                description,
+                active: false,
+            }),
+    );
     models.extend(
         THROUGHPUT_MODELS
             .iter()
@@ -192,18 +213,20 @@ pub fn default_model(provider: Provider, role: ModelRole) -> &'static str {
         (Provider::Openai, ModelRole::Planner) => DEFAULT_PLANNER_MODEL,
         (Provider::Openai, ModelRole::Utility) => DEFAULT_UTILITY_MODEL,
         (Provider::Openai, ModelRole::Worker) => DEFAULT_WORKER_MODEL,
-        (Provider::Gemini, ModelRole::Planner) => "gemini-2.5-pro",
-        (Provider::Gemini, _) => "gemini-2.5-flash",
-        (Provider::Anthropic, ModelRole::Planner) => "claude-opus-4-6",
-        (Provider::Anthropic, _) => "claude-sonnet-4-20250514",
-        (Provider::Deepseek, ModelRole::Planner) => "deepseek-reasoner",
-        (Provider::Deepseek, _) => "deepseek-chat",
-        (Provider::Groq, _) => "llama-3.3-70b-versatile",
+        (Provider::Gemini, ModelRole::Planner) => "gemini-4-carbon",
+        (Provider::Gemini, _) => "gemini-4-hydrogen",
+        (Provider::Anthropic, ModelRole::Planner) => "claude-opus-5-5",
+        (Provider::Anthropic, _) => "claude-sonnet-5-5",
+        (Provider::Deepseek, ModelRole::Planner) => "deepseek-v4-pro",
+        (Provider::Deepseek, _) => "deepseek-flash",
+        (Provider::Groq, _) => "openai/gpt-oss-120b",
         (Provider::Meta, _) => "muse-spark-1.3",
         (Provider::Baseten, _) => "meta-models/muse-spark-open-1026",
         (Provider::Ollama, ModelRole::Planner) => "qwen2.5-coder",
         (Provider::Ollama, _) => "llama4",
-        (Provider::Auto, role) => default_model(Provider::Openai, role),
+        (Provider::Auto, role) => {
+            default_model(crate::provider::resolve_provider_choice(None), role)
+        }
     }
 }
 
@@ -225,12 +248,47 @@ mod tests {
 
     #[test]
     fn retired_models_are_documented_but_not_selectable() {
-        let retired = "gpt-4.5-preview-2025-02-27";
-        assert_eq!(model_record(retired).map(|model| model.active), Some(false));
-        assert!(
-            models_for_provider(Provider::Openai)
-                .iter()
-                .all(|model| model.id != retired)
-        );
+        for retired in [
+            "gpt-4.5-preview-2025-02-27",
+            "o1-2024-12-17",
+            "o4-mini-2025-04-16",
+            "gpt-4.1-nano-2025-04-14",
+        ] {
+            assert_eq!(model_record(retired).map(|model| model.active), Some(false));
+            assert!(
+                models_for_provider(Provider::Openai)
+                    .iter()
+                    .all(|model| model.id != retired)
+            );
+            assert!(
+                crate::provider::validate_model_for_provider(Provider::Openai, retired).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn role_defaults_use_current_models() {
+        let defaults = [
+            (Provider::Anthropic, ModelRole::Planner, "claude-opus-5-5"),
+            (Provider::Anthropic, ModelRole::Worker, "claude-sonnet-5-5"),
+            (Provider::Gemini, ModelRole::Planner, "gemini-4-carbon"),
+            (Provider::Gemini, ModelRole::Worker, "gemini-4-hydrogen"),
+            (Provider::Deepseek, ModelRole::Planner, "deepseek-v4-pro"),
+            (Provider::Deepseek, ModelRole::Worker, "deepseek-flash"),
+            (Provider::Groq, ModelRole::Worker, "openai/gpt-oss-120b"),
+            (Provider::Openai, ModelRole::Planner, "gpt-5.6-sol"),
+            (
+                Provider::Openai,
+                ModelRole::Worker,
+                "gpt-5.4-mini-2026-03-17",
+            ),
+        ];
+        for (provider, role, model) in defaults {
+            assert_eq!(
+                default_model(provider, role),
+                model,
+                "{provider:?} {role:?}"
+            );
+        }
     }
 }

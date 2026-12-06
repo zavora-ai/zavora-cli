@@ -757,6 +757,20 @@ fn tool_matches_category(tool: &dyn Tool, category: CapabilityCategory) -> bool 
         .any(|keyword| haystack.contains(keyword))
 }
 
+/// Returns the user's own request from a message that skill injection rewrote.
+///
+/// ADK-Skill prepends the selected skill to the user message as
+/// `[skill:<name>]\n<body>\n[/skill]\n\n<request>`, and toolsets read the rewritten
+/// message. Routing on the skill body classifies its vocabulary instead of the
+/// request: the bundled `source-research` skill alone narrows the toolset to
+/// search tools and drops `fs_read`, `fs_write`, and `file_edit`.
+fn without_injected_skill(prompt: &str) -> &str {
+    prompt
+        .strip_prefix("[skill:")
+        .and_then(|rest| rest.split_once("\n[/skill]"))
+        .map_or(prompt, |(_, request)| request.trim_start())
+}
+
 fn is_core_tool(name: &str) -> bool {
     matches!(
         name,
@@ -798,7 +812,7 @@ impl CapabilityToolset {
         let categories = self
             .fixed_category
             .map(|category| BTreeSet::from([category]))
-            .unwrap_or_else(|| category_for_prompt(prompt));
+            .unwrap_or_else(|| category_for_prompt(without_injected_skill(prompt)));
 
         if categories.is_empty() {
             return self.tools.clone();
@@ -1462,6 +1476,39 @@ mod tests {
         let selected = toolset.select("build a presentation");
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].name(), "create_slide");
+    }
+
+    #[test]
+    fn prompt_router_routes_on_the_request_not_an_injected_skill() {
+        let tools = vec![
+            named_tool(
+                "fs_write",
+                "Writes files within the workspace with safe modes.",
+            ),
+            named_tool("grep", "Searches file contents by regex."),
+            named_tool("create_slide", "Create a PowerPoint presentation"),
+        ];
+        let toolset = CapabilityToolset::routed("test", tools);
+        let names = |prompt: &str| {
+            toolset
+                .select(prompt)
+                .iter()
+                .map(|tool| tool.name().to_string())
+                .collect::<Vec<_>>()
+        };
+        let skill = "[skill:source-research]\n# Research workflow\n\n\
+                     1. Prefer primary, authoritative, and current sources.\n[/skill]";
+
+        assert_eq!(
+            names(&format!(
+                "{skill}\n\nRead src/lib.rs, then add a public function."
+            )),
+            ["fs_write", "grep", "create_slide"]
+        );
+        assert_eq!(
+            names(&format!("{skill}\n\nbuild a presentation")),
+            ["create_slide"]
+        );
     }
 
     #[test]

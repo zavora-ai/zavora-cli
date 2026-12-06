@@ -50,9 +50,9 @@ Existing plaintext `api_key` configuration is read for compatibility, but new se
 
 Environment variables remain supported and take precedence over the vault.
 
-## OpenAI default
+## Provider default
 
-A profile without an explicit provider now resolves to OpenAI. The default worker uses the larger shared token pool; the strong planner is called only when the worker decides that planning materially helps. Inspect the resolved choice with:
+A profile without an explicit provider resolves to the provider whose API key is set — Anthropic, OpenAI, DeepSeek, Groq, Baseten, Meta, Gemini, then Ollama — and to Anthropic when no key is set. The strong planner is called only when the worker decides that planning materially helps. Inspect the resolved choice with:
 
 ```bash
 zavora-cli models

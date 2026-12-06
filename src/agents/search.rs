@@ -58,7 +58,13 @@ pub fn capability_missing_response() -> String {
     serde_json::json!({
         "error": "CapabilityMissing",
         "message": "Search agent requires Gemini model with Google Search",
-        "suggestion": "Use --provider gemini --model gemini-2.5-flash"
+        "suggestion": format!(
+            "Use --provider gemini --model {}",
+            crate::model_catalog::default_model(
+                crate::cli::Provider::Gemini,
+                crate::model_catalog::ModelRole::Worker,
+            )
+        )
     })
     .to_string()
 }

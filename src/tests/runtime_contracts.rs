@@ -419,6 +419,6 @@ fn server_runner_cache_key_uses_user_and_session() {
 #[test]
 fn model_compatibility_validation_rejects_cross_provider_model_ids() {
     assert!(validate_model_for_provider(Provider::Openai, "gpt-4.1").is_ok());
-    assert!(validate_model_for_provider(Provider::Anthropic, "claude-sonnet-4-20250514").is_ok());
-    assert!(validate_model_for_provider(Provider::Openai, "claude-sonnet-4-20250514").is_err());
+    assert!(validate_model_for_provider(Provider::Anthropic, "claude-sonnet-5-5").is_ok());
+    assert!(validate_model_for_provider(Provider::Openai, "claude-sonnet-5-5").is_err());
 }

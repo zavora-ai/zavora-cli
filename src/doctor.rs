@@ -29,8 +29,10 @@ pub async fn run_doctor(cfg: &RuntimeConfig) -> Result<()> {
     match detect_provider() {
         Some(provider) => println!("Auto provider resolution: {:?}", provider),
         None => {
-            println!("Auto provider resolution: none");
-            println!("Tip: export one provider key or run with --provider ollama");
+            println!("Auto provider resolution: none; Anthropic is used");
+            println!(
+                "Tip: export ANTHROPIC_API_KEY or another provider key, or run with --provider ollama"
+            );
         }
     }
 

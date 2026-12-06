@@ -10,10 +10,10 @@ cargo install zavora-cli
 zavora-cli setup
 ```
 
-Setup defaults to OpenAI and stores the API key in the operating-system credential vault. You can use an environment variable instead:
+Setup asks which provider to use and stores the API key in the operating-system credential vault. You can use an environment variable instead. With no provider configured, Zavora uses the provider whose key is set — Anthropic first, then OpenAI, DeepSeek, Groq, Baseten, Meta, Gemini, and Ollama — and Anthropic when no key is set:
 
 ```bash
-export OPENAI_API_KEY="..."
+export ANTHROPIC_API_KEY="..."
 ```
 
 ## 2. Inspect model routing
@@ -22,7 +22,7 @@ export OPENAI_API_KEY="..."
 zavora-cli models
 ```
 
-The default worker, `gpt-5.4-mini-2026-03-17`, handles normal conversation, code, and tools. The stronger `gpt-5.6-sol` planner is exposed to the worker as the bounded `plan_work` agent tool. It is intended for multi-file changes, architectural decisions, and material replanning, with a default maximum of four calls per process.
+The worker handles normal conversation, code, and tools; on Anthropic it defaults to `claude-sonnet-5-5`. The stronger planner — `claude-opus-5-5` on Anthropic — is exposed to the worker as the bounded `plan_work` agent tool. It is intended for multi-file changes, architectural decisions, and material replanning, with a default maximum of four calls per process. The README lists the role defaults for every provider.
 
 ## 3. Start in a project
 
