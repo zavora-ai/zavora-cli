@@ -201,4 +201,7 @@ always_deny = ["bash:rm -rf*"]
 | Hook scripts see `fs_write` arguments | They see `write_file` arguments; `tool_name` still says `fs_write`, `harness_tool_name` says `write_file` |
 | A rule on `fs_write:path*` | Also covers every `apply_patch`, which names its files in its body |
 | `web_fetch` (feature `web-fetch`) | `zavora_web_fetch`, because the harness reserves `web_fetch` |
+| `T` trusts a tool for the session | `T` remembers the call's rule (program and subcommand, folder, or tool) for the session; `A` remembers it in `~/.zavora/rules/` |
+| `/allow` and `/deny` keep session rules in memory | They write session-scoped standing rules; `/permissions` lists and revokes them |
+| `tool_confirmation_mode = "always"` behaves as `mcp-only` | It asks before every call, reads included |
 

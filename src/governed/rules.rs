@@ -1,0 +1,518 @@
+//! Standing approvals for the governed core: rules that answer a call the
+//! session's mode would otherwise ask about.
+//!
+//! | Source | Scope | Kept in | Revocable with `/permissions revoke` |
+//! |---|---|---|---|
+//! | `permission_rules.always_allow` in your own configuration | Every session | The configuration file (owner `config`) | No: edit the file |
+//! | `a` on an approval card, `/permissions allow PATTERN` | Every session | `~/.zavora/rules/` | Yes |
+//! | `t` on an approval card, `/allow PATTERN` | This session | `~/.zavora/rules/` | Yes |
+//! | `/deny PATTERN`, `/permissions deny PATTERN` | This session | `~/.zavora/rules/` | Yes |
+//!
+//! The harness policy applies them when it evaluates a call. An allow rule
+//! answers only the harness's own approval: never a deny, a permission rule's
+//! ask, an edit of a protected path or `exit_plan_mode`.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use adk_harness::approvals::ArgSpec;
+use adk_harness::{
+    FileStandingRuleStore, OriginPin, RulePredicate, RuleScope, StandingDecision, StandingRule,
+    StandingRuleStore,
+};
+use adk_rust::SubjectKind;
+use adk_rust::principal::SubjectRef;
+use anyhow::{Result, anyhow};
+use serde_json::Value;
+
+use crate::config::RuntimeConfig;
+use crate::governance::rules::{
+    APPLY_PATCH_TOOL_NAME, content_pointer, enforced_tool_names, is_shell_tool, split_pattern,
+};
+
+/// Rules from the configuration carry ids with this prefix.
+pub const CONFIG_RULE_PREFIX: &str = "config-";
+
+/// Who created a rule from configuration.
+pub const CONFIG_OWNER: &str = "config";
+
+/// Where persisted rules live: `~/.zavora/rules/`.
+pub fn rules_dir() -> PathBuf {
+    // Unit tests never write to the developer's home directory.
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("zavora-test-rules-{}", std::process::id()));
+    }
+    std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(".zavora")
+        .join("rules")
+}
+
+/// How long a rule lasts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleLifetime {
+    /// This session only.
+    Session,
+    /// Every session of the user.
+    User,
+}
+
+/// The standing rules for `pattern` (`tool` or `tool:content`), on both names of
+/// a renamed tool. A content pattern may end in one `*`: `bash:cargo test*`
+/// allows commands starting with `cargo test` (one command, no chaining),
+/// `write_file:src/*` writes inside `src`.
+///
+/// # Errors
+///
+/// Returns an error naming the pattern when its content cannot be expressed.
+pub fn rules_for_pattern(
+    pattern: &str,
+    decision: &StandingDecision,
+    scope: &RuleScope,
+    created_by: &SubjectRef,
+    id_prefix: &str,
+) -> Result<Vec<StandingRule>> {
+    let pattern = pattern.trim();
+    let (tool, content) = split_pattern(pattern);
+    if tool.is_empty() {
+        return Err(anyhow!("empty permission pattern"));
+    }
+    let mut rules = Vec::new();
+    let mut push = |tool: String, origin: OriginPin, predicates: Vec<RulePredicate>| {
+        rules.push(StandingRule {
+            id: format!("{id_prefix}{}", rules.len()),
+            scope: scope.clone(),
+            tool,
+            origin,
+            agent: None,
+            predicates,
+            decision: decision.clone(),
+            created_by: created_by.clone(),
+            created_at: chrono::Utc::now(),
+            expires_at: None,
+            label: pattern.to_string(),
+            source_fingerprint: None,
+        });
+    };
+    if let Some(rest) = tool.strip_prefix("mcp:") {
+        // `mcp:server:tool` is the configured name; the model calls the
+        // provider-safe alias, published by the toolset `mcp:server`.
+        let server = rest.split(':').next().unwrap_or(rest);
+        push(
+            tool.replace(':', "__"),
+            OriginPin::AnyDeclaration {
+                source: format!("mcp:{server}"),
+            },
+            Vec::new(),
+        );
+        return Ok(rules);
+    }
+    let static_origin = || OriginPin::AnyDeclaration {
+        source: adk_rust::STATIC_TOOL_ORIGIN.to_string(),
+    };
+    let names = enforced_tool_names(tool);
+    for name in &names {
+        let predicates = match content {
+            None => Vec::new(),
+            Some(content) => {
+                let pointer = content_pointer(name).ok_or_else(|| {
+                    anyhow!("'{pattern}': '{name}' has no argument a content pattern can match")
+                })?;
+                vec![content_predicate(pattern, name, pointer, content)?]
+            }
+        };
+        push(name.clone(), static_origin(), predicates);
+    }
+    // A patch names its files in its body: a rule on writes inside a directory
+    // covers patches that write only there.
+    let writes = names.iter().any(|name| {
+        matches!(
+            name.as_str(),
+            "write_file" | "edit_file" | "fs_write" | "file_edit"
+        )
+    });
+    if writes && !names.iter().any(|name| name == APPLY_PATCH_TOOL_NAME) {
+        match content.and_then(|content| content.strip_suffix("/*")) {
+            Some(dir) if !dir.contains('*') => push(
+                APPLY_PATCH_TOOL_NAME.to_string(),
+                static_origin(),
+                vec![RulePredicate::WritesWithin {
+                    dir: dir.to_string(),
+                }],
+            ),
+            Some(_) => {}
+            None if content.is_none() => push(
+                APPLY_PATCH_TOOL_NAME.to_string(),
+                static_origin(),
+                Vec::new(),
+            ),
+            None => {}
+        }
+    }
+    Ok(rules)
+}
+
+fn content_predicate(
+    pattern: &str,
+    tool: &str,
+    pointer: &str,
+    content: &str,
+) -> Result<RulePredicate> {
+    let unsupported =
+        || anyhow!("'{pattern}': content may end in one `*`; a `*` elsewhere is not supported");
+    let Some(prefix) = content.strip_suffix('*') else {
+        if content.contains('*') {
+            return Err(unsupported());
+        }
+        return Ok(RulePredicate::Arg(ArgSpec::Equals {
+            pointer: pointer.to_string(),
+            value: Value::String(content.to_string()),
+        }));
+    };
+    if prefix.contains('*') {
+        return Err(unsupported());
+    }
+    if is_shell_tool(tool) {
+        let tokens = shlex::split(prefix.trim())
+            .filter(|tokens| !tokens.is_empty())
+            .ok_or_else(|| anyhow!("'{pattern}': the command prefix is empty or unbalanced"))?;
+        return Ok(RulePredicate::ShellPrefix {
+            pointer: pointer.to_string(),
+            tokens,
+        });
+    }
+    Ok(match prefix.strip_suffix('/') {
+        Some(dir) if !dir.is_empty() => RulePredicate::PathWithin {
+            pointer: pointer.to_string(),
+            dir: dir.to_string(),
+        },
+        _ => RulePredicate::Arg(ArgSpec::StartsWith {
+            pointer: pointer.to_string(),
+            prefix: prefix.to_string(),
+        }),
+    })
+}
+
+/// Your configuration's `always_allow` patterns as standing rules. A pattern
+/// that cannot be expressed is skipped with a warning: it then allows nothing.
+pub fn config_rules(cfg: &RuntimeConfig) -> Vec<StandingRule> {
+    let scope = RuleScope::User {
+        app_name: cfg.app_name.clone(),
+        user_id: cfg.user_id.clone(),
+        subject_kind: SubjectKind::Human,
+    };
+    let owner = SubjectRef::human(CONFIG_OWNER);
+    let mut rules = Vec::new();
+    for (index, pattern) in cfg.permission_rules.always_allow.iter().enumerate() {
+        match rules_for_pattern(
+            &pattern.0,
+            &StandingDecision::Allow,
+            &scope,
+            &owner,
+            &format!("{CONFIG_RULE_PREFIX}{index}-"),
+        ) {
+            Ok(mut translated) => rules.append(&mut translated),
+            Err(error) => {
+                tracing::warn!(%error, "permission_rules.always_allow pattern skipped")
+            }
+        }
+    }
+    rules
+}
+
+/// The governed core's standing rules: your configuration's, read-only and
+/// first, then the rules people granted, persisted per user.
+#[derive(Debug)]
+pub struct ZavoraRuleStore {
+    config: Vec<StandingRule>,
+    persisted: Arc<dyn StandingRuleStore>,
+}
+
+impl ZavoraRuleStore {
+    /// A store over `config` rules and `persisted` grants.
+    pub fn new(config: Vec<StandingRule>, persisted: Arc<dyn StandingRuleStore>) -> Self {
+        Self { config, persisted }
+    }
+
+    /// The store for `cfg`: its `always_allow` rules over `~/.zavora/rules/`.
+    pub fn for_config(cfg: &RuntimeConfig) -> Self {
+        Self::new(
+            config_rules(cfg),
+            Arc::new(FileStandingRuleStore::new(rules_dir())),
+        )
+    }
+
+    fn config_for(&self, app: &str, user: &str) -> Vec<StandingRule> {
+        // Configuration applies to whoever runs with it.
+        self.config
+            .iter()
+            .cloned()
+            .map(|mut rule| {
+                rule.scope = RuleScope::User {
+                    app_name: app.to_string(),
+                    user_id: user.to_string(),
+                    subject_kind: SubjectKind::Human,
+                };
+                rule
+            })
+            .collect()
+    }
+}
+
+fn read_only(id: &str) -> adk_rust::AdkError {
+    adk_rust::AdkError::config(format!(
+        "rule '{id}' comes from permission_rules.always_allow in your configuration; \
+         remove it there"
+    ))
+}
+
+#[adk_rust::async_trait]
+impl StandingRuleStore for ZavoraRuleStore {
+    async fn rules_for(
+        &self,
+        app: &str,
+        user: &str,
+        session: &str,
+    ) -> adk_rust::Result<Vec<StandingRule>> {
+        let mut rules = self.config_for(app, user);
+        rules.extend(self.persisted.rules_for(app, user, session).await?);
+        Ok(rules)
+    }
+
+    async fn grant(&self, rule: StandingRule) -> adk_rust::Result<StandingRule> {
+        if rule.id.starts_with(CONFIG_RULE_PREFIX) {
+            return Err(read_only(&rule.id));
+        }
+        self.persisted.grant(rule).await
+    }
+
+    async fn revoke(&self, app: &str, id: &str) -> adk_rust::Result<bool> {
+        if id.starts_with(CONFIG_RULE_PREFIX) {
+            return Err(read_only(id));
+        }
+        self.persisted.revoke(app, id).await
+    }
+
+    async fn list(&self, app: &str, user: &str) -> adk_rust::Result<Vec<StandingRule>> {
+        let mut rules = self.config_for(app, user);
+        rules.extend(self.persisted.list(app, user).await?);
+        Ok(rules)
+    }
+
+    async fn replace(&self, rule: StandingRule) -> adk_rust::Result<bool> {
+        if rule.id.starts_with(CONFIG_RULE_PREFIX) {
+            return Err(read_only(&rule.id));
+        }
+        self.persisted.replace(rule).await
+    }
+}
+
+fn new_rule_id() -> String {
+    let nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
+    format!("rule-{nanos:x}-")
+}
+
+fn scope_for(cfg: &RuntimeConfig, lifetime: RuleLifetime) -> RuleScope {
+    match lifetime {
+        RuleLifetime::User => RuleScope::User {
+            app_name: cfg.app_name.clone(),
+            user_id: cfg.user_id.clone(),
+            subject_kind: SubjectKind::Human,
+        },
+        RuleLifetime::Session => RuleScope::Session {
+            app_name: cfg.app_name.clone(),
+            user_id: cfg.user_id.clone(),
+            subject_kind: SubjectKind::Human,
+            session_id: cfg.session_id.clone(),
+        },
+    }
+}
+
+/// `/permissions allow PATTERN` (`User`) and `/allow PATTERN` (`Session`).
+///
+/// # Errors
+///
+/// Returns an error when the pattern cannot be expressed or the store refuses it.
+pub async fn grant_pattern(
+    cfg: &RuntimeConfig,
+    pattern: &str,
+    lifetime: RuleLifetime,
+    deny: bool,
+) -> Result<String> {
+    let decision = if deny {
+        StandingDecision::Deny {
+            reason: format!("denied for this session by '/deny {}'", pattern.trim()),
+        }
+    } else {
+        StandingDecision::Allow
+    };
+    let lifetime = if deny {
+        RuleLifetime::Session
+    } else {
+        lifetime
+    };
+    let store = ZavoraRuleStore::for_config(cfg);
+    let rules = rules_for_pattern(
+        pattern,
+        &decision,
+        &scope_for(cfg, lifetime),
+        &SubjectRef::human(cfg.user_id.clone()),
+        &new_rule_id(),
+    )?;
+    for rule in rules {
+        store
+            .grant(rule)
+            .await
+            .map_err(|error| anyhow!("failed to record the rule: {error}"))?;
+    }
+    let verb = if deny { "Denied" } else { "Allowed" };
+    let span = match lifetime {
+        RuleLifetime::Session => "for this session",
+        RuleLifetime::User => "in every session",
+    };
+    Ok(format!("{verb} `{}` {span}.", pattern.trim()))
+}
+
+/// The rules that apply to this session.
+pub async fn listed(cfg: &RuntimeConfig) -> Result<Vec<StandingRule>> {
+    let store = ZavoraRuleStore::for_config(cfg);
+    let mut rules = store
+        .list(&cfg.app_name, &cfg.user_id)
+        .await
+        .map_err(|error| anyhow!("failed to read standing rules: {error}"))?;
+    rules.retain(|rule| match rule.scope.session_id() {
+        Some(session) => session == cfg.session_id,
+        None => true,
+    });
+    Ok(rules)
+}
+
+/// One line of `/permissions`: the rules one pattern or one answer created.
+#[derive(Debug, Clone)]
+pub struct RuleGroup {
+    pub label: String,
+    pub tools: Vec<String>,
+    pub ids: Vec<String>,
+    pub deny: bool,
+    pub session: bool,
+    pub config: bool,
+}
+
+/// The rules of this session grouped as they were created, numbered as
+/// `/permissions revoke` takes them.
+pub async fn groups(cfg: &RuntimeConfig) -> Result<Vec<RuleGroup>> {
+    let mut groups: Vec<(String, RuleGroup)> = Vec::new();
+    for rule in listed(cfg).await? {
+        // Rules created together share an id prefix (`rule-<time>-<n>`).
+        let key = match rule.id.rsplit_once('-') {
+            Some((prefix, index)) if index.chars().all(|c| c.is_ascii_digit()) => {
+                prefix.to_string()
+            }
+            _ => rule.id.clone(),
+        };
+        let position = groups.iter().position(|(existing, _)| *existing == key);
+        let group = match position {
+            Some(position) => &mut groups[position].1,
+            None => {
+                groups.push((
+                    key,
+                    RuleGroup {
+                        label: rule.label.clone(),
+                        tools: Vec::new(),
+                        ids: Vec::new(),
+                        deny: matches!(rule.decision, StandingDecision::Deny { .. }),
+                        session: rule.scope.session_id().is_some(),
+                        config: rule.id.starts_with(CONFIG_RULE_PREFIX),
+                    },
+                ));
+                &mut groups.last_mut().expect("just pushed").1
+            }
+        };
+        group.tools.push(rule.tool.clone());
+        group.ids.push(rule.id.clone());
+    }
+    Ok(groups.into_iter().map(|(_, group)| group).collect())
+}
+
+/// `/permissions`: every rule that applies to this session.
+pub async fn list_text(cfg: &RuntimeConfig) -> Result<String> {
+    let groups = groups(cfg).await?;
+    if groups.is_empty() {
+        return Ok(
+            "No standing approvals. Answer `a` on an approval card, or run \
+             `/permissions allow PATTERN`."
+                .to_string(),
+        );
+    }
+    let mut out = String::from("Standing approvals (`/permissions revoke N` removes one):\n");
+    for (number, group) in groups.iter().enumerate() {
+        let decision = if group.deny { "deny" } else { "allow" };
+        let span = if group.config {
+            "configuration"
+        } else if group.session {
+            "this session"
+        } else {
+            "every session"
+        };
+        out.push_str(&format!(
+            "  {}. {decision} {} ({}; {span})\n",
+            number + 1,
+            group.label,
+            group.tools.join(", ")
+        ));
+    }
+    Ok(out.trim_end().to_string())
+}
+
+/// `/permissions revoke N`: removes the rules of line `N`.
+///
+/// # Errors
+///
+/// Returns an error for an unknown line or one from the configuration.
+pub async fn revoke(cfg: &RuntimeConfig, which: &str) -> Result<String> {
+    let groups = groups(cfg).await?;
+    let which = which.trim();
+    let group = which
+        .parse::<usize>()
+        .ok()
+        .and_then(|number| number.checked_sub(1))
+        .and_then(|index| groups.get(index))
+        .ok_or_else(|| anyhow!("no standing approval '{which}'; `/permissions` lists them"))?;
+    if group.config {
+        return Err(anyhow!(
+            "`{}` comes from permission_rules.always_allow in your configuration; remove it there",
+            group.label
+        ));
+    }
+    let store = ZavoraRuleStore::for_config(cfg);
+    for id in &group.ids {
+        store
+            .revoke(&cfg.app_name, id)
+            .await
+            .map_err(|error| anyhow!("{error}"))?;
+    }
+    Ok(format!("Revoked `{}`.", group.label))
+}
+
+/// Runs a `/permissions` command line: `list`, `allow PATTERN`, `deny
+/// PATTERN`, `revoke N`.
+pub async fn command(cfg: &RuntimeConfig, argument: &str) -> String {
+    let argument = argument.trim();
+    let (verb, rest) = argument
+        .split_once(char::is_whitespace)
+        .map_or((argument, ""), |(verb, rest)| (verb, rest.trim()));
+    let result = match (verb, rest.is_empty()) {
+        ("" | "list", _) => list_text(cfg).await,
+        ("allow", false) => grant_pattern(cfg, rest, RuleLifetime::User, false).await,
+        // `/allow PATTERN`: this session only, as before the governed core.
+        ("allow-session", false) => grant_pattern(cfg, rest, RuleLifetime::Session, false).await,
+        ("deny", false) => grant_pattern(cfg, rest, RuleLifetime::Session, true).await,
+        ("revoke", false) => revoke(cfg, rest).await,
+        _ => Err(anyhow!(
+            "Usage: /permissions [list] | allow PATTERN | deny PATTERN | revoke N"
+        )),
+    };
+    result.unwrap_or_else(|error| error.to_string())
+}

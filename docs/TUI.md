@@ -151,7 +151,10 @@ four modes, enforced by the harness's mode table ([`MODES.md`](MODES.md)):
 | READ-ONLY (blue) | `read_only`: reads only | `/mode read-only` |
 
 `Shift+Tab` cycles BUILD, PLAN, AUTO. The Workspace opens in the session's last
-mode, else the profile's. When you approve a plan (`exit_plan_mode`), the header
+mode, else the profile's. With the governed core the approval card also offers
+`A` (remember the offered rule) and `E` (edit the arguments in the composer;
+`Enter` runs the edited call, `Esc` returns), and an `exit_plan_mode` card shows
+the whole plan ([`MODES.md`](MODES.md#the-approval-card)). When you approve a plan (`exit_plan_mode`), the header
 switches to BUILD and a line says so. PLAN refuses shell commands while the
 shell runs on the host.
 

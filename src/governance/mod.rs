@@ -25,6 +25,10 @@ pub use mode::WorkMode;
 /// `governed-core`, off by default).
 pub const GOVERNED_CORE: bool = cfg!(feature = "governed-core");
 
+/// What `/permissions` answers in a build without the governed core.
+pub const PERMISSIONS_NEED_GOVERNED_CORE: &str = "Standing approvals need the governed core (a \
+     build with `--features governed-core`); use `/allow` and `/deny` for session rules.";
+
 use std::sync::{Arc, LazyLock};
 
 use adk_rust::{GovernanceControl, RunConfig, ToolPolicy};

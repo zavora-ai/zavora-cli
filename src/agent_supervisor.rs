@@ -793,6 +793,12 @@ pub async fn launch_worker(
             format!("{:?}", options.cfg.worker_provider).to_ascii_lowercase(),
         )
         .env("ZAVORA_WORKER_MODEL", &options.cfg.worker_model);
+    // The worker continues this session's work in its current mode.
+    #[cfg(feature = "governed-core")]
+    command.env(
+        "ZAVORA_MODE",
+        crate::governed::session_mode(options.cfg).await.as_str(),
+    );
     if !explicit_config && trusted {
         command.env(crate::config::PROJECT_CONFIG_ENV, &config_path);
     }

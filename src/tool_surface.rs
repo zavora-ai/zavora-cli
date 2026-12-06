@@ -350,6 +350,13 @@ pub(crate) fn effective_permission_rules(cfg: &RuntimeConfig) -> PermissionRules
         }
     }
 
+    // With the governed core, `always` asks before every call, reads included.
+    if crate::governance::GOVERNED_CORE
+        && cfg.tool_confirmation_mode == crate::cli::ToolConfirmationMode::Always
+    {
+        always_ask.push(ToolPattern("*".to_string()));
+    }
+
     PermissionRules {
         always_allow,
         always_deny,

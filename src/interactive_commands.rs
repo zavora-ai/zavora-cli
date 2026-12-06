@@ -55,6 +55,7 @@ pub(crate) enum InteractiveCommandKind {
     Agent,
     Freeze,
     Unfreeze,
+    Permissions,
     Trust,
     Memory,
     Time,
@@ -182,7 +183,7 @@ define_interactive_commands! {
     shared(Help, "help", [], "/help", "Show the command reference", "Workspace", "");
     shared(Status, "status", [], "/status", "Show the active runtime and session", "Workspace", "");
     tui_only(Clear, "clear", [], "/clear", "Clear the visible conversation", "Workspace", "");
-    tui_only(Mode, "mode", [], "/mode <build|plan|auto|read-only>", "Switch mode (auto and read-only need the governed core)", "Workspace", "");
+    shared(Mode, "mode", [], "/mode <build|plan|auto|read-only>", "Switch mode (auto and read-only need the governed core)", "Workspace", "");
     shared(Tools, "tools", [], "/tools", "Inspect connected tools and approval policy", "Runtime", "");
     tui_only(Shell, "shell", [], "/shell", "Toggle direct shell mode (`!command` also works)", "Workspace", "");
     shared(Capabilities, "capabilities", [], "/capabilities", "Browse work capability packs", "Runtime", "");
@@ -228,6 +229,7 @@ define_interactive_commands! {
     shared(Agent, "agent", [], "/agent", "Enable trusted agent mode after confirmation (governed core: /mode auto)", "Safety", "");
     shared(Freeze, "freeze", [], "/freeze [reason]", "Kill switch: stop every tool and model call in this process", "Safety", "");
     shared(Unfreeze, "unfreeze", [], "/unfreeze", "Lift the kill switch", "Safety", "");
+    shared(Permissions, "permissions", [], "/permissions [list|allow P|deny P|revoke N]", "List, grant and revoke standing approvals (governed core)", "Safety", "");
     shared(Trust, "trust", [], "/trust [grant|revoke]", "Show this folder's trust and what its project configuration would activate", "Safety", "");
     shared(Memory, "memory", [], "/memory <recall|remember|forget> <text>", "Use the durable memory service", "Utilities", "");
     shared(Time, "time", [], "/time [relative expression]", "Show or resolve date and time", "Utilities", "");

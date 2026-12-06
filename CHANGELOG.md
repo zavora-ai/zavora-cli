@@ -24,6 +24,15 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
   `allow_tools`/`deny_tools` and hook matchers accept the harness tool names and
   are enforced on both names; a rule on writes or edits also covers
   `apply_patch`.
+- Standing approvals (governed core): `always_allow` from your configuration
+  becomes read-only standing rules, ahead of rules you grant with `A`, `T`,
+  `/allow` or `/permissions allow`, kept in `~/.zavora/rules/`. `/permissions`
+  lists, grants, denies and revokes them. One prompter answers held calls on
+  every surface; the approval card adds `A` (remember) and `E` (edit the
+  arguments), and `exit_plan_mode` shows the whole plan. `/mode` works in the
+  classic chat; delegated tasks, subagents and durable workers start in the
+  session's mode; `tool_confirmation_mode = "always"` asks before every call;
+  old tool names in configuration print a deprecation note.
 - `.adk/harness.toml` is listed and fingerprinted by folder trust; with the
   governed core its `mode` applies only when stricter and its hooks run only in
   a trusted folder. A project profile's `mode` applies only when stricter.
