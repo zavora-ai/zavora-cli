@@ -1774,32 +1774,19 @@ async fn run_rag_ingest(path: &str) -> Result<()> {
             if entry.file_type().is_some_and(|ft| ft.is_file())
                 && let Ok(text) = std::fs::read_to_string(entry.path())
             {
-                let doc = adk_rag::Document {
-                    id: entry.path().to_string_lossy().to_string(),
+                zavora_cli::tools::rag::ingest_document(
+                    &pipeline,
+                    &entry.path().to_string_lossy(),
                     text,
-                    metadata: Default::default(),
-                    source_uri: Some(entry.path().to_string_lossy().to_string()),
-                };
-                pipeline
-                    .ingest("default", &doc)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                )
+                .await?;
                 count += 1;
             }
         }
         println!("Ingested {} files from {}", count, path);
     } else {
         let text = std::fs::read_to_string(p).context("failed to read file")?;
-        let doc = adk_rag::Document {
-            id: path.to_string(),
-            text,
-            metadata: Default::default(),
-            source_uri: Some(path.to_string()),
-        };
-        pipeline
-            .ingest("default", &doc)
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        zavora_cli::tools::rag::ingest_document(&pipeline, path, text).await?;
         println!("Ingested {}", path);
     }
     Ok(())

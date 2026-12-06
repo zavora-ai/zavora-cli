@@ -65,3 +65,55 @@ pub fn build_rag_pipeline() -> anyhow::Result<adk_rag::RagPipeline> {
         .build()
         .map_err(|e| anyhow::anyhow!("{e}"))
 }
+
+/// Ingests `text` as the document `id` into the collection [`RagTool`](adk_rag::RagTool)
+/// searches, in the single-tenant scope it searches by default.
+///
+/// # Errors
+///
+/// Returns an error when chunking, embedding, or storage fails.
+pub async fn ingest_document(
+    pipeline: &adk_rag::RagPipeline,
+    id: &str,
+    text: String,
+) -> anyhow::Result<()> {
+    // Vector stores refuse an upsert into a collection that does not exist yet;
+    // creating it is idempotent.
+    pipeline
+        .create_collection(COLLECTION)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let document = adk_rag::Document::new(id, text).with_source_uri(id);
+    pipeline
+        .scoped(adk_rag::Scope::single_tenant())
+        .ingest(COLLECTION, &document)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ingested_documents_are_found_in_the_scope_the_tool_searches() {
+        let pipeline = build_rag_pipeline().expect("pipeline should build");
+        ingest_document(
+            &pipeline,
+            "notes/routing.md",
+            "Zavora routes tools on the user's request.".to_string(),
+        )
+        .await
+        .expect("document should ingest");
+
+        let results = pipeline
+            .scoped(adk_rag::Scope::single_tenant())
+            .query(COLLECTION, "routes tools request")
+            .await
+            .expect("query should run");
+        let top = &results.first().expect("one result").chunk;
+        assert_eq!(top.document_id, "notes/routing.md");
+        assert_eq!(top.source_uri.as_deref(), Some("notes/routing.md"));
+    }
+}
