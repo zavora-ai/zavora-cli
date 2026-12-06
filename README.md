@@ -206,6 +206,23 @@ zavora-cli --trust ask "Review the diff"   # trust it for one run (CI); or ZAVOR
 
 See [`docs/FOLDER_TRUST.md`](docs/FOLDER_TRUST.md).
 
+## Search your project's files
+
+`rag ingest` builds a local index of the files you name; the agent searches it
+with `rag_search` and gets passages with their path and line range. The index is
+a SQLite file under `.zavora/rag/`, and a second ingest re-reads only what
+changed.
+
+```bash
+zavora-cli rag ingest docs src
+zavora-cli rag search "how are releases tagged"
+```
+
+The default `lexical` embedder needs no key and sends nothing anywhere. A build
+with `--features rag-local` adds a local sentence model; `--rag-embedder openai`
+or `gemini` send the indexed text to that provider. See
+[`docs/RAG.md`](docs/RAG.md).
+
 ## Everyday commands
 
 ```bash
@@ -224,6 +241,7 @@ zavora-cli plugins doctor --json
 zavora-cli sessions list
 zavora-cli mcp catalog office
 zavora-cli mcp add docx-mcp
+zavora-cli rag ingest docs
 zavora-cli doctor
 ```
 
@@ -325,10 +343,10 @@ The exact instruction discovery and precedence contract is documented in [`docs/
 
 ## Tools and operating controls
 
-The standard runtime includes workspace-aware file reading and editing, glob and ripgrep search, shell execution, GitHub operations, todos, time, memory, release planning, and tool discovery. Every turn declares the whole tool surface to the model; when it grows past 15 tools, `tool_search` helps the model find the right one. Optional features add web fetching, LSP, browser automation, sandboxed code execution, and RAG.
+The standard runtime includes workspace-aware file reading and editing, glob and ripgrep search, shell execution, GitHub operations, todos, time, memory, release planning, tool discovery, and `rag_search` once a [RAG index](docs/RAG.md) exists. Every turn declares the whole tool surface to the model; when it grows past 15 tools, `tool_search` helps the model find the right one. Optional features add web fetching, LSP, browser automation, sandboxed code execution, and the local RAG embedder.
 
 ```bash
-cargo install zavora-cli --features "web-fetch,lsp,oauth,browser,sandbox,rag"
+cargo install zavora-cli --features "web-fetch,lsp,oauth,browser,sandbox,rag-local"
 ```
 
 MCP works in both directions:

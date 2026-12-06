@@ -126,6 +126,8 @@ fn test_cli(config_path: &str, profile: &str) -> Cli {
         retrieval_max_chunks: None,
         retrieval_max_chars: None,
         retrieval_min_score: None,
+        rag_store: None,
+        rag_embedder: None,
         tool_confirmation_mode: None,
         mode: None,
         require_confirm_tool: Vec::new(),

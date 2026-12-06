@@ -69,6 +69,8 @@ pub fn categorize_error(err: &anyhow::Error) -> ErrorCategory {
         || msg.contains("not valid utf-8")
         || msg.contains("prompt exceeds maximum length")
         || msg.contains("profile")
+        || msg.contains("rag index")
+        || msg.contains("embedder")
     {
         return ErrorCategory::Input;
     }

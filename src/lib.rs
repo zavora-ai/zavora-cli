@@ -38,6 +38,8 @@ pub mod plugins;
 pub mod profiles;
 pub mod prompt_surface;
 pub mod provider;
+#[cfg(feature = "rag")]
+pub mod rag;
 pub mod ralph;
 pub mod retrieval;
 pub mod runner;

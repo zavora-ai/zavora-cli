@@ -50,12 +50,33 @@ pub enum SessionBackend {
     Sqlite,
 }
 
+/// Automatic prompt retrieval from one document. Deprecated: `zavora-cli rag
+/// ingest` and the agent's `rag_search` tool replace it (docs/RAG.md).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RetrievalBackend {
     Disabled,
     Local,
     Semantic,
+}
+
+/// The embedder that turns text into vectors for the RAG index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RagEmbedder {
+    /// The index's own embedder when it is local; for a new index, `local` when
+    /// this build has it, else `lexical`.
+    Auto,
+    /// Keyword vectors computed in process: no network, no model, no key.
+    Lexical,
+    /// The `BAAI/bge-small-en-v1.5` sentence model run in process (cargo feature
+    /// `rag-local`); downloaded once, then offline.
+    Local,
+    /// OpenAI `text-embedding-3-small` (`OPENAI_API_KEY`); text is sent to OpenAI.
+    Openai,
+    /// Gemini `gemini-embedding-2` at 768 dimensions (`GOOGLE_API_KEY`); text is
+    /// sent to Google.
+    Gemini,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Deserialize, Serialize)]
@@ -545,14 +566,38 @@ pub enum InstructionCommands {
     },
 }
 
-#[cfg(feature = "rag")]
 #[derive(Debug, Subcommand)]
 pub enum RagCommands {
-    #[command(about = "Ingest documents into the RAG vector store")]
+    #[command(
+        about = "Add or update files and directories in the project's RAG index (no path: the ones ingested before)"
+    )]
     Ingest {
-        #[arg(help = "Path to file or directory to ingest")]
-        path: String,
+        /// Files or directories. Directories honour .gitignore and skip hidden,
+        /// binary, secret, lock and files over 1 MiB. Unchanged files are skipped;
+        /// files removed under a directory are dropped from the index.
+        paths: Vec<PathBuf>,
     },
+    #[command(about = "Show the index: location, embedder, files, chunks, and files changed since")]
+    Status {
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    #[command(about = "List the indexed files")]
+    List {
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    #[command(about = "Search the index the way the agent's rag_search tool does")]
+    Search {
+        query: String,
+        /// Most passages to show.
+        #[arg(long, default_value_t = 5)]
+        top_k: usize,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    #[command(about = "Delete the index (the files themselves are untouched)")]
+    Clear,
 }
 
 #[derive(Debug, Subcommand)]
@@ -614,6 +659,8 @@ const CLI_EXAMPLES: &str = "Examples:\n\
   zavora-cli teams topology frontier-delivery --json\n\
   zavora-cli teams run frontier-delivery \"Implement and independently verify the change\"\n\
   zavora-cli instructions show --json\n\
+  zavora-cli rag ingest docs src\n\
+  zavora-cli rag search \"where are backups stored\"\n\
   zavora-cli skills search device\n\
   zavora-cli skills install device-fleet-management\n\
   zavora-cli plugins validate ./my-plugin\n\
@@ -757,25 +804,37 @@ pub struct Cli {
     #[arg(long, env = "ZAVORA_SHOW_SENSITIVE_CONFIG", default_value_t = false)]
     pub show_sensitive_config: bool,
 
-    /// Retrieval for prompt context: `disabled` (default), `local` or `semantic`.
+    /// Deprecated: use `zavora-cli rag ingest` and the agent's rag_search tool.
+    /// Automatic prompt retrieval: `disabled` (default), `local` or `semantic`.
     #[arg(long, env = "ZAVORA_RETRIEVAL_BACKEND", value_enum)]
     pub retrieval_backend: Option<RetrievalBackend>,
 
-    /// Document file or directory retrieval reads.
+    /// Deprecated with --retrieval-backend. Document file retrieval reads.
     #[arg(long, env = "ZAVORA_RETRIEVAL_DOC_PATH")]
     pub retrieval_doc_path: Option<String>,
 
-    /// Most retrieved chunks added to a prompt (default 3).
+    /// Deprecated with --retrieval-backend. Most chunks added to a prompt (default 3).
     #[arg(long, env = "ZAVORA_RETRIEVAL_MAX_CHUNKS")]
     pub retrieval_max_chunks: Option<usize>,
 
-    /// Most retrieved characters added to a prompt (default 4000, minimum 256).
+    /// Deprecated with --retrieval-backend. Most characters added (default 4000).
     #[arg(long, env = "ZAVORA_RETRIEVAL_MAX_CHARS")]
     pub retrieval_max_chars: Option<usize>,
 
-    /// Lowest retrieval score a chunk needs (default 1).
+    /// Deprecated with --retrieval-backend. Lowest score a chunk needs (default 1).
     #[arg(long, env = "ZAVORA_RETRIEVAL_MIN_SCORE")]
     pub retrieval_min_score: Option<usize>,
+
+    /// Where the RAG index lives: `project` (default, `.zavora/rag/` at the
+    /// project root), `user` (`~/.zavora/rag/<project>/`), or a directory.
+    #[arg(long, env = "ZAVORA_RAG_STORE")]
+    pub rag_store: Option<String>,
+
+    /// Embedder for the RAG index: `auto` (default), `lexical`, `local`,
+    /// `openai`, or `gemini`. `openai` and `gemini` send indexed text and
+    /// queries to that provider.
+    #[arg(long, env = "ZAVORA_RAG_EMBEDDER", value_enum)]
+    pub rag_embedder: Option<RagEmbedder>,
 
     /// When tools ask before running: `mcp-only` (default) and `always` ask for
     /// every tool that changes anything; `never` lets local file and shell tools run
@@ -948,8 +1007,7 @@ pub enum Commands {
         #[command(subcommand)]
         command: InstructionCommands,
     },
-    #[cfg(feature = "rag")]
-    #[command(about = "RAG document ingestion and retrieval")]
+    #[command(about = "Index project files for retrieval; the agent searches them with rag_search")]
     Rag {
         #[command(subcommand)]
         command: RagCommands,
@@ -1108,9 +1166,12 @@ pub fn command_label(command: &Commands) -> String {
             InstructionCommands::List { .. } => "instructions.list".to_string(),
             InstructionCommands::Show { .. } => "instructions.show".to_string(),
         },
-        #[cfg(feature = "rag")]
         Commands::Rag { command } => match command {
             RagCommands::Ingest { .. } => "rag.ingest".to_string(),
+            RagCommands::Status { .. } => "rag.status".to_string(),
+            RagCommands::List { .. } => "rag.list".to_string(),
+            RagCommands::Search { .. } => "rag.search".to_string(),
+            RagCommands::Clear => "rag.clear".to_string(),
         },
         Commands::Eval { command } => match command {
             EvalCommands::Run { .. } => "eval.run".to_string(),

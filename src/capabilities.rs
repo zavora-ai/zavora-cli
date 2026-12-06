@@ -762,6 +762,7 @@ pub const ALWAYS_AVAILABLE_TOOLS: &[&str] = &[
     "capability_status",
     "tool_search",
     "plan_work",
+    "rag_search",
 ];
 
 /// The tools a fixed-category specialist receives: every always-available

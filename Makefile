@@ -18,7 +18,7 @@ check:
 	cargo check --all-targets
 
 feature-matrix:
-	cargo check --all-targets --features "web-fetch,lsp,oauth,browser,sandbox,rag,semantic-search,checkpoints"
+	cargo check --all-targets --features "web-fetch,lsp,oauth,browser,sandbox,rag,rag-local,semantic-search,checkpoints"
 
 lint:
 	cargo clippy --all-targets -- -D warnings

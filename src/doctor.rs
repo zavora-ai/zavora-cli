@@ -54,16 +54,29 @@ pub async fn run_doctor(cfg: &RuntimeConfig) -> Result<()> {
         cfg.model.as_deref().unwrap_or("<provider-default>"),
         cfg.agent_resource_paths.len()
     );
-    println!(
-        "Retrieval: backend={:?}, doc_path={}, max_chunks={}, max_chars={}, min_score={}",
-        cfg.retrieval_backend,
-        cfg.retrieval_doc_path
-            .as_deref()
-            .unwrap_or("<not configured>"),
-        cfg.retrieval_max_chunks,
-        cfg.retrieval_max_chars,
-        cfg.retrieval_min_score
-    );
+    #[cfg(feature = "rag")]
+    {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let settings = crate::rag::RagSettings::from_config(cfg, &cwd);
+        println!(
+            "RAG index: {}",
+            crate::rag::commands::summary(&settings).await
+        );
+    }
+    #[cfg(not(feature = "rag"))]
+    println!("RAG index: not in this build (cargo feature `rag`)");
+    if cfg.retrieval_backend != crate::cli::RetrievalBackend::Disabled {
+        println!(
+            "Retrieval (deprecated, use `zavora-cli rag ingest`): backend={:?}, doc_path={}, max_chunks={}, max_chars={}, min_score={}",
+            cfg.retrieval_backend,
+            cfg.retrieval_doc_path
+                .as_deref()
+                .unwrap_or("<not configured>"),
+            cfg.retrieval_max_chunks,
+            cfg.retrieval_max_chars,
+            cfg.retrieval_min_score
+        );
+    }
     println!(
         "Tool confirmation: mode={:?}, required_tools={}, approved_tools={}, timeout_secs={}, retry_attempts={}, retry_delay_ms={}",
         cfg.tool_confirmation_mode,
