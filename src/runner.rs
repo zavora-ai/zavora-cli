@@ -670,8 +670,9 @@ pub fn resolve_tool_confirmation_settings(
     cfg: &RuntimeConfig,
     runtime_tools: &ResolvedRuntimeTools,
 ) -> ToolConfirmationSettings {
-    // Confirmation is now handled by ConfirmingTool wrappers applied in
-    // resolve_runtime_tools(). The ADK-level policy is always Never.
+    // Agent-level confirmation stays `Never`. Profile deny and ask rules are a
+    // `ToolPolicy` on the run config, decided by the governed tool path before
+    // the ConfirmingTool wrappers applied in resolve_runtime_tools() run.
     let available_tool_names = runtime_tools
         .tools()
         .iter()
@@ -692,6 +693,13 @@ pub fn resolve_tool_confirmation_settings(
             .tool_confirmation_decisions
             .insert(tool_name.clone(), ToolConfirmationDecision::Approve);
     }
+
+    let policy = runtime_tools.permission_policy();
+    let handler = Arc::new(crate::governance::approvals::ApprovalHandler::new(
+        policy.clone(),
+        &cfg.approve_tool,
+    ));
+    let run_config = crate::governance::run_config_layer(run_config, policy, handler);
 
     ToolConfirmationSettings {
         policy: ToolConfirmationPolicy::Never,

@@ -290,6 +290,15 @@ pub async fn run_prompt(
     while let Some(event_result) = stream.next().await {
         let event = match event_result {
             Ok(e) => e,
+            // The kill switch ends the run; report it rather than an empty answer.
+            Err(e)
+                if e.code == adk_rust::GOVERNANCE_FROZEN_CODE
+                    || e.code == adk_rust::GOVERNANCE_STALE_CODE =>
+            {
+                anyhow::bail!(
+                    "run stopped by the kill switch; no tool or model call runs while frozen: {e}"
+                );
+            }
             Err(e) => {
                 tracing::warn!("Runner event error: {e:#}");
                 continue;

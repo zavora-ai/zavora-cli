@@ -71,6 +71,8 @@ pub enum ChatCommand {
     Ralph(String),
     Allow(String),
     Deny(String),
+    Freeze(String),
+    Unfreeze,
     Undo,
 }
 
@@ -151,6 +153,8 @@ pub fn parse_chat_command(input: &str) -> ParsedChatCommand {
         Kind::Ralph => ParsedChatCommand::Command(ChatCommand::Ralph(arg.to_string())),
         Kind::Allow => required_argument(spec, arg, |value| ChatCommand::Allow(value.to_string())),
         Kind::Deny => required_argument(spec, arg, |value| ChatCommand::Deny(value.to_string())),
+        Kind::Freeze => ParsedChatCommand::Command(ChatCommand::Freeze(arg.to_string())),
+        Kind::Unfreeze => ParsedChatCommand::Command(ChatCommand::Unfreeze),
         Kind::Undo => ParsedChatCommand::Command(ChatCommand::Undo),
         Kind::Provider => {
             required_argument(spec, arg, |value| ChatCommand::Provider(value.to_string()))
@@ -701,6 +705,10 @@ pub async fn dispatch_chat_command(
                 cfg.planner_provider, cfg.planner_model, cfg.planner_call_budget
             );
             println!("  {DIM}Session:{RESET}  {}{RESET}", cfg.session_id);
+            println!(
+                "  {DIM}Kill switch:{RESET} {}",
+                crate::governance::status_line()
+            );
             println!();
             Ok(ChatCommandAction::Continue)
         }
@@ -1526,6 +1534,16 @@ pub async fn dispatch_chat_command(
         ChatCommand::Deny(pattern) => {
             crate::tools::confirming::deny_tool(&pattern);
             println!("Session rule added: always deny '{pattern}'");
+            Ok(ChatCommandAction::Continue)
+        }
+        ChatCommand::Freeze(reason) => {
+            crate::governance::freeze(&reason);
+            println!("{}", crate::governance::freeze_notice());
+            Ok(ChatCommandAction::Continue)
+        }
+        ChatCommand::Unfreeze => {
+            crate::governance::unfreeze();
+            println!("Kill switch lifted; tools and models run again.");
             Ok(ChatCommandAction::Continue)
         }
         ChatCommand::Undo => {

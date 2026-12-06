@@ -9,13 +9,18 @@ use std::time::{Duration, Instant};
 /// gets as far as a model request fails fast and never leaves the machine.
 fn zavora(args: &[&str]) -> Output {
     let workspace = tempfile::tempdir().expect("workspace");
+    zavora_in(workspace.path(), args)
+}
+
+/// [`zavora`] in a workspace the caller prepared.
+fn zavora_in(workspace: &std::path::Path, args: &[&str]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_zavora-cli"));
     command
         .args(args)
-        .current_dir(workspace.path())
+        .current_dir(workspace)
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("HOME", workspace.path())
+        .env("HOME", workspace)
         .env("ZAVORA_PROVIDER", "ollama")
         .env("OLLAMA_HOST", "http://127.0.0.1:9")
         .stdin(Stdio::null())
@@ -86,4 +91,35 @@ fn an_oversized_prompt_is_an_input_error() {
     assert_eq!(output.status.code(), Some(42), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("--max-prompt-chars"), "{stderr}");
+}
+
+/// Stage 2: a deny or ask pattern the governed tool path cannot enforce stops
+/// the command before it runs, as an input error naming the rule and the fix.
+#[test]
+fn an_unenforceable_permission_rule_is_refused_at_load() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    std::fs::create_dir_all(workspace.path().join(".zavora")).expect("config dir");
+    std::fs::write(
+        workspace.path().join(".zavora/config.toml"),
+        "[profiles.default.permission_rules]\nalways_deny = [\"fs_read:*.env\"]\n",
+    )
+    .expect("config");
+    let output = zavora_in(workspace.path(), &["ask", "--no-stdin", "hello"]);
+    assert_eq!(output.status.code(), Some(42), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("[INPUT]"), "{stderr}");
+    assert!(
+        stderr.contains("invalid permission rule 'fs_read:*.env' in permission_rules.always_deny"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("docs/PERMISSIONS.md"), "{stderr}");
+
+    // The same rule written as an exact path loads.
+    std::fs::write(
+        workspace.path().join(".zavora/config.toml"),
+        "[profiles.default.permission_rules]\nalways_deny = [\"fs_read:.env.local\"]\n",
+    )
+    .expect("config");
+    let output = zavora_in(workspace.path(), &["profiles", "show"]);
+    assert!(output.status.success(), "{output:?}");
 }

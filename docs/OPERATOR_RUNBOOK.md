@@ -57,7 +57,10 @@ zavora-cli server serve --host 127.0.0.1 --port 8787
 
 The server refuses tool calls that need approval instead of waiting for one;
 start it with `--approve-tool NAME` for the tools it should run. A non-loopback
-bind requires `ZAVORA_SERVER_AUTH_TOKEN`.
+bind requires `ZAVORA_SERVER_AUTH_TOKEN`. A profile whose `always_deny` or
+`always_ask` pattern has a `*` before the end of its content stops the server at
+start with exit code `42`; rewrite it as described in
+[`MIGRATION_GUIDE_v2.2.md`](MIGRATION_GUIDE_v2.2.md#permission-rule-patterns).
 
 Health checks:
 
@@ -124,7 +127,11 @@ make quality-gate
 
 ## Incident Response Baseline
 
-1. Stop release promotion or scale-down impacted workload.
+1. Stop release promotion or scale-down impacted workload. To stop agents
+   acting at once, use the kill switch: `/freeze REASON` in an interactive
+   session, or `POST /v1/admin/freeze` on a running server
+   ([`KILL_SWITCH.md`](KILL_SWITCH.md)); lift it with `/unfreeze` or
+   `POST /v1/admin/unfreeze` once the incident is contained.
 2. Collect logs (`telemetry/events.jsonl`) and failing command inputs.
 3. Run `make security-check` and `make perf-check` to classify regression type.
 4. If secrets are suspected: rotate credentials immediately and audit `.env` sources.

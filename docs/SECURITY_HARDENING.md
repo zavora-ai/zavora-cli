@@ -14,7 +14,9 @@ This document captures the GA hardening controls for secret handling, dependency
 
 - Tools that change files, run commands, or reach other systems ask before running; [`PERMISSIONS.md`](PERMISSIONS.md) gives the evaluation order.
 - Shell commands skip approval only when they are plain reads inside the workspace: allowlisted programs, no shell syntax, no option that writes or runs a program, and every path resolving inside the workspace. `awk`, `xxd`, `jq`, `sort -o`, `git config`, redirections, and reads outside the workspace all ask.
-- Profile `permission_rules.always_deny` refuses matching calls over every approval, including `--always-approve`.
+- Profile `permission_rules.always_deny` refuses matching calls over every approval, including `--always-approve`, and `always_ask` asks on every matching call. Both are decided by ADK-Rust's governed tool path (`authorize_tool_call`) before the tool starts; a pattern that path cannot express is refused when the configuration loads instead of being silently unenforced.
+- MCP tools keep their publisher (`mcp:<server>`) and declared effect through Zavora's renaming, so approvals and audit records bind to the server that published the tool.
+- The kill switch (`/freeze`, `POST /v1/admin/freeze`) stops every tool call and model call in the process; see [`KILL_SWITCH.md`](KILL_SWITCH.md).
 - PLAN mode refuses changes on the tool surface, not only in the prompt.
 - Headless commands, `server serve`, and `mcp serve` never wait for approval; an unapproved call is refused. Over `mcp serve`, approval comes only from the server's own flags and profile.
 - Model-supplied `approved` and `allow_dangerous` arguments are removed before any decision; the shell denylist (`rm -rf`, `mkfs`, `dd if=`, ...) has no override.

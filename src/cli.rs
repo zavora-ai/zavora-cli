@@ -609,7 +609,9 @@ const CLI_EXAMPLES: &str = "Examples:\n\
 Switching behavior:\n\
   - Use --agent <name> to select a named agent profile for this invocation.\n\
   - Use --worker-provider/--worker-model and --planner-provider/--planner-model per invocation.\n\
-  - In chat, use /help for command discovery and /capabilities, /mcps, /skills, /plugins, /agents, /teams, /inspect, /doctor.";
+  - In chat, use /help for command discovery and /capabilities, /mcps, /skills, /plugins, /agents, /teams, /inspect, /doctor.\n\
+  - In chat, /freeze [reason] stops every tool and model call in the process until /unfreeze;\n\
+    `server serve` offers POST /v1/admin/freeze and /v1/admin/unfreeze.";
 
 #[derive(Debug, Parser)]
 #[command(name = "zavora-cli")]
@@ -643,8 +645,9 @@ pub struct Cli {
     #[arg(long, global = true, conflicts_with = "stdin")]
     pub no_stdin: bool,
 
-    /// Approve every tool for this process, including MCP tools and tools connected
-    /// later. `permission_rules.always_deny` and PLAN mode still refuse calls.
+    /// Approve every tool for this process, including MCP tools, tools connected
+    /// later, and calls a `permission_rules.always_ask` rule holds.
+    /// `permission_rules.always_deny`, PLAN mode and the kill switch still refuse calls.
     #[arg(long, global = true, alias = "yolo")]
     pub always_approve: bool,
 
@@ -739,12 +742,15 @@ pub struct Cli {
     #[arg(long, env = "ZAVORA_TOOL_CONFIRMATION_MODE", value_enum)]
     pub tool_confirmation_mode: Option<ToolConfirmationMode>,
 
-    /// Tool name pattern that always asks. May be repeated.
+    /// Tool pattern that asks before every matching call, like
+    /// `permission_rules.always_ask` (`execute_bash:git push*`). Content may end in
+    /// one `*`; a `*` elsewhere in it is refused. May be repeated.
     #[arg(long, env = "ZAVORA_REQUIRE_CONFIRM_TOOL")]
     pub require_confirm_tool: Vec<String>,
 
     /// Tool name pattern that runs without asking, for example `fs_write` or
-    /// `mcp:server:tool`. May be repeated.
+    /// `mcp:server:tool`; also answers an `always_ask` rule for it in runs with
+    /// nobody to ask. Deny rules still win. May be repeated.
     #[arg(long, env = "ZAVORA_APPROVE_TOOL")]
     pub approve_tool: Vec<String>,
 

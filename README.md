@@ -319,7 +319,8 @@ Stdio tool discovery prefers the MCP `2026-07-28` `server/discover` lifecycle, f
 Write, shell, GitHub, and externally supplied MCP tools pass through confirmation and permission policy:
 
 - Shell commands run without asking only when they are plain reads inside the workspace — allowlisted programs, no shell syntax, no option that writes or runs a program, and no path outside the workspace. Everything else asks.
-- `permission_rules.always_deny` in the profile refuses matching calls whatever else is approved, including `--always-approve`.
+- `permission_rules.always_deny` in the profile refuses matching calls whatever else is approved, including `--always-approve`; `always_ask` asks on every matching call. Both are enforced by ADK-Rust's governed tool path (`authorize_tool_call`) before the tool runs, and a pattern it cannot enforce stops the configuration from loading.
+- The kill switch stops every tool call and model call in the process: `/freeze` in the Workspace or classic chat, or `POST /v1/admin/freeze` on the server ([`docs/KILL_SWITCH.md`](docs/KILL_SWITCH.md)).
 - PLAN mode in the Workspace refuses writes, edits, and mutating shell commands until you switch back to BUILD.
 - Headless commands, `server serve`, and `mcp serve` never wait for an approval; unapproved calls are refused with an error naming `--approve-tool`.
 

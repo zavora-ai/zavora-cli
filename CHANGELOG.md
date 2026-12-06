@@ -8,6 +8,24 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
 
 ### Security
 
+- Profile `permission_rules.always_deny` and `always_ask` (and
+  `require_confirm_tool`) are enforced by ADK-Rust's governed tool path
+  (`adk_core::authorize_tool_call`) before a tool runs, for the worker,
+  specialists, subagents, teams, Ralph, `server serve` and `mcp serve`. This
+  replaces Zavora's own deny check inside the approval wrapper. A denied call is
+  answered `denied by policy: denied by permission rule '...'`.
+- `always_ask` rules are matched on every call, including their `tool:content`
+  form, and win over `always_allow` and session trust; `--approve-tool` and
+  `--always-approve` answer them, and runs with nobody to ask refuse them.
+- MCP tools keep their publisher (`mcp:<server>`), declared effect, annotations,
+  timeout and delegation marker through Zavora's renaming and approval wrapper.
+  Before, an aliased MCP tool reported itself as a built-in, so approvals and
+  audit records could not bind to the server that published it.
+- Kill switch: `/freeze [reason]` and `/unfreeze` in the Workspace and classic
+  chat, and `POST /v1/admin/freeze` / `POST /v1/admin/unfreeze` on
+  `server serve`, stop every tool call and model call in the process through
+  ADK-Rust's `GovernanceControl`. A frozen server answers `/v1/ask` with `503`.
+
 - Shell commands skip approval only when every part is a plain read inside the
   workspace. The previous name allowlist let `awk -f`, `awk 'BEGIN{system(...)}'`,
   `sort -o`, `uniq`/`xxd` output files, `git config`, `git branch`, and
@@ -53,6 +71,11 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
   (`0` removes it). An oversized prompt exits with code 42.
 - Every global flag has help text, and the shell denylist error no longer
   suggests an override the agent cannot use.
+- A deny or ask pattern whose content has a `*` before its end (for example
+  `fs_read:*.env`) is refused when the configuration loads, with exit code `42`
+  and an error naming the rule, instead of being matched by Zavora's own glob.
+  See `docs/MIGRATION_GUIDE_v2.2.md` for rewrites.
+- `scripts/check_docs.sh` honours `CARGO_TARGET_DIR`.
 
 ### Documentation
 
@@ -62,6 +85,9 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
 - Updated README, QUICKSTART, HEADLESS, TUI, SUBAGENTS, MCP, server, security,
   operator, teams, and capability-matrix documents for the behaviour above and
   for ADK-Rust 3.0 from crates.io.
+- Added `docs/KILL_SWITCH.md` and `docs/MIGRATION_GUIDE_v2.2.md` (permission
+  rule patterns, ask rules); `docs/PERMISSIONS.md` describes the governed tool
+  path and which patterns deny and ask rules accept.
 
 ## [2.1.0] — 2026-08-25
 

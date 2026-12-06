@@ -117,8 +117,11 @@ zavora-cli --approve-tool "mcp:docs:search" ask "Find the release date in the do
 MCP tools are approved by their `mcp:<server>:<tool>` name, the name the error
 prints. `--always-approve` (alias `--yolo`) approves every tool for the process,
 including MCP tools; it is intended only for an already isolated environment.
-Profile `permission_rules.always_deny` still refuses matching calls. See
-[`PERMISSIONS.md`](PERMISSIONS.md).
+Profile `permission_rules.always_deny` still refuses matching calls. A call an
+`always_ask` (or `require_confirm_tool`) rule holds is refused unless
+`--approve-tool` names it or `--always-approve` is set. A deny or ask pattern the
+governed tool path cannot enforce, such as `fs_read:*.env`, stops the command
+before it runs, with exit code `42`. See [`PERMISSIONS.md`](PERMISSIONS.md).
 
 ## Logging
 

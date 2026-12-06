@@ -538,36 +538,25 @@ impl BuiltTeam {
     }
 }
 
-#[derive(Debug)]
-struct TeamConfirmationHandler;
-
-#[async_trait::async_trait]
-impl adk_rust::ToolConfirmationHandler for TeamConfirmationHandler {
-    async fn decide(
-        &self,
-        request: &adk_rust::ToolConfirmationRequest,
-    ) -> adk_rust::Result<adk_rust::ToolConfirmationDecision> {
-        let detail = format!(
-            "Governed team relationship `{}` with arguments {}",
-            request.tool_name, request.args
-        );
-        let decision =
-            crate::tools::confirming::confirm_runtime_action("team", &request.tool_name, &detail)
-                .await;
-        Ok(match decision {
-            crate::tools::confirming::ApprovalDecision::AllowOnce
-            | crate::tools::confirming::ApprovalDecision::TrustSession => {
-                adk_rust::ToolConfirmationDecision::Approve
-            }
-            crate::tools::confirming::ApprovalDecision::Deny => {
-                adk_rust::ToolConfirmationDecision::Deny
-            }
-        })
-    }
-}
-
+/// Make sure a team run has someone to answer governed relationship calls.
+///
+/// Run configs from `resolve_tool_confirmation_settings` already carry the
+/// governance approval handler, which answers team relationships through the
+/// same Workspace card, classic prompt and headless refusal as before, and
+/// permission-rule asks besides; it is kept. A bare config gets one with no
+/// permission rules.
 pub fn with_team_confirmation_handler(mut run_config: RunConfig) -> RunConfig {
-    run_config.tool_confirmation_handler = Some(Arc::new(TeamConfirmationHandler));
+    if run_config.tool_confirmation_handler.is_none() {
+        let policy = Arc::new(
+            crate::governance::rules::PermissionPolicy::from_rules(
+                &crate::tool_policy::PermissionRules::default(),
+            )
+            .expect("empty rules translate"),
+        );
+        run_config.tool_confirmation_handler = Some(Arc::new(
+            crate::governance::approvals::ApprovalHandler::new(policy, &[]),
+        ));
+    }
     run_config
 }
 

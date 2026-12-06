@@ -39,7 +39,7 @@ Add validation to the user registration endpoint and run the relevant tests.
 Plan the database migration first, then wait for my approval.
 ```
 
-Zavora streams Markdown and tool activity as it works. File writes, shell commands, GitHub changes, and external MCP tools ask before they run; plain reads inside the workspace do not. `Shift+Tab` switches to PLAN, which refuses changes until you switch back. [`docs/PERMISSIONS.md`](docs/PERMISSIONS.md) explains approvals, and `Esc` cancels a running turn.
+Zavora streams Markdown and tool activity as it works. File writes, shell commands, GitHub changes, and external MCP tools ask before they run; plain reads inside the workspace do not. `Shift+Tab` switches to PLAN, which refuses changes until you switch back. [`docs/PERMISSIONS.md`](docs/PERMISSIONS.md) explains approvals, `Esc` cancels a running turn, and `/freeze` stops every tool and model call until `/unfreeze` ([`docs/KILL_SWITCH.md`](docs/KILL_SWITCH.md)).
 
 ## 4. Control the two roles
 

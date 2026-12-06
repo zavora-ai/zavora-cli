@@ -70,7 +70,7 @@ zavora-cli --profile default mcp discover --server ops-tools
 
 1. Build the built-in tools (file, search, shell, GitHub, todo, time, memory, capability, and durable-agent tools).
 2. Discover tools from enabled MCP servers, applying `tool_allowlist` and then `tool_aliases`.
-3. Seal one tool surface: classify every tool, drop tools the agent's `deny_tools` or the profile's `always_deny` names, and wrap each tool in the approval policy.
+3. Seal one tool surface: classify every tool, drop tools the agent's `deny_tools` or the profile's `always_deny` names, wrap each tool in the approval policy, and translate the profile's deny and ask rules into the policy ADK-Rust's governed tool path enforces on every call.
 4. Declare the whole surface to the model on every turn, with `tool_search` when it holds more than 15 tools.
 
 Every model-running command (`ask`, `chat`, `workflow`, `release-plan`, agents, teams, Ralph, and `server serve`) uses this surface, and `chat` reconnects MCP servers between turns after a capability is enabled.
@@ -78,6 +78,7 @@ Every model-running command (`ask`, `chat`, `workflow`, `release-plan`, agents, 
 Tool confirmation behavior:
 - MCP tools are treated as network egress and ask before running in every confirmation mode.
 - An approval naming the tool (`--approve-tool mcp:ops-tools:search`, profile `approve_tool`, or `permission_rules.always_allow`) lets it run without asking; `--always-approve` approves every tool, including MCP tools.
+- Rules name MCP tools as `mcp:<server>:<tool>`, never by the provider alias (`mcp__ops-tools__search`) the model sees; the governed tool path maps the alias back before matching. A tool keeps its publisher (`mcp:<server>`), declared effect and MCP annotations through the alias, so an approval or audit record binds to the server that published it.
 - Headless commands, `server serve`, and `mcp serve` never ask; an unapproved MCP call is refused with an error naming the tool.
 - See [`PERMISSIONS.md`](PERMISSIONS.md) for the full order.
 
@@ -92,8 +93,10 @@ If MCP discovery fails during runtime initialization:
 Approval comes only from how the server was started: `approved` and
 `allow_dangerous` arguments from the client are discarded, and a call that
 changes anything runs only with `--always-approve`, `--approve-tool NAME`, or a
-profile approval. Shell commands that need no approval and read-only tools
-always run; `always_deny` refuses calls whatever else applies.
+profile approval. Every call first passes ADK-Rust's governed tool path, where
+the kill switch and `always_deny` refuse it whatever else applies and an
+`always_ask` rule refuses it unless `--approve-tool` or `--always-approve`
+answers it. Shell commands that need no approval and read-only tools then run.
 
 ```bash
 zavora-cli --approve-tool fs_write --approve-tool file_edit mcp serve
