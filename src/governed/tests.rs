@@ -2687,6 +2687,20 @@ fn standing_allow_rules_answer_only_plain_spellings() {
         command("cargo test -q"),
         shell
     ));
+    // An exact command is answered by the harness ([`rules::StandingAllows`]
+    // holds a longer one).
+    assert!(outcome(
+        "bash:git status",
+        "bash",
+        command("git status"),
+        shell
+    ));
+    assert!(!outcome(
+        "bash:git status",
+        "bash",
+        command("git status; rm x"),
+        shell
+    ));
     for chained in [
         "cargo test; rm -rf x",
         "cargo test && rm -rf x",
@@ -2756,6 +2770,64 @@ fn standing_allow_rules_answer_only_plain_spellings() {
             },
         ]
     );
+}
+
+/// An allow without `*` names one command (D38): the harness answers it,
+/// since its rule is the command's words as a prefix, and Zavora holds a
+/// longer command it would otherwise answer, where the mode asks.
+#[tokio::test]
+async fn an_exact_bash_allow_answers_its_own_command_only() {
+    use adk_harness::StandingRuleStore as _;
+    use adk_rust::ToolPolicy as _;
+    let rules_dir = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let store = adk_harness::FileStandingRuleStore::new(rules_dir.path());
+    let scope = adk_harness::RuleScope::User {
+        app_name: "app".into(),
+        user_id: "alice".into(),
+        subject_kind: adk_rust::SubjectKind::Human,
+    };
+    let by = adk_rust::principal::SubjectRef::human("alice");
+    let allow = adk_harness::StandingDecision::Allow;
+    let exact = rules::rules_for_pattern("bash:git status", &allow, &scope, &by, "e-").unwrap();
+    assert_eq!(
+        exact[0].predicates,
+        [adk_harness::RulePredicate::ShellPrefix {
+            pointer: "/command".into(),
+            tokens: vec!["git".into(), "status".into()],
+        }]
+    );
+    for rule in exact
+        .into_iter()
+        .chain(rules::rules_for_pattern("bash:cargo test*", &allow, &scope, &by, "p-").unwrap())
+    {
+        store.grant(rule).await.unwrap();
+    }
+    let policy = rules::StandingAllows::new(
+        Arc::new(store),
+        root.path(),
+        adk_harness::HarnessMode::Ask,
+        false,
+        false,
+    );
+    let decide = |command: &str| {
+        let request = adk_rust::ToolPolicyRequest::new("bash", json!({ "command": command }))
+            .with_identity("app".to_string(), "alice".to_string(), "s1".to_string());
+        let policy = &policy;
+        async move { policy.evaluate(&request).await }
+    };
+    for command in ["git status", " git  status ", "cargo test --quiet", "ls"] {
+        assert_eq!(decide(command).await, PolicyDecision::Allow, "{command}");
+    }
+    for command in ["git status --short", "git status ."] {
+        assert!(
+            matches!(
+                decide(command).await,
+                PolicyDecision::RequireApproval { .. }
+            ),
+            "{command}"
+        );
+    }
 }
 
 async fn deny_rule_store(dir: &Path, patterns: &[&str]) -> Arc<dyn adk_harness::StandingRuleStore> {

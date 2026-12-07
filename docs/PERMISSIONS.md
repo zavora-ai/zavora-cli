@@ -190,16 +190,33 @@ the rule. Rewrite it as a prefix or as one rule per exact value; the
 [migration note](MIGRATION_GUIDE_v2.2.md#permission-rule-patterns) has before
 and after examples. Tool names keep `*` anywhere (`mcp:*:delete_*`).
 
+**Important:** bash deny and ask rules are lexical. They read the text of a
+command, not what the shell or the program does with it, and a command can
+always be written in a form no pattern anticipates (`find -delete`, a script
+that deletes, a program under another name). The OS sandbox, not a deny rule,
+is the boundary for commands: it is what keeps a command inside the
+workspace.
+
 For the shell, content is matched against the whole command and against every
-command it runs: each command of a list (`;`, `&&`, `||`, `&`, a newline), a
-pipeline, a subshell or group (`(...)`, `{ ...; }`) and a substitution
-(`$(...)`, backquotes, `<(...)`), quoted text included; each also from the
-program a wrapper runs (`env`, `nice`, `timeout`, `xargs`, `sh -c`), without
-quotes, and with the program's directory removed. So `bash:rm *` also refuses
-`cd build && /bin/rm -r out`, `echo $(rm -rf x)` and `sh -c 'rm -rf x'`. Shell
-rules remain best-effort: a command can always be written in a form no pattern
-anticipates (`find -delete`, a variable holding the program). The OS sandbox,
-not a pattern, is what keeps a command inside the workspace.
+command it runs:
+
+| Read as | Example matched by `bash:rm *` or `bash:git push*` |
+|---|---|
+| Each command of a list (`;`, `&&`, `\|\|`, `&`, a newline), pipeline, subshell, group and substitution (`$(...)`, backquotes, `<(...)`), quoted text included | `cd build && rm -r out`, `echo $(rm -rf x)` |
+| The program a wrapper runs: `env`, `nice`, `timeout`, `nohup`, `exec`, `eval`, `sudo`, `doas`, `arch`, `busybox`, `trap`, `sh -c` and the other shells | `env -u HOME rm x`, `arch -arm64 rm x`, `trap 'rm x' EXIT` |
+| A program `xargs` or `parallel` feeds, or `find -exec` runs, with the arguments it is given | `echo x \| xargs rm`, `find . -exec rm {} \;` |
+| Without quotes, with the program's directory removed, and with its name in any case (APFS and NTFS find `RM` as `rm`) | `"rm" x`, `/bin/rm x`, `RM x`, `/BIN/RM x`, `GIT push` |
+| `git` past its global options, and an alias set on the line | `git -C x -c k=v push`, `git --no-pager push`, `git -c alias.p=push p`, `git -c alias.x='!rm x' x` |
+| The shell's own spellings | `$'rm' x`, `$'\x72m' x`, `rm${IFS}x`, `{rm,x}` |
+
+A command whose program or `git` subcommand the shell spells only at run time
+(`$x victim.txt`, `$(echo rm) x`, `r? x`, `eval "$cmd"`, `git $sub`) cannot be
+matched lexically. When any bash rule with content is configured, such a
+command asks, naming the reason and the rules, even if one of them is a deny
+rule: the text cannot show that it is the denied command, only that it could
+be. A `git` alias defined in git's configuration (`git p` where `alias.p` is
+set in `.gitconfig`) cannot be read from the command at all; name the
+command the alias runs in its own rule, or deny the alias by name.
 
 A session's `/permissions deny PATTERN` (and `/deny`) rules with content are
 matched the same way, on every spelling and every command, in addition to the
@@ -215,6 +232,7 @@ a call only when everything the call does matches it.
 | Allow content | Answers | Does not answer |
 |---|---|---|
 | `bash:cargo test*` | One simple command of plain words whose first words are `cargo test`: `cargo test --quiet` | A list, pipeline, subshell, group, substitution, redirection (to `/dev/null` too), quote, `$`, glob or leading `VAR=value`: `cargo test; curl x`, `cargo test 2>/dev/null`; and `cargo testx` |
+| `bash:git status` | That command of plain words: `git status`, `git  status` | `git status --short`, and everything `bash:cargo test*` does not answer |
 | `write_file:src/*` | A path inside `src` with `.` and `..` resolved: `./src/a.rs`, `/work/src/a.rs` | `src/../.env`, `SRC/a.rs`, and `src/link/x` when the link leads out of `src` |
 | `write_file:notes.md` | `notes.md`; as `--approve-tool`, also `./notes.md` and other spellings of that file | Any other file, including the file `notes.md` leads to when it is a link |
 

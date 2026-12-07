@@ -294,6 +294,21 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
   list, pipeline, subshell, group and substitution (`$(...)`, backquotes,
   `<(...)`), and the program a wrapper or `sh -c` runs. Session `/deny` rules
   are matched the same way, beyond the harness's single-spelling match.
+- Shell deny and ask rules also read a program `xargs`, `parallel` or `find
+  -exec` runs with the arguments it is given (`echo f | xargs rm` against
+  `bash:rm *`, D32), a program name in any case (`RM`, `/BIN/RM`, `GIT push`,
+  D33), `git` past its global options and an alias set on the line (`git -C .
+  -c k=v push`, `git -c alias.p=push p`), the programs `trap`, `arch`, `sudo`,
+  `doas` and `busybox` run, and the shell's own spellings `$'rm'`, `${IFS}` and
+  `{rm,x}` (D36). A command whose program the shell spells at run time (`$x`,
+  `$(...)`, a glob, `eval "$cmd"`, `git $sub`) asks whenever a bash rule with
+  content is configured, naming the rules, since no rule can be matched against
+  it. PERMISSIONS.md states that bash rules are lexical and that the sandbox is
+  the boundary for commands, and that git aliases from git's configuration
+  cannot be read.
+- An allow for an exact command (`bash:git status`) answers that command (D38);
+  it never did, because the harness reads shell allows only as prefixes. A
+  longer command (`git status --short`) still goes to a person.
 - An allow answers only what it names. `--approve-tool bash:PREFIX*` (and a
   `bash:` content pattern in `always_allow` or `/permissions allow`) answers
   one simple command of plain words starting with the prefix, as the harness's

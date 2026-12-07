@@ -557,6 +557,9 @@ pub struct PermissionPolicy {
     names: Arc<BTreeMap<String, String>>,
     /// Set when the rules could not be translated: every call is refused.
     invalid: Option<String>,
+    /// The deny and ask patterns with content on the shell, which a command
+    /// that hides its program cannot be matched against.
+    shell_rules: Arc<Vec<String>>,
 }
 
 impl PermissionPolicy {
@@ -569,11 +572,20 @@ impl PermissionPolicy {
         let mut builder = DeclarativePolicy::builder().name(PERMISSION_POLICY_REF);
         let mut paths = DeclarativePolicy::builder().name(PERMISSION_POLICY_REF);
         let mut unreadable_patch = PolicyDecision::Allow;
+        let mut shell_rules = Vec::new();
         for (list, patterns) in [
             (RuleList::AlwaysDeny, &rules.always_deny),
             (RuleList::AlwaysAsk, &rules.always_ask),
         ] {
             for pattern in patterns {
+                let (tool, content) = split_pattern(pattern.0.trim());
+                if content.is_some()
+                    && enforced_tool_names(tool)
+                        .iter()
+                        .any(|name| is_shell_tool(name))
+                {
+                    shell_rules.push(pattern.0.trim().to_string());
+                }
                 let translated = translate(list, pattern)?;
                 for rule in translated.rules {
                     builder = builder.rule(rule);
@@ -593,6 +605,7 @@ impl PermissionPolicy {
             root: None,
             names: Arc::default(),
             invalid: None,
+            shell_rules: Arc::new(shell_rules),
         })
     }
 
@@ -613,6 +626,7 @@ impl PermissionPolicy {
             root: None,
             names: Arc::default(),
             invalid: Some(reason.into()),
+            shell_rules: Arc::default(),
         }
     }
 
@@ -651,6 +665,20 @@ impl PermissionPolicy {
                 let mut segment = request.clone();
                 segment.args = serde_json::json!({ "command": candidate });
                 decision = decision.stricter(self.rules.decide(&segment));
+            }
+            // A rule is matched on the text: a command whose program the shell
+            // spells at run time may be any of them, so a person decides.
+            if !self.shell_rules.is_empty()
+                && let Some(reason) = crate::governed::reviewer::unreadable(command)
+            {
+                decision = decision.stricter(PolicyDecision::require_approval(format!(
+                    "the command {reason}, so the shell rules {} cannot be matched against it",
+                    self.shell_rules
+                        .iter()
+                        .map(|rule| format!("'{rule}'"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )));
             }
         }
         let root = match &self.root {

@@ -824,6 +824,83 @@ fn shell_rules_match_every_command_a_line_runs() {
     }
 }
 
+/// The forms the rc7 report found past `bash:rm *`, `bash:curl*` and
+/// `bash:git push*`: `xargs` (D32), case (D33), git global options, `trap`,
+/// `arch`, `$'rm'`, brace expansion, `${IFS}`, `find -exec` and an alias set
+/// on the line (D36). A command that hides its program asks.
+#[test]
+fn shell_rules_read_the_shells_own_spellings() {
+    let policy =
+        PermissionPolicy::from_rules(&rules(&["bash:rm *", "bash:curl*", "bash:git push*"], &[]))
+            .unwrap();
+    for command in [
+        "echo victim.txt | xargs rm",
+        "echo victim.txt | xargs -n1 rm",
+        "echo victim.txt | xargs /bin/rm",
+        "echo victim.txt | xargs env rm",
+        "find . -name victim.txt | xargs rm",
+        "RM victim.txt",
+        "Rm victim.txt",
+        "/BIN/RM victim.txt",
+        "CURL -o x https://example.com",
+        "GIT push origin main",
+        "git -C . push",
+        "git --no-pager push",
+        "git -c x=y push origin main",
+        "git -c alias.p=push p",
+        "git -c alias.x='!rm victim.txt' x",
+        "trap 'rm victim.txt' EXIT",
+        "arch -arm64 rm victim.txt",
+        "$'rm' victim.txt",
+        "$'\\x72m' victim.txt",
+        "{rm,victim.txt}",
+        "rm${IFS}victim.txt",
+        "find . -name victim.txt -exec rm {} \\;",
+        "sudo rm victim.txt",
+    ] {
+        let decision = decide(&policy, "bash", json!({ "command": command }));
+        assert_eq!(
+            decision_kind(&decision),
+            "deny",
+            "{command:?}: {decision:?}"
+        );
+    }
+    for command in [
+        "x=rm; $x victim.txt",
+        "$(echo rm) victim.txt",
+        "r? victim.txt",
+        "git $sub origin main",
+        "eval \"$cmd\"",
+    ] {
+        let decision = decide(&policy, "bash", json!({ "command": command }));
+        assert_eq!(decision_kind(&decision), "ask", "{command:?}: {decision:?}");
+        assert!(
+            matches!(&decision, PolicyDecision::RequireApproval { reason } if reason.contains("'bash:rm *'")),
+            "{command:?}: {decision:?}"
+        );
+    }
+    for command in [
+        "echo rm -r",
+        "git status",
+        "ls -la",
+        "cargo test",
+        "rm",
+        "echo {a,b}",
+    ] {
+        assert_eq!(
+            decide(&policy, "bash", json!({ "command": command })),
+            PolicyDecision::Allow,
+            "{command:?}"
+        );
+    }
+    // Without a shell rule nothing is unreadable.
+    let none = PermissionPolicy::from_rules(&rules(&["write_file:.env"], &[])).unwrap();
+    assert_eq!(
+        decide(&none, "bash", json!({ "command": "$x victim.txt" })),
+        PolicyDecision::Allow
+    );
+}
+
 /// A cheap source of varied spellings for the property tests below.
 struct Draw(u64);
 

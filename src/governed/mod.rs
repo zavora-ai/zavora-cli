@@ -789,6 +789,8 @@ fn assemble(
                 store.clone(),
                 &root,
                 harness_mode(default_mode),
+                matches!(plan, sandbox::ShellPlan::Sandbox { .. }),
+                matches!(plan, sandbox::ShellPlan::Sandbox { auto_allow: true }),
             )));
         let prompter = parts.prompter.clone().unwrap_or_else(|| {
             Arc::new(
