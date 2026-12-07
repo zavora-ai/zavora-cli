@@ -64,31 +64,44 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
   old tool names in configuration print a deprecation note.
 - OS sandbox for the shell (Seatbelt on macOS, bubblewrap on
   Linux, a partial restricted token on Windows): the workspace writable,
-  `.zavora/`, `.agents/`, `.mcp.json` and the harness's protected paths
-  read-only, no network unless allowed. Sandboxed commands run without asking in
+  Zavora's protected paths (`.zavora/`, `.agents/`, `.mcp.json`, `.opencode/`,
+  `.gemini/`, `.grok/`, `.kiro/`, `GEMINI.md`, `AGENTS.override.md`,
+  `CLAUDE.local.md`) and the harness's read-only, and on macOS not creatable
+  when missing; no network unless allowed. Sandboxed commands run without asking in
   BUILD (on Linux once the project has every top-level protected path, which
-  `/sandbox` and `doctor` name) and run read-only in PLAN; 2.1's read-only
+  `/sandbox` and `doctor` name; until then every command asks) and run read-only in PLAN; 2.1's read-only
   command list no longer applies. Without a working sandbox the worker has no `bash` unless
   `--no-sandbox` or `[sandbox] enabled = false`. A retry on the host has its own
   approval card and is never answered by `--always-approve` alone
   (`--allow-unsandboxed` for headless runs). Profile `[sandbox]` (tighten-only
   for projects), `--add-dir`, `--allow-host`, `/sandbox` and a `doctor` line.
   Edits to `~/.zavora` and to the search index (`.zavora/rag/`) are refused,
-  and edits to project agent, MCP and plugin configuration ask; `rag_search`
+  and edits to a project's instructions, skills, agent, MCP and plugin configuration ask; `rag_search`
   runs in every mode, as a read-only tool. Repository hooks run inside the sandbox; your own hooks on
   the host. See `docs/SANDBOX.md`.
 - Held calls: a headless `ask` holds a call that needs approval
   instead of refusing it, lists it in `text`, `json` and `stream-json` output
-  (`pending_approvals`) and exits with code 20. `zavora-cli approvals
-  list|approve|deny|resume` decides and continues the run from any process;
-  held calls and decisions persist in `~/.zavora/approvals.db`.
+  (`pending_approvals`; `json` writes that one document) and exits with code
+  20. `zavora-cli approvals list|approve|deny|resume` decides and continues the
+  run from any process, and the commands the run prints name its
+  `--session-id` when it is not the default; held calls and decisions persist
+  in `~/.zavora/approvals.db`. The files a session read are kept in
+  `~/.zavora/read-records.db`, so an approved `edit_file` runs in the process
+  that resumes it; an approved call that does not complete when resumed (a file
+  changed since it was read) fails the resume with exit code 12, naming the
+  call. `approvals resume` without `--mode` continues in the mode the run held
+  its calls in, so an approved `exit_plan_mode` from a `--mode plan` run
+  leaves PLAN and says which mode the session is in.
 - Held calls on `server serve`: a run that holds calls answers
   `409` with `status: "approval_required"`, the session id and
   `pending_approvals` (each with an `id`, the SHA-256 of its fingerprint).
   `GET /v1/approvals`, `POST /v1/approvals/{id}/approve` and `/deny`, and
   `POST /v1/sessions/{id}/resume` list, decide and continue the run, deciding
   through the same store as `zavora-cli approvals`. Decisions are scoped to the
-  session they name; the decision endpoints need `ZAVORA_SERVER_AUTH_TOKEN`.
+  session they name; the decision endpoints need `ZAVORA_SERVER_AUTH_TOKEN`,
+  and without it the `409` names the `zavora-cli --session-id S approvals`
+  command instead. A resumed approved call that does not complete answers
+  `422`.
 - Background agents wait for approval: a worker started by
   `agents spawn`, `/spawn` or `spawn_agent` holds a call that needs approval
   instead of refusing it. The run waits as `awaiting_approval` with
@@ -99,7 +112,8 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
   `zavora-cli approvals list|approve|deny --run RUN` or `/runs decide RUN` (the
   approval card, one call at a time); `agents resume RUN` continues the same
   session, agent, worktree, mode and model routes, and the Workspace resumes
-  the run once every call is decided. No tool decides or resumes a held call;
+  the run once every call is decided; an approved call that does not complete
+  when resumed marks the run `failed`. No tool decides or resumes a held call;
   `agents cancel` clears a waiting run's held calls. `agents retry` still
   starts a run over.
 - `mcp serve` on the governed path: each MCP session gets a
@@ -147,7 +161,9 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
   agent reads, or pass to the person, whose card says why. It sees the call with
   secrets redacted and the user's last three messages, never the agent's text or
   tool results. It never answers deny rules, `always_ask` rules, protected
-  paths, retries on the host or `exit_plan_mode`. A timeout, a provider error or
+  paths, retries on the host, `exit_plan_mode`, or a command that deletes
+  recursively, discards or force-pushes history, uses `sudo` or publishes
+  (matched by its words, so no model verdict can approve one). A timeout, a provider error or
   an answer that is not a verdict passes the call on; a run that holds calls
   holds it. It stops for the session after `max_consecutive_denials` (3) or
   `max_denials` (10). `scope.modes`, `scope.calls` and `timeout_secs` narrow it;
@@ -182,7 +198,8 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
 - A trusted project's configuration only tightens safety: `approve_tool`,
   `permission_rules.always_allow`, `api_key`, `ollama_host`, `trusted_folders`,
   MCP `auth_bearer_env`/`oauth`, a looser `tool_confirmation_mode` or guardrail
-  mode, and session, telemetry or retrieval paths outside the project are
+  mode, `[sandbox] extra_write`, `[sandbox] extra_read` paths outside the
+  project, and session, telemetry or retrieval paths outside the project are
   ignored and named on stderr. A project agent cannot loosen
   `tool_confirmation_mode`.
 
@@ -193,12 +210,30 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
   replaces Zavora's own deny check. A denied call is
   answered `denied by policy: denied by permission rule '...'`.
 - `always_ask` rules are matched on every call, including their `tool:content`
-  form, and win over `always_allow` and session trust; `--approve-tool` and
-  `--always-approve` answer them, and runs with nobody to ask refuse them.
+  form, and win over `always_allow`, session trust and `--approve-tool`: only a
+  person or `--always-approve` answers them, as an edit of a protected path.
+  Runs that hold calls hold them; runs with nobody to ask refuse them.
 - MCP tools keep their publisher (`mcp:<server>`), declared effect, annotations,
   timeout and delegation marker through Zavora's renaming.
   Before, an aliased MCP tool reported itself as a built-in, so approvals and
   audit records could not bind to the server that published it.
+- The approval reviewer and `--approve-tool` cannot loosen what a person
+  decides: the reviewer never receives a recursive delete, `git reset --hard`,
+  a force push, `sudo` or a publish command, and `--approve-tool` never
+  answers an `always_ask` rule or an edit of a protected path.
+- A trusted project's `[sandbox] extra_read` may name only paths inside the
+  project; a path outside it (`~/`, absolute, `..`, or a link that leads out)
+  is ignored and named, so a cloned repository cannot grant reads of your
+  other files.
+- `serde_json` 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650). `cargo audit`
+  ignores RUSTSEC-2026-0543 (`chrono`, unmaintained, no fixed release) and
+  RUSTSEC-2024-0449 (`unsafe-libyaml` through `serde_yaml` 0.9, no fixed
+  release), each with its reason in `.cargo/audit.toml`.
+- The bundled office servers link only `zip` 9: `docx-mcp-server` 3.0.0,
+  `slides-mcp-server` 0.2.0 and `excel-mcp-server` 0.3.0 replace the releases
+  on `zip` 2 and 8, so `cargo audit` no longer ignores the eight `zip`
+  advisories (RUSTSEC-2026-0367, -0368, -0369, -0429, -0545, -0546, -0547,
+  -0548).
 - Kill switch: `/freeze [reason]` and `/unfreeze` in the Workspace and classic
   chat, and `POST /v1/admin/freeze` / `POST /v1/admin/unfreeze` on
   `server serve`, stop every tool call and model call in the process through
@@ -330,6 +365,50 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
 - The `rag` cargo feature is on by default; it adds only `adk-rag`, whose
   OpenAI and Gemini embedders reuse crates already linked. `doctor` reports the
   RAG index instead of the retrieval settings.
+- `--approve-tool` no longer answers a call a `require_confirm_tool` or
+  `always_ask` rule holds, or an edit of a protected path, on any surface
+  (Workspace, chat, `ask`, `workflow`, `agents run`, `teams run`, `ralph`, the
+  servers): a person or `--always-approve` answers it.
+- A headless run given `--mode` on a session with a recorded mode runs in the
+  recorded mode, as before, and now says so on stderr (`warning:` when the
+  `--mode` asked for was stricter).
+- A new prompt to a session whose calls wait for a decision is not sent to the
+  model: `ask` lists the waiting calls and exits with 20, and `/v1/ask`
+  answers `409` with an empty `answer`.
+- `doctor`, `models` and `profiles` no longer create `.zavora/memory.db` or a
+  telemetry file in the working directory.
+- `doctor` reports a permission rule other commands refuse as its first
+  finding and checks the rest, instead of failing with exit code 42; it and
+  `profiles show` print the effective mode (`Mode: BUILD (`ask`), ...`) instead
+  of the deprecated `tool_confirmation_mode`, and values as configuration
+  spells them (`mcp-only`, `redact`, `memory`). Classic `/status` shows the
+  mode.
+- Mistakes in a command are input errors (exit 42) instead of internal ones:
+  `trust grant` of a missing folder, `agents resume` of a run that is not
+  waiting or still has undecided calls, an unknown run, `setup` without a
+  terminal, and a `server serve` address it cannot use. `server serve --host
+  localhost` binds 127.0.0.1, and a refused bind says so before the listening
+  line, which is printed once the address is bound.
+- Error hints fit the error: a missing key names no other provider's key, an
+  input error points at the flag, prompt or setting, and "nothing to resume"
+  points at the session id. Provider names read `OpenAI` and `DeepSeek`.
+  Configuration errors name `~/.zavora/config.toml` (and the trusted
+  project's file) instead of always `.zavora/config.toml`, and rule errors give
+  2.2 tool names as examples.
+- `server serve` answers a body that is not the JSON an endpoint takes with
+  `400` and `{"error": ...}`, like every other error.
+- The bundled office servers are `docx-mcp-server` 3.0.0 (with `zavora-docx`
+  0.2.0), `slides-mcp-server` 0.2.0 and `excel-mcp-server` 0.3.0 (with
+  `zavora-xlsx` 0.2.0); `mcp-pdf` 3.1.1 is unchanged. Every bundled server
+  reports its own crate name and version in `serverInfo`, and `mcp catalog`
+  install lines name the versions the binary links.
+- The Word, PowerPoint and Excel servers read and write only inside the
+  directory Zavora runs in, unless `DOCX_MCP_ROOTS`, `SLIDES_MCP_ALLOWED_DIRS`
+  or `EXCEL_MCP_ROOTS` (a `PATH`-style list) names others. Each replaces an
+  existing file only when the document was opened from it or last wrote it;
+  any other existing file needs `overwrite: true`, and the server asks nothing
+  through elicitation. Before, the Word server wrote any path and replaced any
+  file.
 
 ### Deprecated
 
@@ -392,6 +471,10 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
   path and which patterns deny and ask rules accept.
 - Added `docs/FOLDER_TRUST.md`; the migration guide covers the trust prompt,
   where settings now live, and pre-trusting folders in CI.
+- `docs/TEAMS.md` names a harness limit: in a headless `teams run`, after one
+  refused call, the turn's later calls that need a person are refused with
+  "the person denied the remaining calls of this turn" though no person was
+  asked.
 - Added `docs/APPROVAL_REVIEWER.md` (turning it on, who answers what, what it
   sees, what it can never approve, failure behaviour, cost, its instruction,
   limits); PERMISSIONS (governed evaluation order), MODES, GOVERNED_CORE,

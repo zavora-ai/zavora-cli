@@ -311,6 +311,12 @@ source-only `cargo install` contains the four linked artifact servers but cannot
 install auxiliary companion files; `essentials status` reports those companions
 as missing instead of inferring them from `npm`, `npx`, or `cargo`.
 
+The Word, PowerPoint and Excel servers read and write only inside the directory
+Zavora runs in; `DOCX_MCP_ROOTS`, `SLIDES_MCP_ALLOWED_DIRS` and `EXCEL_MCP_ROOTS`
+(each a `PATH`-style list) name other directories. A server replaces an
+existing file only when the document was opened from it or last wrote it; any
+other existing file needs the call's `overwrite: true`.
+
 A capability is a curated set of MCP servers plus the specialist agent that uses them. `capabilities list` reports every one, with its maturity, risk, and how many of its servers are configured:
 
 ```text

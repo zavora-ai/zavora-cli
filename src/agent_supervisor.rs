@@ -1102,7 +1102,7 @@ impl AgentRunStore {
 
 /// Why a run that is not waiting for approval cannot be resumed.
 fn not_waiting(run: &AgentRun) -> anyhow::Error {
-    anyhow::anyhow!(
+    crate::error::input_error(format!(
         "agent run '{}' is {}, not awaiting approval; nothing to resume{}",
         run.id,
         run.status.label(),
@@ -1111,7 +1111,7 @@ fn not_waiting(run: &AgentRun) -> anyhow::Error {
         } else {
             ""
         }
-    )
+    ))
 }
 
 #[derive(Debug, Clone)]
@@ -1156,11 +1156,11 @@ pub async fn resume_run(store: &AgentRunStore, id: &str, cfg: &RuntimeConfig) ->
         let worker = worker_config(cfg, &run);
         let undecided = crate::governed::held::pending(&worker).await?;
         if !undecided.is_empty() {
-            bail!(
+            return Err(crate::error::input_error(format!(
                 "agent run '{id}' still has {} call(s) waiting for a decision; approve or deny \
                  each with `zavora-cli approvals approve N --run {id}` (or `deny`), then resume",
                 undecided.len()
-            );
+            )));
         }
         let sessions = crate::session::build_session_service(&worker).await?;
         crate::governed::held::resumable(&worker, &sessions).await?;

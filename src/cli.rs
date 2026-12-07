@@ -18,6 +18,22 @@ pub enum Provider {
     Baseten,
 }
 
+/// A value as the command line and configuration spell it (`mcp-only`,
+/// `redact`, `sqlite`), for output people read.
+///
+/// # Example
+///
+/// ```
+/// use zavora_cli::cli::{SessionBackend, spelled};
+/// assert_eq!(spelled(SessionBackend::Memory), "memory");
+/// ```
+pub fn spelled<T: ValueEnum>(value: T) -> String {
+    value
+        .to_possible_value()
+        .map(|possible| possible.get_name().to_string())
+        .unwrap_or_default()
+}
+
 impl std::fmt::Display for Provider {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
@@ -944,9 +960,10 @@ pub struct Cli {
     pub require_confirm_tool: Vec<String>,
 
     /// Tool name pattern whose calls are approved when they need approval,
-    /// for example `write_file`, `bash:cargo test*` or `mcp:server:tool`; also
-    /// answers an `always_ask` rule. Deny rules and the mode's denials still
-    /// refuse. May be repeated.
+    /// for example `write_file`, `bash:cargo test*` or `mcp:server:tool`.
+    /// Never answers an `always_ask` rule or an edit of a protected path, which
+    /// only a person or --always-approve answers. Deny rules and the mode's
+    /// denials still refuse. May be repeated.
     #[arg(long, env = "ZAVORA_APPROVE_TOOL")]
     pub approve_tool: Vec<String>,
 

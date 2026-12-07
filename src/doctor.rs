@@ -5,11 +5,45 @@ use crate::config::{RuntimeConfig, display_session_db_url};
 use crate::provider::{detect_provider, env_present};
 use crate::session::open_sqlite_session_service;
 
-pub async fn run_doctor(cfg: &RuntimeConfig) -> Result<()> {
+/// Prints the diagnosis of `cfg`. `config_problem` is a configuration error
+/// every other command refuses to start with, reported first; the rest of
+/// `cfg` was resolved without the rules it names.
+/// The session's mode, where it comes from, and the deprecated setting behind
+/// it when there is one.
+pub async fn mode_line(cfg: &RuntimeConfig) -> String {
+    let recorded = crate::governed::mode_store()
+        .get(&cfg.app_name, &cfg.user_id, &cfg.session_id)
+        .await
+        .ok()
+        .flatten()
+        .is_some();
+    let mode = crate::governed::session_mode(cfg).await;
+    let source = if recorded {
+        format!("recorded for session '{}'", cfg.session_id)
+    } else if cfg.mode.is_some() {
+        "the starting mode of new sessions".to_string()
+    } else {
+        format!(
+            "the starting mode of new sessions, from tool_confirmation_mode = \"{}\" \
+             (deprecated; set `mode` instead)",
+            crate::cli::spelled(cfg.tool_confirmation_mode)
+        )
+    };
+    format!("{} (`{}`), {source}", mode.label(), mode.as_str())
+}
+
+pub async fn run_doctor(cfg: &RuntimeConfig, config_problem: Option<&str>) -> Result<()> {
     println!(
         "Active profile: '{}' (config: {})",
-        cfg.profile, cfg.config_path
+        cfg.profile,
+        crate::config::configuration_files(&cfg.config_path)
     );
+    if let Some(problem) = config_problem {
+        println!(
+            "Configuration: {problem} Every command but doctor refuses to start until it is \
+             fixed; the checks below ignore the profile's deny and ask rules."
+        );
+    }
     if let Some(trust) = crate::governance::trust::current() {
         println!(
             "Folder trust: {} ({})",
@@ -50,9 +84,13 @@ pub async fn run_doctor(cfg: &RuntimeConfig) -> Result<()> {
     }
 
     println!(
-        "Session backend: {:?} (session_id: {}, app: {}, user: {})",
-        cfg.session_backend, cfg.session_id, cfg.app_name, cfg.user_id
+        "Session backend: {} (session_id: {}, app: {}, user: {})",
+        crate::cli::spelled(cfg.session_backend),
+        cfg.session_id,
+        cfg.app_name,
+        cfg.user_id
     );
+    println!("Mode: {}", mode_line(cfg).await);
     println!(
         "Agent: {} (source={}) model_override={} resources={}",
         cfg.agent_name,
@@ -73,8 +111,8 @@ pub async fn run_doctor(cfg: &RuntimeConfig) -> Result<()> {
     println!("RAG index: not in this build (cargo feature `rag`)");
     if cfg.retrieval_backend != crate::cli::RetrievalBackend::Disabled {
         println!(
-            "Retrieval (deprecated, use `zavora-cli rag ingest`): backend={:?}, doc_path={}, max_chunks={}, max_chars={}, min_score={}",
-            cfg.retrieval_backend,
+            "Retrieval (deprecated, use `zavora-cli rag ingest`): backend={}, doc_path={}, max_chunks={}, max_chars={}, min_score={}",
+            crate::cli::spelled(cfg.retrieval_backend),
             cfg.retrieval_doc_path
                 .as_deref()
                 .unwrap_or("<not configured>"),
@@ -84,8 +122,9 @@ pub async fn run_doctor(cfg: &RuntimeConfig) -> Result<()> {
         );
     }
     println!(
-        "Tool confirmation: mode={:?}, required_tools={}, approved_tools={}, timeout_secs={}, retry_attempts={}, retry_delay_ms={}",
-        cfg.tool_confirmation_mode,
+        "Tool approvals: ask rules={}, deny rules={}, require_confirm_tool={}, approved_tools={}, timeout_secs={}, retry_attempts={}, retry_delay_ms={}",
+        cfg.permission_rules.always_ask.len(),
+        cfg.permission_rules.always_deny.len(),
         cfg.require_confirm_tool.len(),
         cfg.approve_tool.len(),
         cfg.tool_timeout_secs,
@@ -97,10 +136,10 @@ pub async fn run_doctor(cfg: &RuntimeConfig) -> Result<()> {
         cfg.telemetry_enabled, cfg.telemetry_path
     );
     println!(
-        "Guardrails: input_mode={:?} output_mode={:?} tool_result_mode={:?} terms={} redact_replacement={}",
-        cfg.guardrail_input_mode,
-        cfg.guardrail_output_mode,
-        cfg.guardrail_tool_result_mode,
+        "Guardrails: input_mode={} output_mode={} tool_result_mode={} terms={} redact_replacement={}",
+        crate::cli::spelled(cfg.guardrail_input_mode),
+        crate::cli::spelled(cfg.guardrail_output_mode),
+        crate::cli::spelled(cfg.guardrail_tool_result_mode),
         cfg.guardrail_terms.len(),
         cfg.guardrail_redact_replacement
     );

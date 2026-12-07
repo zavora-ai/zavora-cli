@@ -56,15 +56,15 @@ adk-sandbox = { version = "3.0.0", features = ["sandbox-native"] }
 adk-rag = { version = "3.0.0", optional = true }
 # The worker is ADK-Rust's harness agent: its runner glue, its hooks and its
 # OS-sandboxed shell; the packs, memory, team, graph and auth layers stay off.
-adk-harness = { version = "3.0.0", default-features = false, features = ["runner", "hooks", "sandbox"] }
+adk-harness = { version = "3.0.0", default-features = false, features = ["runner", "hooks", "sandbox", "sqlite"] }
 adk-devtools = { version = "3.0.0" }
 adk-tool = { version = "3.0.0", features = ["http-transport"] }
 # First-party office MCP servers are linked into the default binary. They run
 # behind Zavora's ordinary MCP client boundary, so every provider sees the same
 # tools and the governed tool path decides their calls.
-docx-mcp-server = { version = "2.2.1", optional = true }
-slides-mcp-server = { version = "0.1.1", optional = true }
-excel-mcp-server = { version = "0.2.2", optional = true }
+docx-mcp-server = { version = "3.0.0", optional = true }
+slides-mcp-server = { version = "0.2.0", optional = true }
+excel-mcp-server = { version = "0.3.0", optional = true }
 mcp-pdf = { version = "=3.1.1", optional = true }
 anyhow = "1.0.101"
 axum = { version = "0.8.6", features = ["json"] }

@@ -40,8 +40,12 @@ BUILD.
 The mode belongs to the session. It is kept in one file
 per session under `~/.zavora/modes/`, outside the session's own state, so no
 tool, delegate or instruction file can change it. Resuming a session resumes
-its mode; a new session starts in the profile's mode. A headless run on the same
-session uses the mode the session last had. A run the session starts — a
+its mode; a new session starts in the profile's mode. A headless run (`ask`,
+`approvals resume`) records no mode of its own: on a session with a recorded
+mode it runs in that mode, and when its `--mode` differs it says so on stderr
+(a `warning:` when `--mode` was the stricter one); on any other session it runs
+in its `--mode`, else the profile's. `approvals resume` without `--mode`
+continues in the mode the run that held the calls ran in. A run the session starts — a
 delegated task (`/delegate`), a subagent (`/spawn`, `spawn_agent`), a Ralph loop —
 starts in the session's current mode.
 
@@ -75,6 +79,12 @@ In PLAN the model investigates and then calls `exit_plan_mode` with its plan.
 Approving the call switches the session to BUILD (or AUTO, when the plan asks
 for it) from the next prompt; the Workspace header changes and a line says so.
 Denying it keeps PLAN.
+
+Headless, a `--mode plan` run holds `exit_plan_mode` and exits with 20. Approve
+it with `zavora-cli approvals approve N`, then `zavora-cli approvals resume`:
+the resume decides the call in PLAN, where it was held, records the new mode,
+and prints "The plan is approved. The session is now in BUILD mode, from its
+next prompt" with the command that continues the work.
 
 ### Delegates
 
@@ -122,8 +132,9 @@ your own configuration), a small model answers what standing rules leave, before
 you are asked: in BUILD and AUTO by default, for edits, commands on the host,
 Zavora tools and MCP tools. It approves a call once, denies it with a reason the
 agent reads, or passes it to you, and the card then says why. It never answers a
-deny rule, an ask rule, an edit of a protected path, a retry on the host or
-`exit_plan_mode`; and it adds nothing to the standing rules. See
+deny rule, an ask rule, an edit of a protected path, a retry on the host,
+`exit_plan_mode`, or a command that deletes recursively, discards or force-pushes
+history, uses `sudo` or publishes; and it adds nothing to the standing rules. See
 [`APPROVAL_REVIEWER.md`](APPROVAL_REVIEWER.md).
 
 ### Managing them

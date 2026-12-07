@@ -621,8 +621,12 @@ fn a_write_that_would_store_a_placeholder_is_refused() {
         &json!({"content": SecretKind::Credential.placeholder()}),
     ) {
         ToolGuardrailResult::Deny { reason, .. } => {
+            // A new file holds no value yet, so the refusal does not claim one.
             assert!(
-                reason.contains("redaction placeholder") && reason.contains("edit_file"),
+                reason.contains("redaction placeholder")
+                    && reason.contains("it stands for a value you were not shown")
+                    && reason.contains("edit_file")
+                    && !reason.contains("the file holds"),
                 "{reason}"
             );
         }

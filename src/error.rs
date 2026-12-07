@@ -26,7 +26,7 @@ impl ErrorCategory {
     pub fn hint(self) -> &'static str {
         match self {
             ErrorCategory::Provider => {
-                "Set provider credentials (for example ANTHROPIC_API_KEY) or run with --provider ollama."
+                "Set the provider's key the message names (or store it with zavora-cli setup), or choose another provider with --provider; ollama needs no key."
             }
             ErrorCategory::Session => {
                 "Check --session-backend/--session-db-url and run migrate for sqlite sessions."
@@ -34,14 +34,27 @@ impl ErrorCategory {
             ErrorCategory::Tooling => {
                 "Review tool configuration and retry with RUST_LOG=info for detailed tool/runtime logs."
             }
-            ErrorCategory::Input => "Run zavora-cli --help and correct command arguments.",
+            ErrorCategory::Input => {
+                "Correct what the message names: a flag (zavora-cli --help lists them), the prompt, or a setting in the configuration file it names."
+            }
             ErrorCategory::Internal => {
                 "Retry with RUST_LOG=debug. If it persists, capture logs and open an issue."
             }
             ErrorCategory::Held => {
-                "Run zavora-cli approvals list, approve or deny each call, then zavora-cli approvals resume."
+                "Run zavora-cli approvals list, approve or deny each call, then zavora-cli approvals resume, with the run's --session-id when it named one."
             }
         }
+    }
+
+    /// The hint for `err`, more precise than its category's where the message
+    /// says more.
+    pub fn hint_for(self, err: &anyhow::Error) -> &'static str {
+        let message = format!("{err:#}");
+        if self == ErrorCategory::Session && message.contains("has nothing to resume") {
+            return "Check the session: approvals resume continues the --session-id a run held \
+                    calls in, and zavora-cli approvals list shows what a session holds.";
+        }
+        self.hint()
     }
 
     pub fn exit_code(self) -> i32 {
@@ -56,11 +69,68 @@ impl ErrorCategory {
     }
 }
 
+/// An error whose output the command already wrote, such as a held run's
+/// result document: the structured output formats print nothing more for it,
+/// and its message still sets the category and the exit code.
+#[derive(Debug)]
+pub struct Reported(pub String);
+
+impl std::fmt::Display for Reported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Reported {}
+
+/// `err`, marked as already written to the structured output.
+pub fn reported(err: anyhow::Error) -> anyhow::Error {
+    anyhow::Error::new(Reported(err.to_string()))
+}
+
+/// Whether the structured output already carries `err`.
+pub fn is_reported(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<Reported>().is_some()
+}
+
+/// A mistake in what the person asked for (a missing folder, a run in the
+/// wrong state, an address the server cannot use): exit code 42, never an
+/// internal error.
+#[derive(Debug)]
+pub struct InputError(pub String);
+
+impl std::fmt::Display for InputError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InputError {}
+
+/// An [`InputError`] with `message`.
+pub fn input_error(message: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(InputError(message.into()))
+}
+
 pub fn categorize_error(err: &anyhow::Error) -> ErrorCategory {
     let msg = format!("{err:#}").to_ascii_lowercase();
 
     if msg.starts_with("held for approval") {
         return ErrorCategory::Held;
+    }
+
+    if err
+        .chain()
+        .any(|cause| cause.downcast_ref::<InputError>().is_some())
+        || (msg.starts_with("agent run '") && msg.contains("' not found"))
+    {
+        return ErrorCategory::Input;
+    }
+
+    // An approved call that did not run is a tool failure, whatever its
+    // message names.
+    if msg.contains("did not complete when resumed") {
+        return ErrorCategory::Tooling;
     }
 
     if msg.contains("api_key")
@@ -104,7 +174,7 @@ pub fn format_cli_error(err: &anyhow::Error, show_sensitive_config: bool) -> Str
         "[{}] {}\nHint: {}",
         category.code(),
         rendered_error,
-        category.hint()
+        category.hint_for(err)
     )
 }
 

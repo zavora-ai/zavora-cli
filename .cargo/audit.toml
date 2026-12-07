@@ -5,7 +5,7 @@
 # an upstream fix exists. Do not add an entry for an advisory that has a
 # published fixed version — bump the dependency instead.
 #
-# Last reviewed: 2026-12-06
+# Last reviewed: 2026-12-07
 [advisories]
 ignore = [
   # paste 1.0.15 — proc-macro crate marked unmaintained. No fixed version
@@ -34,20 +34,10 @@ ignore = [
   # Reviewed 2026-08-25.
   "RUSTSEC-2026-0206",
   "RUSTSEC-2026-0192",
-  # zip 2.4.2 and 8.6.0 — extraction, stream-reader, AES and legacy-decoder
-  # flaws fixed only in zip 9. Pinned by the latest first-party office crates:
-  # zavora-xlsx 0.1.2 (zip ^2, via excel-mcp-server 0.2.2) and zavora-docx(-opc)
-  # 0.1.4 and zavora-slide(-opc, -xlsx) 0.1.1 (zip ^8.1, via docx-mcp-server
-  # 2.2.1 and slides-mcp-server 0.1.1). None of them calls `extract`,
-  # `ZipStreamReader`, or a decrypt reader, and `legacy-zip` is not enabled.
-  # Clearing them requires releases of those crates on zip >= 9.0.5. The PDF
-  # path already uses zip 9.4.1. Reviewed 2026-12-06.
-  "RUSTSEC-2026-0367",
-  "RUSTSEC-2026-0368",
-  "RUSTSEC-2026-0369",
-  "RUSTSEC-2026-0429",
-  "RUSTSEC-2026-0545",
-  "RUSTSEC-2026-0546",
-  "RUSTSEC-2026-0547",
-  "RUSTSEC-2026-0548",
+  # chrono 0.4.44 — marked unmaintained; no fixed version. Every ADK-Rust
+  # crate and Zavora's timestamps depend on it. Reviewed 2026-12-07.
+  "RUSTSEC-2026-0543",
+  # unsafe-libyaml 0.2.11 — unmaintained, via serde_yaml 0.9 (skill and agent
+  # front matter); no fixed version, and serde_yaml stays. Reviewed 2026-12-07.
+  "RUSTSEC-2024-0449",
 ]

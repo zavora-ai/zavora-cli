@@ -24,7 +24,7 @@ pub fn run_profiles_list(profiles: &ProfilesFile, cfg: &RuntimeConfig) -> Result
     Ok(())
 }
 
-pub fn run_profiles_show(cfg: &RuntimeConfig) -> Result<()> {
+pub async fn run_profiles_show(cfg: &RuntimeConfig) -> Result<()> {
     println!("Active profile: {}", cfg.profile);
     println!("Config path: {}", cfg.config_path);
     println!(
@@ -59,9 +59,15 @@ pub fn run_profiles_show(cfg: &RuntimeConfig) -> Result<()> {
         }
     );
     println!("Session ID: {}", cfg.session_id);
-    println!("Session backend: {:?}", cfg.session_backend);
+    println!(
+        "Session backend: {}",
+        crate::cli::spelled(cfg.session_backend)
+    );
     println!("Session DB URL: {}", display_session_db_url(cfg));
-    println!("Retrieval backend: {:?}", cfg.retrieval_backend);
+    println!(
+        "Retrieval backend: {}",
+        crate::cli::spelled(cfg.retrieval_backend)
+    );
     println!(
         "Retrieval doc path: {}",
         cfg.retrieval_doc_path
@@ -71,7 +77,7 @@ pub fn run_profiles_show(cfg: &RuntimeConfig) -> Result<()> {
     println!("Retrieval max chunks: {}", cfg.retrieval_max_chunks);
     println!("Retrieval max chars: {}", cfg.retrieval_max_chars);
     println!("Retrieval min score: {}", cfg.retrieval_min_score);
-    println!("Tool confirmation mode: {:?}", cfg.tool_confirmation_mode);
+    println!("Mode: {}", crate::doctor::mode_line(cfg).await);
     println!(
         "Tool confirmation required list: {}",
         if cfg.require_confirm_tool.is_empty() {
@@ -94,10 +100,10 @@ pub fn run_profiles_show(cfg: &RuntimeConfig) -> Result<()> {
     println!("Telemetry enabled: {}", cfg.telemetry_enabled);
     println!("Telemetry path: {}", cfg.telemetry_path);
     println!(
-        "Guardrails: input_mode={:?} output_mode={:?} tool_result_mode={:?} terms={} redact_replacement={}",
-        cfg.guardrail_input_mode,
-        cfg.guardrail_output_mode,
-        cfg.guardrail_tool_result_mode,
+        "Guardrails: input_mode={} output_mode={} tool_result_mode={} terms={} redact_replacement={}",
+        crate::cli::spelled(cfg.guardrail_input_mode),
+        crate::cli::spelled(cfg.guardrail_output_mode),
+        crate::cli::spelled(cfg.guardrail_tool_result_mode),
         cfg.guardrail_terms.len(),
         cfg.guardrail_redact_replacement
     );

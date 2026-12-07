@@ -104,6 +104,34 @@ pub async fn session_mode(cfg: &RuntimeConfig) -> WorkMode {
     }
 }
 
+/// What a headless run given `--mode` says when the session already has a
+/// recorded mode, which the run uses instead: `--mode` sets the mode of
+/// sessions without one, and a headless run records nothing.
+pub async fn recorded_mode_note(cfg: &RuntimeConfig) -> Option<String> {
+    let record = mode_store()
+        .get(&cfg.app_name, &cfg.user_id, &cfg.session_id)
+        .await
+        .ok()
+        .flatten()?;
+    let (recorded, requested) = (work_mode(record.mode), cfg.default_mode());
+    if recorded == requested {
+        return None;
+    }
+    let level = if requested.is_at_least_as_strict_as(recorded) {
+        "warning"
+    } else {
+        "note"
+    };
+    Some(format!(
+        "{level}: session '{}' is in {} mode, recorded by `/mode` or an approved plan, and \
+         this run uses it: --mode {requested} applies only to sessions without a recorded mode. \
+         Change the session's mode with `/mode` in the workspace, or run with another \
+         --session-id.",
+        cfg.session_id,
+        recorded.label()
+    ))
+}
+
 /// Sets the session's mode, as a person chose it. Takes effect at the next
 /// tool call.
 ///
@@ -529,6 +557,19 @@ fn build_harness_for(
     let mut plan = sandbox::initial_plan(cfg);
     // Why sandboxed commands ask when they were meant to run unasked.
     let mut asks_because: Option<String> = None;
+    // An enforcer that acts only on paths that exist (bubblewrap) cannot keep
+    // a command from creating a missing protected path, Zavora's included, so
+    // sandboxed commands ask until every one exists.
+    if plan == (sandbox::ShellPlan::Sandbox { auto_allow: true })
+        && sandbox::resolve_enforcer(parts.sandbox_enforcer.clone())
+            .is_some_and(|enforcer| !sandbox::guards_names(enforcer.as_ref()))
+        && !sandbox::missing_protected_names(&parts.workspace).is_empty()
+    {
+        let advice = sandbox::unasked_advice(&parts.workspace);
+        warn_sandboxed_commands_ask(&advice);
+        asks_because = Some(advice);
+        plan = sandbox::ShellPlan::Sandbox { auto_allow: false };
+    }
     loop {
         let builder = assemble(cfg, &parts, &plan, harness_config.clone(), trusted, role)?;
         match builder.build() {
@@ -658,8 +699,24 @@ fn assemble(
         sandbox::ShellPlan::Sandbox { auto_allow } => {
             let config = sandbox::with_enforcer(
                 sandbox::os_sandbox_config(cfg, &root),
+                &root,
                 parts.sandbox_enforcer.clone(),
             );
+            // The restricted token leaves protected paths writable, so every
+            // command already asks there.
+            if !cfg!(windows)
+                && config
+                    .enforcer
+                    .clone()
+                    .or_else(|| sandbox::resolve_enforcer(None))
+                    .is_some_and(|enforcer| !sandbox::guards_names(enforcer.as_ref()))
+            {
+                builder = builder.add_operator_policy(Arc::new(sandbox::UnguardedNames::new(
+                    &root,
+                    *auto_allow,
+                    harness_mode(default_mode),
+                )));
+            }
             builder = builder
                 .shell(adk_harness::ShellIsolation::OsSandbox(config))
                 .fail_if_unavailable()
@@ -673,6 +730,11 @@ fn assemble(
         }
         sandbox::ShellPlan::Host => {}
         sandbox::ShellPlan::Off(_) => builder = builder.without_shell(),
+    }
+    // So does what each session read: an approved edit resumed in another
+    // process runs on the read it was held after.
+    if let Some(records) = held::read_records() {
+        builder = builder.read_records(records);
     }
     if let Some(turns) = parts.max_turns {
         builder = builder.max_iterations(turns.max(1));
@@ -707,7 +769,8 @@ fn assemble(
         let prompter = parts.prompter.clone().unwrap_or_else(|| {
             Arc::new(
                 prompter::ZavoraPrompter::for_config(Arc::new(policy), cfg)
-                    .with_session_rules(store.clone(), cfg),
+                    .with_session_rules(store.clone(), cfg)
+                    .with_protected_paths(&root),
             )
         });
         builder = builder.prompter(prompter).standing_rules(store);

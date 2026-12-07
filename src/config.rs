@@ -678,6 +678,28 @@ pub fn user_config_path() -> Option<PathBuf> {
         .map(|home| PathBuf::from(home).join(".zavora/config.toml"))
 }
 
+/// The configuration files a run reads, as messages name them: the
+/// `--config-path` file when one was named, else your own file and, in a
+/// trusted folder, the project's.
+pub fn configuration_files(config_path: &str) -> String {
+    if config_path_is_explicit() {
+        return format!("'{config_path}'");
+    }
+    let project = project_config_path(config_path);
+    let is_user_file = match (user_config_path(), project.canonicalize()) {
+        (Some(user), Ok(project)) => user.canonicalize().is_ok_and(|user| user == project),
+        _ => false,
+    };
+    if project.exists() && !is_user_file && crate::governance::trust::project_inputs_allowed() {
+        format!(
+            "'~/.zavora/config.toml' and the project's '{}'",
+            project.display()
+        )
+    } else {
+        "'~/.zavora/config.toml'".to_string()
+    }
+}
+
 /// The default project configuration file, relative to the working directory.
 pub const PROJECT_CONFIG_PATH: &str = ".zavora/config.toml";
 
@@ -832,6 +854,47 @@ fn path_stays_inside(raw: &str, workspace: &Path) -> bool {
     true
 }
 
+/// Whether a path a project's `[sandbox] extra_read` names resolves inside
+/// `workspace`, as the sandbox reads it: `~/` is your home directory, a
+/// relative path is under the workspace, and symbolic links are followed as
+/// far as the path exists. A path with `..` is not, since `..` after a link
+/// leaves where the link points.
+fn read_path_stays_inside(raw: &str, workspace: &Path) -> bool {
+    let path = match raw.strip_prefix("~/") {
+        Some(rest) => match std::env::var_os("HOME") {
+            Some(home) => PathBuf::from(home).join(rest),
+            None => return false,
+        },
+        None => workspace.join(raw),
+    };
+    if path
+        .components()
+        .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    let resolve = |path: &Path| {
+        let mut existing = path.to_path_buf();
+        let mut rest = Vec::new();
+        loop {
+            if let Ok(real) = existing.canonicalize() {
+                return rest.iter().rev().fold(real, |real, part| real.join(part));
+            }
+            match (
+                existing.file_name().map(ToOwned::to_owned),
+                existing.parent(),
+            ) {
+                (Some(name), Some(parent)) => {
+                    rest.push(name);
+                    existing = parent.to_path_buf();
+                }
+                _ => return path.to_path_buf(),
+            }
+        }
+    };
+    resolve(&path).starts_with(resolve(workspace))
+}
+
 fn sqlite_url_stays_inside(url: &str, workspace: &Path) -> bool {
     let Some(rest) = url
         .strip_prefix("sqlite://")
@@ -853,7 +916,7 @@ fn sqlite_url_stays_inside(url: &str, workspace: &Path) -> bool {
 /// | An MCP server with the name of a user server | Ignored; the user's definition stays |
 /// | `tool_confirmation_mode`, `mode`, `guardrail_input_mode`, `guardrail_output_mode` | Only when stricter than the user's |
 /// | `guardrail_tool_result_mode` | Only when stricter than the user's, whose default is `redact` (`block` > `redact` > `observe` > `disabled`) |
-/// | `sandbox` | Only to restrict (`crate::governance::sandbox::tighten`) |
+/// | `sandbox` | Only to restrict (`crate::governance::sandbox::tighten`); `extra_read` only inside the project |
 /// | `reviewer` | Only to turn it off or narrow it; never its provider or model (`crate::governance::reviewer::tighten`) |
 /// | `session_db_url`, `telemetry_path`, `retrieval_doc_path` | Only when the path stays inside the project |
 /// | `rag_store` | `project`, `user`, or a directory inside the project |
@@ -977,7 +1040,15 @@ pub fn tighten_project_profile(
             ignored.push("tool_confirmation_mode".to_string());
         }
     }
-    if let Some(project_sandbox) = sandbox {
+    if let Some(mut project_sandbox) = sandbox {
+        // Reading outside the project is yours to grant, as writing is.
+        let asked = project_sandbox.extra_read.len();
+        project_sandbox
+            .extra_read
+            .retain(|path| read_path_stays_inside(path, workspace));
+        if project_sandbox.extra_read.len() < asked {
+            ignored.push("sandbox.extra_read".to_string());
+        }
         let mut merged = base.sandbox.take().unwrap_or_default();
         ignored.extend(crate::governance::sandbox::tighten(
             &mut merged,
@@ -1468,15 +1539,15 @@ pub fn resolve_runtime_config_with_agents(
             names.sort();
             if names.is_empty() {
                 anyhow::anyhow!(
-                    "profile '{}' not found in '{}'. No profiles are defined yet.",
+                    "profile '{}' not found in {}. No profiles are defined yet.",
                     selected,
-                    cli.config_path
+                    configuration_files(&cli.config_path)
                 )
             } else {
                 anyhow::anyhow!(
-                    "profile '{}' not found in '{}'. Available profiles: {}",
+                    "profile '{}' not found in {}. Available profiles: {}",
                     selected,
-                    cli.config_path,
+                    configuration_files(&cli.config_path),
                     names.join(", ")
                 )
             }
@@ -1546,7 +1617,10 @@ pub fn resolve_runtime_config_with_agents(
     // One message rather than a context chain: the CLI prints only the outer
     // message of an error.
     validate_enforced_rules(&profile.permission_rules, &require_confirm_tool).map_err(|error| {
-        anyhow::anyhow!("profile '{selected}' in '{}': {error}", cli.config_path)
+        crate::error::input_error(format!(
+            "profile '{selected}' in {}: {error}",
+            configuration_files(&cli.config_path)
+        ))
     })?;
     let guardrail_terms = {
         let merged = merge_unique_names(&profile.guardrail_terms, &cli.guardrail_term);

@@ -54,7 +54,7 @@ impl std::fmt::Display for RuleError {
             RuleError::UnsupportedContentGlob { list, pattern } => write!(
                 f,
                 "invalid permission rule '{pattern}' in {}: a content pattern may end in one '*' \
-                 (a prefix, such as 'execute_bash:git push*' or 'fs_write:.github/*') or have \
+                 (a prefix, such as 'bash:git push*' or 'write_file:.github/*') or have \
                  none (an exact value); a '*' anywhere else is not supported. Replace it with a \
                  prefix or with one rule per exact value (docs/PERMISSIONS.md, \"Patterns\").",
                 list.key()
@@ -64,10 +64,9 @@ impl std::fmt::Display for RuleError {
                 write!(
                     f,
                     "invalid permission rule '{pattern}' in {}: '{tool}' has no argument a \
-                     content pattern can match. Content patterns apply to execute_bash or bash \
-                     (the command), fs_read, read_file, fs_write, write_file and edit_file (the \
-                     path) and file_edit (the file_path); name the tool alone to cover all of \
-                     its calls.",
+                     content pattern can match. Content patterns apply to bash (the command) \
+                     and read_file, write_file and edit_file (the path), and to their 2.1 \
+                     names; name the tool alone to cover all of its calls.",
                     list.key()
                 )
             }

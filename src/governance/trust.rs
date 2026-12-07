@@ -1030,9 +1030,12 @@ fn folder_and_config(
     config: Option<&Path>,
 ) -> Result<(PathBuf, Option<PathBuf>)> {
     let folder = match path {
-        Some(path) => path
-            .canonicalize()
-            .with_context(|| format!("folder '{}' does not exist", path.display()))?,
+        Some(path) => path.canonicalize().map_err(|error| {
+            crate::error::input_error(format!(
+                "folder '{}' does not exist or cannot be read: {error}",
+                path.display()
+            ))
+        })?,
         None => std::env::current_dir().context("failed to resolve the working directory")?,
     };
     // A folder named on the command line has its own `.zavora/config.toml`.

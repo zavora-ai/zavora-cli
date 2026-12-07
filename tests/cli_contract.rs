@@ -82,6 +82,100 @@ fn setup_without_a_terminal_exits_with_guidance() {
     );
 }
 
+/// A mistake in what was asked exits with 42 and a hint that fits it, never as
+/// an internal error; a server refusing its address says so before it claims to
+/// listen; a missing key names its provider and that provider's key.
+#[test]
+fn user_mistakes_are_input_errors_with_hints_that_fit() {
+    let stderr = |output: &Output| String::from_utf8_lossy(&output.stderr).to_string();
+    for args in [
+        &["setup"][..],
+        &["trust", "grant", "../does-not-exist"],
+        &["agents", "resume", "ar-missing"],
+        &["server", "serve", "--host", "0.0.0.0", "--port", "18942"],
+        &["server", "serve", "--host", "not-an-address"],
+    ] {
+        let output = zavora(args);
+        assert_eq!(output.status.code(), Some(42), "{args:?}: {output:?}");
+        assert!(
+            stderr(&output).contains("[INPUT]")
+                && stderr(&output).contains("Hint: Correct what the message names"),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert!(
+            !String::from_utf8_lossy(&output.stdout).contains("listening"),
+            "{args:?}: {output:?}"
+        );
+    }
+
+    let missing_key = zavora(&["--provider", "openai", "ask", "--no-stdin", "hello"]);
+    assert_eq!(missing_key.status.code(), Some(10), "{missing_key:?}");
+    assert!(
+        stderr(&missing_key).contains("OPENAI_API_KEY is required for OpenAI.")
+            && !stderr(&missing_key).contains("ANTHROPIC_API_KEY"),
+        "{}",
+        stderr(&missing_key)
+    );
+
+    let nothing = zavora(&["approvals", "resume"]);
+    assert_eq!(nothing.status.code(), Some(11), "{nothing:?}");
+    assert!(
+        stderr(&nothing).contains("zavora-cli approvals list shows what a session holds")
+            && !stderr(&nothing).contains("run migrate"),
+        "{}",
+        stderr(&nothing)
+    );
+}
+
+/// Commands that only report leave the working directory as they found it,
+/// and `doctor` reports a rule other commands refuse instead of failing on it,
+/// with the effective mode rather than the deprecated confirmation mode.
+#[test]
+fn reporting_commands_write_nothing_and_doctor_reports_a_bad_rule() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    for args in [
+        &["doctor"][..],
+        &["models"],
+        &["profiles", "show"],
+        &["profiles", "list"],
+    ] {
+        let output = zavora_in(workspace.path(), args);
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {output:?}");
+        assert!(
+            !workspace.path().join(".zavora").exists(),
+            "{args:?} wrote {:?}",
+            std::fs::read_dir(workspace.path().join(".zavora")).map(|entries| entries
+                .flatten()
+                .map(|entry| entry.path())
+                .collect::<Vec<_>>())
+        );
+    }
+
+    let home = tempfile::tempdir().expect("home");
+    std::fs::create_dir_all(home.path().join(".zavora")).unwrap();
+    std::fs::write(
+        home.path().join(".zavora/config.toml"),
+        "[profiles.default.permission_rules]\nalways_deny = [\"fs_read:*.env\"]\n",
+    )
+    .unwrap();
+    let doctor = zavora_in(home.path(), &["doctor"]);
+    assert_eq!(doctor.status.code(), Some(0), "{doctor:?}");
+    let stdout = String::from_utf8_lossy(&doctor.stdout);
+    assert!(
+        stdout.contains(
+            "Configuration: profile 'default' in '~/.zavora/config.toml': invalid permission rule \
+             'fs_read:*.env'"
+        ) && stdout.contains("'bash:git push*'")
+            && stdout.contains("Mode: BUILD (`ask`), the starting mode of new sessions")
+            && !stdout.contains("McpOnly")
+            && !stdout.contains("Disabled"),
+        "{stdout}"
+    );
+    let ask = zavora_in(home.path(), &["ask", "--no-stdin", "hello"]);
+    assert_eq!(ask.status.code(), Some(42), "{ask:?}");
+}
+
 /// D-M10: the prompt ceiling is configurable and an oversized prompt is an
 /// input error (exit 42), reported before any model request.
 #[test]
@@ -485,6 +579,62 @@ impl MockAnthropic {
                             serde_json::json!({ "type": "message_delta", "delta": { "stop_reason": "tool_use", "stop_sequence": null }, "usage": { "output_tokens": 1 } }),
                         );
                     }
+                } else if body.contains("make a plan") {
+                    // Leaves PLAN with a plan; a plan exit the mode refuses
+                    // comes back to the stand-in as a tool result.
+                    if body.contains("toolu_plan") {
+                        sse += &text("the plan exit came back");
+                    } else {
+                        sse += &event(
+                            "content_block_start",
+                            serde_json::json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "tool_use", "id": "toolu_plan", "name": "exit_plan_mode", "input": {} } }),
+                        );
+                        sse += &event(
+                            "content_block_delta",
+                            serde_json::json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "input_json_delta", "partial_json": "{\"plan\":\"Step 1: write a.txt\"}" } }),
+                        );
+                        sse += &event(
+                            "content_block_stop",
+                            serde_json::json!({ "type": "content_block_stop", "index": 0 }),
+                        );
+                        sse += &event(
+                            "message_delta",
+                            serde_json::json!({ "type": "message_delta", "delta": { "stop_reason": "tool_use", "stop_sequence": null }, "usage": { "output_tokens": 1 } }),
+                        );
+                    }
+                } else if body.contains("edit the notes") {
+                    // Reads notes.txt, then edits it: the edit is held, and a
+                    // resumed process must find the read it was held after.
+                    let call = |id: &str, name: &str, input: serde_json::Value| {
+                        event(
+                            "content_block_start",
+                            serde_json::json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "tool_use", "id": id, "name": name, "input": {} } }),
+                        ) + &event(
+                            "content_block_delta",
+                            serde_json::json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "input_json_delta", "partial_json": input.to_string() } }),
+                        ) + &event(
+                            "content_block_stop",
+                            serde_json::json!({ "type": "content_block_stop", "index": 0 }),
+                        ) + &event(
+                            "message_delta",
+                            serde_json::json!({ "type": "message_delta", "delta": { "stop_reason": "tool_use", "stop_sequence": null }, "usage": { "output_tokens": 1 } }),
+                        )
+                    };
+                    if body.contains("toolu_edit") {
+                        sse += &text("done");
+                    } else if body.contains("toolu_read") {
+                        sse += &call(
+                            "toolu_edit",
+                            "edit_file",
+                            serde_json::json!({ "path": "notes.txt", "old_string": "beta", "new_string": "gamma" }),
+                        );
+                    } else {
+                        sse += &call(
+                            "toolu_read",
+                            "read_file",
+                            serde_json::json!({ "path": "notes.txt" }),
+                        );
+                    }
                 } else if body.contains("held.txt") || body.contains("deploy-notes.txt") {
                     sse += &text(if body.contains("tool_result") {
                         "done"
@@ -558,6 +708,11 @@ impl MockAnthropic {
         self.issued.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// How many requests the stand-in received.
+    fn requests(&self) -> usize {
+        self.bodies.lock().unwrap().len()
+    }
+
     /// The last request the stand-in received.
     fn last_body(&self) -> String {
         self.bodies
@@ -586,16 +741,20 @@ fn deploy_key() -> String {
 }
 
 fn zavora_mocked(home: &std::path::Path, url: &str, args: &[&str]) -> Output {
+    zavora_mocked_in(home, url, Some("ask"), args)
+}
+
+/// Runs the binary against the stand-in, in `mode` when one is given.
+fn zavora_mocked_in(
+    home: &std::path::Path,
+    url: &str,
+    mode: Option<&str>,
+    args: &[&str],
+) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_zavora-cli"));
     command
-        .args([
-            "--provider",
-            "anthropic",
-            "--model",
-            "claude-sonnet-5-5",
-            "--mode",
-            "ask",
-        ])
+        .args(["--provider", "anthropic", "--model", "claude-sonnet-5-5"])
+        .args(mode.map(|mode| ["--mode", mode]).iter().flatten())
         .args(args)
         .current_dir(home)
         .env_clear()
@@ -615,6 +774,126 @@ fn assert_exit(output: &Output, code: i32) {
         "stdout: {}\nstderr: {}",
         String::from_utf8_lossy(&output.stdout),
         stderr_of(output)
+    );
+}
+
+/// A new prompt to a session whose calls wait for a decision is not sent: the
+/// run lists the waiting calls and exits with 20 (the server answers 409)
+/// without a model call.
+#[test]
+fn a_new_prompt_waits_for_the_sessions_held_calls() {
+    use serde_json::json;
+    let home = tempfile::tempdir().unwrap();
+    let mock = MockAnthropic::start();
+    assert_exit(
+        &zavora_mocked(home.path(), &mock.url, &["ask", "write the file"]),
+        20,
+    );
+    let requests = mock.requests();
+
+    let again = zavora_mocked(home.path(), &mock.url, &["ask", "something else"]);
+    assert_exit(&again, 20);
+    assert!(
+        String::from_utf8_lossy(&again.stdout).contains("Held for approval (1)")
+            && stderr_of(&again).contains("so this prompt was not sent"),
+        "{}\n{}",
+        String::from_utf8_lossy(&again.stdout),
+        stderr_of(&again)
+    );
+    let json_run = zavora_mocked(
+        home.path(),
+        &mock.url,
+        &["--output-format", "json", "ask", "something else"],
+    );
+    assert_exit(&json_run, 20);
+    let document: serde_json::Value =
+        serde_json::from_slice(&json_run.stdout).expect("one JSON document");
+    assert_eq!(
+        (
+            &document["response"],
+            &document["pending_approvals"][0]["tool"]
+        ),
+        (&json!(""), &json!("write_file")),
+        "{document}"
+    );
+
+    let server = ServerUnderTest::start_with(home.path(), &mock.url, None);
+    let (status, body) = server.request(
+        "POST",
+        "/v1/ask",
+        None,
+        Some(json!({ "prompt": "something else", "session_id": "default-session" })),
+    );
+    assert_eq!(status, 409, "{body}\n{}", server.stderr());
+    assert_eq!(
+        mock.requests(),
+        requests,
+        "a prompt was sent: {}",
+        mock.last_body()
+    );
+}
+
+/// A `--mode plan` run holds its plan exit; resumed without `--mode`, the
+/// approved exit is decided in PLAN, where it was held, and leaves the session
+/// in BUILD. A later `--mode plan` run is told the session's recorded mode wins.
+#[test]
+fn an_approved_plan_exit_resumes_in_the_mode_it_was_held_in() {
+    let home = tempfile::tempdir().unwrap();
+    let mock = MockAnthropic::start();
+
+    let held = zavora_mocked_in(
+        home.path(),
+        &mock.url,
+        Some("plan"),
+        &["ask", "make a plan"],
+    );
+    assert_exit(&held, 20);
+    assert!(
+        String::from_utf8_lossy(&held.stdout).contains("exit_plan_mode"),
+        "{}",
+        String::from_utf8_lossy(&held.stdout)
+    );
+    assert_exit(
+        &zavora_mocked_in(home.path(), &mock.url, None, &["approvals", "approve", "1"]),
+        0,
+    );
+
+    let resumed = zavora_mocked_in(home.path(), &mock.url, None, &["approvals", "resume"]);
+    assert_exit(&resumed, 0);
+    let stdout = String::from_utf8_lossy(&resumed.stdout);
+    assert!(
+        stdout.contains("The plan is approved. The session is now in BUILD mode")
+            && stdout.contains("`zavora-cli ask \"...\"`"),
+        "{stdout}"
+    );
+    assert!(
+        !mock.last_body().contains("toolu_plan"),
+        "the plan exit was refused and sent back to the model: {}",
+        mock.last_body()
+    );
+    let modes = std::fs::read_dir(home.path().join(".zavora/modes"))
+        .expect("the approved plan recorded a mode")
+        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect::<Vec<_>>();
+    assert!(
+        modes.len() == 1 && modes[0].contains("\"ask\""),
+        "{modes:?}"
+    );
+
+    let next = zavora_mocked_in(
+        home.path(),
+        &mock.url,
+        Some("plan"),
+        &["ask", "make a plan"],
+    );
+    assert!(
+        stderr_of(&next).contains(
+            "warning: session 'default-session' is in BUILD mode, recorded by `/mode` or an \
+             approved plan, and this run uses it: --mode plan applies only to sessions without \
+             a recorded mode"
+        ),
+        "{}",
+        stderr_of(&next)
     );
 }
 
@@ -684,6 +963,181 @@ fn a_held_call_is_approved_from_another_process_and_resumed() {
         "{}",
         stderr_of(&again)
     );
+}
+
+/// D2 (2.2.0 release candidate): `-o json` on a held run printed the result
+/// document and then an error document. A held run writes exactly one
+/// document (and one `result` event in `stream-json`), and exits with 20.
+#[test]
+fn a_held_run_writes_exactly_one_document() {
+    let home = tempfile::tempdir().unwrap();
+    let mock = MockAnthropic::start();
+    let held = zavora_mocked(
+        home.path(),
+        &mock.url,
+        &["--output-format", "json", "ask", "write the file"],
+    );
+    assert_exit(&held, 20);
+    let document = stdout_json(&held);
+    assert_eq!(document["type"], "result", "{document}");
+    assert_eq!(document["success"], false, "{document}");
+    assert_eq!(document["pending_approvals"][0]["tool"], "write_file");
+
+    let streamed = zavora_mocked(
+        home.path(),
+        &mock.url,
+        &["--output-format", "stream-json", "ask", "write the file"],
+    );
+    assert_exit(&streamed, 20);
+    let stdout = String::from_utf8_lossy(&streamed.stdout);
+    let events: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap_or_else(|error| panic!("{error}: {line}")))
+        .collect();
+    let kinds: Vec<&str> = events
+        .iter()
+        .filter_map(|event| event["type"].as_str())
+        .collect();
+    assert_eq!(kinds.last(), Some(&"result"), "{stdout}");
+    assert!(!kinds.contains(&"error"), "{stdout}");
+}
+
+/// D4 (2.2.0 release candidate): the held-call hints named `zavora-cli
+/// approvals ...` without the run's `--session-id`, which decides another
+/// session's calls.
+#[test]
+fn held_call_hints_name_the_runs_session() {
+    let home = tempfile::tempdir().unwrap();
+    let mock = MockAnthropic::start();
+    let held = zavora_mocked(
+        home.path(),
+        &mock.url,
+        &["--session-id", "notes-run", "ask", "write the file"],
+    );
+    assert_exit(&held, 20);
+    let stdout = String::from_utf8_lossy(&held.stdout);
+    assert!(
+        stdout.contains("`zavora-cli --session-id notes-run approvals approve N`")
+            && stdout.contains("`zavora-cli --session-id notes-run approvals resume`"),
+        "{stdout}"
+    );
+    assert!(
+        stderr_of(&held).contains("`zavora-cli --session-id notes-run approvals list`"),
+        "{}",
+        stderr_of(&held)
+    );
+    let approved = zavora_mocked(
+        home.path(),
+        &mock.url,
+        &["--session-id", "notes-run", "approvals", "approve", "1"],
+    );
+    assert_exit(&approved, 0);
+    assert!(
+        String::from_utf8_lossy(&approved.stdout)
+            .contains("`zavora-cli --session-id notes-run approvals resume`"),
+        "{}",
+        String::from_utf8_lossy(&approved.stdout)
+    );
+}
+
+/// D16 (2.2.0 release candidate): an `edit_file` held after a `read_file`
+/// failed with `devtools.not_read` when approved and resumed by another
+/// process, and the resume exited 0 with the file unchanged. The read is kept
+/// with the held call, so the approved edit runs.
+#[test]
+fn an_approved_held_edit_runs_when_another_process_resumes_it() {
+    let home = tempfile::tempdir().unwrap();
+    let mock = MockAnthropic::start();
+    std::fs::write(home.path().join("notes.txt"), "alpha\nbeta\n").unwrap();
+
+    let held = zavora_mocked(home.path(), &mock.url, &["ask", "edit the notes"]);
+    assert_exit(&held, 20);
+    assert_exit(
+        &zavora_mocked(home.path(), &mock.url, &["approvals", "approve", "1"]),
+        0,
+    );
+    let resumed = zavora_mocked(home.path(), &mock.url, &["approvals", "resume"]);
+    assert_exit(&resumed, 0);
+    assert_eq!(
+        std::fs::read_to_string(home.path().join("notes.txt")).unwrap(),
+        "alpha\ngamma\n"
+    );
+}
+
+/// D16: a file changed between the hold and the resume is not edited blindly:
+/// the approved edit fails, and so does the resume (exit 12), naming the call.
+#[test]
+fn an_approved_held_edit_of_a_changed_file_fails_the_resume() {
+    let home = tempfile::tempdir().unwrap();
+    let mock = MockAnthropic::start();
+    std::fs::write(home.path().join("notes.txt"), "alpha\nbeta\n").unwrap();
+
+    assert_exit(
+        &zavora_mocked(home.path(), &mock.url, &["ask", "edit the notes"]),
+        20,
+    );
+    std::fs::write(home.path().join("notes.txt"), "alpha\nbeta\ndelta\n").unwrap();
+    assert_exit(
+        &zavora_mocked(home.path(), &mock.url, &["approvals", "approve", "1"]),
+        0,
+    );
+    let resumed = zavora_mocked(
+        home.path(),
+        &mock.url,
+        &["--output-format", "json", "approvals", "resume"],
+    );
+    assert_exit(&resumed, 12);
+    let document = stdout_json(&resumed);
+    assert_eq!(document["type"], "error", "{document}");
+    assert!(
+        document["error"]["message"].as_str().is_some_and(
+            |message| message.contains("edit_file") && message.contains("did not complete")
+        ),
+        "{document}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(home.path().join("notes.txt")).unwrap(),
+        "alpha\nbeta\ndelta\n",
+        "a changed file was edited"
+    );
+}
+
+/// D16: a background agent's approved edit runs when its worker resumes in a
+/// new process, and the run completes; an edit that cannot run fails the run
+/// instead of completing it.
+#[test]
+fn a_background_agents_approved_edit_runs_or_fails_the_run() {
+    for changed in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let mock = MockAnthropic::start();
+        std::fs::write(home.path().join("notes.txt"), "alpha\nbeta\n").unwrap();
+        let run_id = spawn_background_agent(home.path(), &mock.url, "edit the notes");
+        wait_for_run(home.path(), &mock.url, &run_id, "awaiting_approval");
+        if changed {
+            std::fs::write(home.path().join("notes.txt"), "alpha\nbeta\ndelta\n").unwrap();
+        }
+        assert_exit(
+            &zavora_mocked(
+                home.path(),
+                &mock.url,
+                &["approvals", "approve", "1", "--run", &run_id],
+            ),
+            0,
+        );
+        assert_exit(
+            &zavora_mocked(home.path(), &mock.url, &["agents", "resume", &run_id]),
+            0,
+        );
+        let notes = || std::fs::read_to_string(home.path().join("notes.txt")).unwrap();
+        if changed {
+            let run = wait_for_run(home.path(), &mock.url, &run_id, "failed");
+            assert!(run.to_string().contains("did not complete"), "{run}");
+            assert_eq!(notes(), "alpha\nbeta\ndelta\n", "a changed file was edited");
+        } else {
+            wait_for_run(home.path(), &mock.url, &run_id, "completed");
+            assert_eq!(notes(), "alpha\ngamma\n");
+        }
+    }
 }
 
 /// Requirement 7.8: an agent's `pre_tool` hook runs for the harness's tools,
@@ -935,13 +1389,19 @@ impl ServerUnderTest {
     const TOKEN: &'static str = "test-token";
 
     fn start(home: &std::path::Path, url: &str) -> Self {
+        Self::start_with(home, url, Some(Self::TOKEN))
+    }
+
+    /// The server with `token` as its `ZAVORA_SERVER_AUTH_TOKEN`, or none.
+    fn start_with(home: &std::path::Path, url: &str, token: Option<&str>) -> Self {
         // An ephemeral port, released for the server to bind.
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .and_then(|listener| listener.local_addr())
             .expect("a free port")
             .port();
         let stderr = home.join("server.stderr");
-        let child = Command::new(env!("CARGO_BIN_EXE_zavora-cli"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_zavora-cli"));
+        command
             .args([
                 "--provider",
                 "anthropic",
@@ -960,8 +1420,11 @@ impl ServerUnderTest {
             .env("HOME", home)
             .env("ANTHROPIC_API_KEY", "mock-not-a-key")
             .env("ANTHROPIC_BASE_URL", url)
-            .env("ANTHROPIC_ALLOW_INSECURE_HTTP", "1")
-            .env("ZAVORA_SERVER_AUTH_TOKEN", Self::TOKEN)
+            .env("ANTHROPIC_ALLOW_INSECURE_HTTP", "1");
+        if let Some(token) = token {
+            command.env("ZAVORA_SERVER_AUTH_TOKEN", token);
+        }
+        let child = command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(std::fs::File::create(&stderr).expect("stderr file"))
@@ -1003,13 +1466,24 @@ impl ServerUnderTest {
         token: Option<&str>,
         body: Option<serde_json::Value>,
     ) -> (u16, serde_json::Value) {
+        let body = body.map(|body| body.to_string()).unwrap_or_default();
+        self.request_raw(method, path, token, &body)
+    }
+
+    /// Sends `body` as it is, JSON or not.
+    fn request_raw(
+        &self,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: &str,
+    ) -> (u16, serde_json::Value) {
         use std::io::{Read, Write};
         let mut stream =
             std::net::TcpStream::connect(("127.0.0.1", self.port)).expect("server reachable");
         stream
             .set_read_timeout(Some(Duration::from_secs(120)))
             .unwrap();
-        let body = body.map(|body| body.to_string()).unwrap_or_default();
         let auth = token
             .map(|token| format!("Authorization: Bearer {token}\r\n"))
             .unwrap_or_default();
@@ -1049,6 +1523,31 @@ impl Drop for ServerUnderTest {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// A request body that is not the JSON an endpoint takes answers `400` with
+/// `{"error"}`, as every other error does.
+#[test]
+fn a_body_that_is_not_json_answers_a_json_error() {
+    let home = tempfile::tempdir().unwrap();
+    let mock = MockAnthropic::start();
+    let server = ServerUnderTest::start_with(home.path(), &mock.url, None);
+    for (path, body) in [
+        ("/v1/ask", "{not json"),
+        ("/v1/ask", "[\"a list\"]"),
+        ("/v1/interrupt", "{not json"),
+        ("/v1/a2a/ping", "{}"),
+    ] {
+        let (status, answer) = server.request_raw("POST", path, None, body);
+        assert_eq!(status, 400, "{path} {body}: {answer}\n{}", server.stderr());
+        assert!(
+            answer["error"]
+                .as_str()
+                .is_some_and(|error| error.starts_with("invalid request body: ")),
+            "{path} {body}: {answer}"
+        );
+    }
+    assert_eq!(mock.requests(), 0);
 }
 
 /// `server serve` holds the edit a run needs approval for and answers 409 with
@@ -1178,7 +1677,78 @@ fn the_server_holds_calls_and_resumes_them_after_a_decision() {
     }
 }
 
-/// A line-delimited JSON-RPC client of `zavora-cli mcp serve` over stdio.
+/// D4 and D16 on the server (2.2.0 release candidate): without a token the
+/// `409` pointed to `POST /v1/approvals/{id}/approve`, which answers `403`; it
+/// now names the command the server's user decides with. An edit held after a
+/// read runs when approved and resumed after a restart, and one whose file
+/// changed meanwhile answers `422` instead of `200`.
+#[test]
+fn the_server_resumes_an_approved_edit_in_a_new_process() {
+    use serde_json::json;
+    let home = tempfile::tempdir().unwrap();
+    let mock = MockAnthropic::start();
+    std::fs::write(home.path().join("notes.txt"), "alpha\nbeta\n").unwrap();
+    let server = ServerUnderTest::start_with(home.path(), &mock.url, None);
+    let ask = |server: &ServerUnderTest, session: &str| {
+        server.request(
+            "POST",
+            "/v1/ask",
+            None,
+            Some(json!({ "prompt": "edit the notes", "session_id": session })),
+        )
+    };
+    let (status, body) = ask(&server, "edits");
+    assert_eq!(status, 409, "{body}\n{}", server.stderr());
+    let error = body["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("`zavora-cli --session-id edits approvals approve N`")
+            && !error.contains("POST /v1/approvals"),
+        "{body}"
+    );
+    drop(server);
+    assert_exit(
+        &zavora_mocked(
+            home.path(),
+            &mock.url,
+            &["--session-id", "edits", "approvals", "approve", "1"],
+        ),
+        0,
+    );
+    let server = ServerUnderTest::start_with(home.path(), &mock.url, None);
+    let (status, body) = server.request("POST", "/v1/sessions/edits/resume", None, None);
+    assert_eq!(status, 200, "{body}\n{}", server.stderr());
+    assert_eq!(
+        std::fs::read_to_string(home.path().join("notes.txt")).unwrap(),
+        "alpha\ngamma\n"
+    );
+
+    std::fs::write(home.path().join("notes.txt"), "alpha\nbeta\n").unwrap();
+    let (status, _) = ask(&server, "changed");
+    assert_eq!(status, 409);
+    std::fs::write(home.path().join("notes.txt"), "alpha\nbeta\ndelta\n").unwrap();
+    assert_exit(
+        &zavora_mocked(
+            home.path(),
+            &mock.url,
+            &["--session-id", "changed", "approvals", "approve", "1"],
+        ),
+        0,
+    );
+    let (status, body) = server.request("POST", "/v1/sessions/changed/resume", None, None);
+    assert_eq!(status, 422, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("edit_file")),
+        "{body}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(home.path().join("notes.txt")).unwrap(),
+        "alpha\nbeta\ndelta\n"
+    );
+}
+
+/// A line-delimited JSON-RPC client of a `zavora-cli` MCP server over stdio.
 struct McpClient {
     child: std::process::Child,
     stdin: std::process::ChildStdin,
@@ -1191,10 +1761,28 @@ impl McpClient {
     /// Starts `mcp serve` in `home` for session `session` and initializes it,
     /// declaring the elicitation capability when `elicitation`.
     fn start(home: &std::path::Path, session: &str, elicitation: bool) -> Self {
+        let mut client = Self::launch(
+            home,
+            &["--mode", "ask", "--session-id", session, "mcp", "serve"],
+            session,
+        );
+        let capabilities = if elicitation {
+            serde_json::json!({ "elicitation": {} })
+        } else {
+            serde_json::json!({})
+        };
+        let initialized = client.initialize(capabilities);
+        assert!(initialized.get("result").is_some(), "{initialized}");
+        client
+    }
+
+    /// Starts `zavora-cli ARGS` in `home` as an MCP server, its stderr kept in
+    /// `home/NAME.stderr`.
+    fn launch(home: &std::path::Path, args: &[&str], name: &str) -> Self {
         use std::io::BufRead;
-        let stderr = home.join(format!("{session}.stderr"));
+        let stderr = home.join(format!("{name}.stderr"));
         let mut child = Command::new(env!("CARGO_BIN_EXE_zavora-cli"))
-            .args(["--mode", "ask", "--session-id", session, "mcp", "serve"])
+            .args(args)
             .current_dir(home)
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -1217,19 +1805,18 @@ impl McpClient {
                 }
             }
         });
-        let mut client = Self {
+        Self {
             child,
             stdin,
             lines,
             next_id: 1,
             stderr,
-        };
-        let capabilities = if elicitation {
-            serde_json::json!({ "elicitation": {} })
-        } else {
-            serde_json::json!({})
-        };
-        let id = client.request(
+        }
+    }
+
+    /// Initializes the session and returns the server's `initialize` response.
+    fn initialize(&mut self, capabilities: serde_json::Value) -> serde_json::Value {
+        let id = self.request(
             "initialize",
             serde_json::json!({
                 "protocolVersion": "2025-06-18",
@@ -1237,10 +1824,9 @@ impl McpClient {
                 "clientInfo": { "name": "contract-test", "version": "1" },
             }),
         );
-        let initialized = client.response(id);
-        assert!(initialized.get("result").is_some(), "{initialized}");
-        client.send(serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
-        client
+        let initialized = self.response(id);
+        self.send(serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+        initialized
     }
 
     fn send(&mut self, message: serde_json::Value) {
@@ -1322,6 +1908,69 @@ fn tool_text(response: &serde_json::Value) -> String {
         .to_string()
 }
 
+/// D18 (2.2.0 release candidate): each linked office server reports its own
+/// crate name and the version `Cargo.lock` links, not `rmcp`.
+#[cfg(feature = "bundled-artifacts")]
+#[test]
+fn linked_office_servers_report_the_linked_versions() {
+    let home = tempfile::tempdir().expect("home");
+    let lock = include_str!("../Cargo.lock");
+    for (id, package) in [
+        ("docx-mcp", "docx-mcp-server"),
+        ("mcp-slides", "slides-mcp-server"),
+        ("worksheet-mcp", "excel-mcp-server"),
+        ("mcp-pdf", "mcp-pdf"),
+    ] {
+        let mut server = McpClient::launch(home.path(), &["essentials", "serve", id], id);
+        let initialized = server.initialize(serde_json::json!({}));
+        let info = &initialized["result"]["serverInfo"];
+        assert_eq!(info["name"], package, "{initialized}");
+        let version = info["version"].as_str().expect("a version");
+        assert!(
+            lock.contains(&format!("name = \"{package}\"\nversion = \"{version}\"")),
+            "{package} reports {version}, which Cargo.lock does not link"
+        );
+    }
+}
+
+/// The linked Word server writes inside the directory Zavora runs in and
+/// replaces an existing file only when the document opened or wrote it, or
+/// the call passes `overwrite: true`; it asks nothing through elicitation.
+#[cfg(feature = "bundled-artifacts")]
+#[test]
+fn the_word_server_replaces_another_file_only_with_overwrite() {
+    let home = tempfile::tempdir().expect("home");
+    let mut server = McpClient::launch(home.path(), &["essentials", "serve", "docx-mcp"], "docx");
+    let initialized = server.initialize(serde_json::json!({ "elicitation": {} }));
+    assert!(initialized.get("result").is_some(), "{initialized}");
+    let mut handle = || {
+        let id = server.call("create_document", serde_json::json!({}));
+        let created: serde_json::Value =
+            serde_json::from_str(&tool_text(&server.response(id))).expect("a handle");
+        created["handle"].as_str().expect("a handle").to_string()
+    };
+    let (first, second) = (handle(), handle());
+    let mut save = |document: &str, overwrite: Option<bool>| {
+        let mut arguments =
+            serde_json::json!({ "document_handle": document, "output_path": "report.docx" });
+        if let Some(overwrite) = overwrite {
+            arguments["overwrite"] = overwrite.into();
+        }
+        let id = server.call("save_document", arguments);
+        server.response(id)
+    };
+    let saved = save(&first, None);
+    assert_ne!(saved["result"]["isError"], true, "{saved}");
+    assert!(home.path().join("report.docx").is_file());
+    let again = save(&first, None);
+    assert_ne!(again["result"]["isError"], true, "{again}");
+    let refused = save(&second, None);
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert!(tool_text(&refused).contains("overwrite: true"), "{refused}");
+    let replaced = save(&second, Some(true));
+    assert_ne!(replaced["result"]["isError"], true, "{replaced}");
+}
+
 /// A client without elicitation: an edit BUILD asks about is held with the
 /// command that approves it. The server restarts, the call is approved from
 /// another process, and the client's repeated call to the restarted server on
@@ -1368,6 +2017,13 @@ fn mcp_serve_holds_calls_for_a_client_that_cannot_be_asked() {
         .output()
         .expect("approvals approve runs");
     assert_eq!(approved.status.code(), Some(0), "{}", stderr_of(&approved));
+    // No run waits to be resumed: the client calls the tool again.
+    let said = String::from_utf8_lossy(&approved.stdout);
+    assert!(
+        said.contains("The MCP client continues by calling the tool again")
+            && !said.contains("resume"),
+        "{said}"
+    );
 
     let mut client = McpClient::start(home.path(), "mcp-held", false);
     let id = client.call("write_file", args);

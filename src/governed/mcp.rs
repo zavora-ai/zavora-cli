@@ -90,6 +90,12 @@ pub fn session_id(cfg: &RuntimeConfig) -> String {
 
 /// The global flags that point `zavora-cli approvals` at `cfg`'s session.
 pub fn approvals_flags(cfg: &RuntimeConfig) -> String {
+    session_flags(cfg, true)
+}
+
+/// The global flags that select `cfg`'s profile, app, user and session, each
+/// only when it is not the default; `--session-id` always when `always_session`.
+pub fn session_flags(cfg: &RuntimeConfig, always_session: bool) -> String {
     let mut flags = String::new();
     if cfg.profile != "default" {
         flags.push_str(&format!("--profile {} ", quote(&cfg.profile)));
@@ -100,8 +106,10 @@ pub fn approvals_flags(cfg: &RuntimeConfig) -> String {
     if cfg.user_id != "local-user" {
         flags.push_str(&format!("--user-id {} ", quote(&cfg.user_id)));
     }
-    flags.push_str(&format!("--session-id {}", quote(&cfg.session_id)));
-    flags
+    if always_session || cfg.session_id != "default-session" {
+        flags.push_str(&format!("--session-id {}", quote(&cfg.session_id)));
+    }
+    flags.trim_end().to_string()
 }
 
 fn quote(text: &str) -> String {

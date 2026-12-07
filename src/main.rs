@@ -92,6 +92,8 @@ async fn main() -> Result<()> {
     if let Err(err) = run_cli(cli).await {
         if output_format == OutputFormat::Text {
             eprintln!("{}", format_cli_error(&err, show_sensitive_config));
+        } else if zavora_cli::error::is_reported(&err) {
+            // The command's one document already says why it stopped.
         } else if let Err(render_error) =
             write_structured_error(output_format, &err, show_sensitive_config)
         {
@@ -142,7 +144,7 @@ async fn run_approvals(
                         cfg.session_id
                     );
                 } else {
-                    println!("{}", held::pending_text(&pending));
+                    println!("{}", held::pending_text(cfg, &pending));
                 }
             } else {
                 println!(
@@ -167,6 +169,26 @@ async fn run_approvals(
             // Resuming continues the session's history, where the held calls
             // are; a session without it would start an empty conversation.
             held::resumable(cfg, &build_session_service(cfg).await?).await?;
+            // And its mode: without a mode recorded for the session or a
+            // `--mode` here, the run continues in the mode it held calls in.
+            let mut resumed_cfg = cfg.clone();
+            if !headless_options.explicit_mode
+                && zavora_cli::governed::mode_store()
+                    .get(&cfg.app_name, &cfg.user_id, &cfg.session_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_none()
+                && let Some(mode) = held::held_mode(cfg)
+            {
+                resumed_cfg.mode = Some(mode);
+            }
+            let cfg = &resumed_cfg;
+            if headless_options.explicit_mode
+                && let Some(note) = zavora_cli::governed::recorded_mode_note(cfg).await
+            {
+                eprintln!("{note}");
+            }
             let (model, provider, model_name) = resolve_model(cfg)?;
             let runtime_tools = resolve_runtime_tools(cfg).await;
             let run_config = governed_run_config(cfg, &runtime_tools);
@@ -343,15 +365,25 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
     zavora_cli::governance::trust::install(project_trust);
     let mut profiles = load_run_profiles(&cli.config_path)?;
 
+    // Commands that only report leave the working directory as they found
+    // it: no memory database, no telemetry file.
+    let reports_only = matches!(
+        cli.command,
+        Some(Commands::Doctor | Commands::Models | Commands::Profiles { .. })
+    );
+
     // Initialize SQLite memory (eager, before any tool use)
     // Use ADK-Rust v2 project-scoped memory to isolate workspaces.
-    let memory_result = if let Some(project_id) = zavora_cli::agents::memory::detect_project_id() {
-        zavora_cli::agents::memory::init_with_project(&project_id).await
-    } else {
-        zavora_cli::agents::memory::init().await
-    };
-    if let Err(e) = memory_result {
-        tracing::warn!("Memory init failed: {e}");
+    if !reports_only {
+        let memory_result =
+            if let Some(project_id) = zavora_cli::agents::memory::detect_project_id() {
+                zavora_cli::agents::memory::init_with_project(&project_id).await
+            } else {
+                zavora_cli::agents::memory::init().await
+            };
+        if let Err(e) = memory_result {
+            tracing::warn!("Memory init failed: {e}");
+        }
     }
 
     // Auto-setup: trigger onboarding wizard for commands that need a provider
@@ -394,12 +426,36 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
     } else {
         None
     };
-    let mut cfg = resolve_runtime_config_with_agents(
+    let resolved = resolve_runtime_config_with_agents(
         &cli,
         &profiles,
         &resolved_agents,
         selected_agent_name.as_deref(),
-    )?;
+    );
+    // `doctor` diagnoses what other commands refuse: an unenforceable rule is
+    // its first finding, and the rest is checked without the rules.
+    let mut config_problem = None;
+    let mut cfg = match resolved {
+        Err(error)
+            if matches!(cli.command, Some(Commands::Doctor))
+                && error.to_string().contains("invalid permission rule") =>
+        {
+            for profile in profiles.profiles.values_mut() {
+                profile.permission_rules.always_deny.clear();
+                profile.permission_rules.always_ask.clear();
+                profile.require_confirm_tool.clear();
+            }
+            cli.require_confirm_tool.clear();
+            config_problem = Some(error.to_string());
+            resolve_runtime_config_with_agents(
+                &cli,
+                &profiles,
+                &resolved_agents,
+                selected_agent_name.as_deref(),
+            )?
+        }
+        resolved => resolved?,
+    };
     let configured_mcp_names = cfg
         .mcp_servers
         .iter()
@@ -413,13 +469,15 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
     #[cfg(feature = "rag")]
     zavora_cli::rag::install_settings(zavora_cli::rag::RagSettings::from_config(&cfg, &cwd));
     let command = command_label(cli.command.as_ref().unwrap_or(&Commands::Chat));
-    let telemetry = TelemetrySink::new(&cfg, command.clone());
+    let mut telemetry = TelemetrySink::new(&cfg, command.clone());
+    telemetry.enabled &= !reports_only;
     let headless_options = HeadlessOptions {
         output_format: cli.output_format,
         input_files: cli.input_files.clone(),
         read_stdin: cli.stdin,
         no_stdin: cli.no_stdin,
         always_approve: cli.always_approve,
+        explicit_mode: cli.mode.is_some(),
     };
     let automation_command = matches!(
         cli.command,
@@ -468,6 +526,7 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
             })
     ) {
         zavora_cli::governed::held::init().await?;
+        zavora_cli::governed::held::init_read_records().await?;
     }
     let started_at = Instant::now();
     telemetry.emit(
@@ -551,6 +610,11 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
             )?;
             let run_config = holding_run_config(run_config, headless_options.always_approve);
             let runner = build_runner_with_run_config(agent, &cfg, Some(run_config)).await?;
+            if headless_options.explicit_mode
+                && let Some(note) = zavora_cli::governed::recorded_mode_note(&cfg).await
+            {
+                eprintln!("{note}");
+            }
             let retrieval = retrieval_service
                 .as_deref()
                 .context("retrieval service should be initialized for ask command")?;
@@ -685,7 +749,7 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
             Ok(())
         }
         Commands::Doctor => {
-            run_doctor(&cfg).await?;
+            run_doctor(&cfg, config_problem.as_deref()).await?;
             Ok(())
         }
         Commands::Migrate => {
@@ -698,7 +762,7 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
                 Ok(())
             }
             ProfileCommands::Show => {
-                run_profiles_show(&cfg)?;
+                run_profiles_show(&cfg).await?;
                 Ok(())
             }
         },

@@ -190,7 +190,7 @@ fn resolve_api_key(cfg: &RuntimeConfig, provider: Provider, env_name: &str) -> R
         .or_else(|| cfg.api_key.clone().filter(|key| !key.trim().is_empty()))
         .with_context(|| {
             format!(
-                "{env_name} is required for {provider:?}. Run 'zavora-cli setup' to store it securely, or set the environment variable."
+                "{env_name} is required for {provider}. Run 'zavora-cli setup' to store it securely, or set the environment variable."
             )
         })
 }

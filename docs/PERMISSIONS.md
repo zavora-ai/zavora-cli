@@ -23,12 +23,12 @@ configuration and the command line.
 | 2 | `always_deny`, the agent's `allow_tools`/`deny_tools`, edits of `~/.zavora` | Refused, in every mode, whatever approval exists |
 | 3 | The mode table | A call the mode refuses (an edit in PLAN) is refused; a call it holds (an edit in BUILD) needs an approval |
 | 4 | `pre_tool` hooks | A hook may refuse a call, never allow one |
-| 5 | `always_ask`, `require_confirm_tool`, edits of `.zavora/`, `.agents/`, `.mcp.json`, `.adk/` | Held for a person: no standing rule or reviewer answers it, only you or `--approve-tool`/`--always-approve` |
+| 5 | `always_ask`, `require_confirm_tool`, `tool_confirmation_mode = "always"`, edits of a protected path (`.zavora/`, `.agents/`, `.mcp.json`, ... [`SANDBOX.md`](SANDBOX.md)) | Held for a person: no standing rule, reviewer or `--approve-tool` answers it, only you or `--always-approve` |
 | 6 | Standing rules: `always_allow` from your configuration, `A`, `T`, `/permissions allow`; the OS sandbox | Answer a call the mode holds; sandboxed commands run without one in BUILD and AUTO ([`SANDBOX.md`](SANDBOX.md)) |
 | 7 | The write-back refusal | A write of a `[REDACTED:...]` placeholder is refused ([`GUARDRAIL_POLICY.md`](GUARDRAIL_POLICY.md#secrets-in-tool-results)) |
 | 8 | A decision already recorded (`zavora-cli approvals`, the server's endpoints) | Answers the held call once, in its session |
 | 9 | [The approval reviewer](APPROVAL_REVIEWER.md) (opt-in) | Approves, denies, or passes the call on; only the worker's own calls the mode holds, never step 5's, a protected path, a retry on the host or `exit_plan_mode`, and never a call step 10's flags answer |
-| 10 | `--always-approve`, `--approve-tool` | Answer the call (a retry on the host needs `--allow-unsandboxed` too) |
+| 10 | `--always-approve`, `--approve-tool` | Answer the call (a retry on the host needs `--allow-unsandboxed` too); `--approve-tool` never answers step 5 |
 | 11 | You | The approval card (`Y`, `T`, `A`, `E`, `N`), the classic prompt, or MCP elicitation |
 | 12 | Nobody to ask | Held: `ask` and `approvals resume` (exit code 20), `server serve` (HTTP `409`), background agents (`awaiting_approval`), `mcp serve` for a client without elicitation; refused by `workflow`, `release-plan`, `agents run`, `agents parallel`, `teams run`, `ralph` |
 
@@ -74,7 +74,8 @@ it is approved:
 - In the Workspace or classic chat, you are asked on every matching call. No
   standing rule, `always_allow` entry or reviewer answers an ask rule, and `T`
   or `A` on its card approves that one call only.
-- `--approve-tool PATTERN` naming the tool, or `--always-approve`, approves it.
+- `--always-approve` approves it; `--approve-tool` does not, so a broad
+  `--approve-tool bash` never waives a narrower `bash:git push*` ask rule.
 - With nobody to ask, the call is held where the surface holds calls, and
   refused elsewhere.
 
@@ -91,7 +92,7 @@ A call the mode holds runs without asking you when any of these answers it:
 | `A` on the card, `/permissions allow PATTERN` | The offered rule, kept in `~/.zavora/rules/` for every session |
 | `T` on the card | The offered rule, for this session only |
 | The OS sandbox | Sandboxed commands in BUILD and AUTO, where the sandbox guards the protected paths |
-| `--approve-tool PATTERN`, `ZAVORA_APPROVE_TOOL`, profile `approve_tool` | Matching calls, ask rules included |
+| `--approve-tool PATTERN`, `ZAVORA_APPROVE_TOOL`, profile `approve_tool` | Matching calls; never an ask rule or an edit of a protected path |
 | `--always-approve` (alias `--yolo`) | Every call that reaches the prompter, except `exit_plan_mode` and a retry on the host (which also needs `--allow-unsandboxed`) |
 | [The approval reviewer](APPROVAL_REVIEWER.md) (opt-in) | The worker's own calls it covers, before you are asked |
 

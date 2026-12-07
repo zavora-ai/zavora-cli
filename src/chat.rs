@@ -690,6 +690,10 @@ pub async fn dispatch_chat_command(
             );
             println!("  {DIM}Session:{RESET}  {}{RESET}", cfg.session_id);
             println!(
+                "  {DIM}Mode:{RESET}     {}",
+                crate::governed::session_mode(cfg).await.label()
+            );
+            println!(
                 "  {DIM}Kill switch:{RESET} {}",
                 crate::governance::status_line()
             );

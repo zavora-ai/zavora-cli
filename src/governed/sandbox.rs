@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use adk_harness::OsSandboxConfig;
 use adk_rust::{PolicyDecision, ToolPolicyRequest};
+use adk_sandbox::sandbox::SandboxEnforcer;
 use serde_json::Value;
 
 use crate::config::RuntimeConfig;
@@ -30,9 +31,35 @@ pub enum ShellPlan {
     Off(String),
 }
 
-/// Paths inside a workspace where a planted file becomes configuration that
-/// runs next time: kept read-only inside the sandbox, and asked about on edit.
-pub const PROJECT_PROTECTED: &[&str] = &[".zavora", ".agents", ".mcp.json", ".adk"];
+/// Paths at a workspace's root where a planted file becomes configuration,
+/// skills, agents or instructions Zavora loads next time in a trusted folder:
+/// read-only inside the sandbox whether or not they exist, and asked about on
+/// edit. The harness guards its own list ([`adk_harness::SANDBOX_PROTECTED_PATHS`])
+/// alongside these.
+pub const PROJECT_PROTECTED: &[&str] = &[
+    ".zavora",
+    ".agents",
+    ".mcp.json",
+    ".adk",
+    ".opencode",
+    ".gemini",
+    ".grok",
+    ".kiro",
+    "GEMINI.md",
+    "AGENTS.override.md",
+    "CLAUDE.local.md",
+];
+
+/// Every root-level protected name: the harness's, then Zavora's.
+pub fn protected_names() -> Vec<&'static str> {
+    let mut names = adk_harness::SANDBOX_PROTECTED_PATHS.to_vec();
+    for name in PROJECT_PROTECTED {
+        if !names.contains(name) {
+            names.push(name);
+        }
+    }
+    names
+}
 
 /// Zavora's own stores under the home directory: never edited by a tool.
 const HOME_STORES: &[&str] = &[".zavora"];
@@ -228,9 +255,8 @@ pub fn describe(cfg: &RuntimeConfig) -> String {
 /// symbolic links: on bubblewrap a sandboxed command could create or replace
 /// them, so sandboxed commands ask while any is missing.
 pub fn missing_protected_names(root: &Path) -> Vec<&'static str> {
-    adk_harness::SANDBOX_PROTECTED_PATHS
-        .iter()
-        .copied()
+    protected_names()
+        .into_iter()
         .filter(|name| {
             std::fs::symlink_metadata(root.join(name))
                 .map_or(true, |metadata| metadata.file_type().is_symlink())
@@ -238,10 +264,13 @@ pub fn missing_protected_names(root: &Path) -> Vec<&'static str> {
         .collect()
 }
 
-/// Whether a protected name is a file (`AGENTS.md`, `.envrc`) rather than a
-/// directory (`.skills`).
+/// Whether a protected name is a file (`AGENTS.md`, `.envrc`, `.mcp.json`)
+/// rather than a directory (`.skills`).
 fn names_a_file(name: &str) -> bool {
-    name == ".envrc" || name.ends_with(".md") || name.ends_with(".yml") || name.ends_with(".yaml")
+    name == ".envrc"
+        || [".md", ".yml", ".yaml", ".json"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
 }
 
 /// Why sandboxed commands ask in `root`, and how to stop it.
@@ -254,12 +283,18 @@ pub fn unasked_advice(root: &Path) -> String {
             .to_string();
     }
     let (files, dirs): (Vec<&str>, Vec<&str>) = missing.iter().partition(|name| names_a_file(name));
+    // An empty `.mcp.json` is not valid JSON to the tools that read it.
+    let (json, files): (Vec<&str>, Vec<&str>) =
+        files.into_iter().partition(|name| name.ends_with(".json"));
     let mut create = Vec::new();
     if !dirs.is_empty() {
         create.push(format!("mkdir -p {}", dirs.join(" ")));
     }
     if !files.is_empty() {
         create.push(format!("touch {}", files.join(" ")));
+    }
+    for name in json {
+        create.push(format!("echo '{{\"mcpServers\": {{}}}}' > {name}"));
     }
     format!(
         "bubblewrap cannot stop a command creating these protected paths, which do not exist \
@@ -316,8 +351,8 @@ impl ProtectedPaths {
             .any(|name| target.starts_with(self.root.join(name)))
         {
             return PolicyDecision::require_approval(format!(
-                "'{path}' is project configuration Zavora runs from (agents, hooks, MCP \
-                 servers, plugins); every edit asks"
+                "'{path}' is project configuration Zavora runs from (instructions, skills, \
+                 agents, hooks, MCP servers, plugins); every edit asks"
             ));
         }
         PolicyDecision::Allow
@@ -419,13 +454,199 @@ impl adk_sandbox::sandbox::SandboxEnforcer for UnavailableEnforcer {
     }
 }
 
-/// The enforcer a build uses: the machine's, or a test's.
+/// The enforcer a build uses: a test's, else the machine's when one works.
+pub(crate) fn resolve_enforcer(
+    enforcer: Option<Arc<dyn SandboxEnforcer>>,
+) -> Option<Arc<dyn SandboxEnforcer>> {
+    enforcer.or_else(|| adk_sandbox::sandbox::get_enforcer().ok().map(Arc::from))
+}
+
+/// Whether `enforcer` refuses writes to a protected path by its name, so a
+/// command cannot create one that does not exist: Seatbelt rules name paths;
+/// bubblewrap and the restricted token act only on paths that exist.
+pub(crate) fn guards_names(enforcer: &dyn SandboxEnforcer) -> bool {
+    enforcer.name() == SEATBELT
+}
+
+const SEATBELT: &str = "seatbelt";
+
+/// The sandbox for `config` rooted at `root` with `enforcer` (a test's, else
+/// the machine's): on Seatbelt every Zavora protected path is refused by name.
 pub(crate) fn with_enforcer(
     mut config: OsSandboxConfig,
-    enforcer: Option<Arc<dyn adk_sandbox::sandbox::SandboxEnforcer>>,
+    root: &Path,
+    enforcer: Option<Arc<dyn SandboxEnforcer>>,
 ) -> OsSandboxConfig {
-    if enforcer.is_some() {
-        config.enforcer = enforcer;
+    match resolve_enforcer(enforcer.clone()) {
+        Some(resolved) if guards_names(resolved.as_ref()) => {
+            // Seatbelt matches resolved paths, and a name that does not exist
+            // resolves to itself under the resolved root.
+            let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+            config.enforcer = Some(Arc::new(NameGuard {
+                inner: resolved,
+                guarded: PROJECT_PROTECTED
+                    .iter()
+                    .map(|name| root.join(name))
+                    .collect(),
+            }));
+        }
+        // The harness resolves the machine's enforcer itself, and on Windows
+        // picks the restricted token only when none is named.
+        _ => {
+            if enforcer.is_some() {
+                config.enforcer = enforcer;
+            }
+        }
     }
     config
+}
+
+/// Seatbelt with writes refused to each of `guarded` by name, whether or not
+/// it exists: a sandboxed command cannot create `.agents/` or `.mcp.json` and
+/// so plant configuration a trusted folder loads. The harness adds the same
+/// rules for its own protected names; Seatbelt applies the last rule that
+/// matches, so the rules end the profile.
+struct NameGuard {
+    inner: Arc<dyn SandboxEnforcer>,
+    guarded: Vec<PathBuf>,
+}
+
+impl SandboxEnforcer for NameGuard {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn probe(&self) -> Result<(), adk_sandbox::error::SandboxError> {
+        self.inner.probe()
+    }
+
+    fn network_support(&self) -> adk_sandbox::sandbox::NetworkSupport {
+        self.inner.network_support()
+    }
+
+    fn proxy_listener(&self) -> adk_sandbox::sandbox::ProxyListener {
+        self.inner.proxy_listener()
+    }
+
+    fn wrap_command(
+        &self,
+        program: &std::ffi::OsStr,
+        args: &[std::ffi::OsString],
+        policy: &adk_sandbox::sandbox::SandboxPolicy,
+    ) -> Result<adk_sandbox::sandbox::WrappedCommand, adk_sandbox::error::SandboxError> {
+        let mut wrapped = self.inner.wrap_command(program, args, policy)?;
+        let flag = wrapped.args.iter().position(|arg| arg == "-p");
+        let Some(profile) = flag.and_then(|flag| wrapped.args.get_mut(flag + 1)) else {
+            return Err(adk_sandbox::error::SandboxError::PolicyViolation(
+                "the Seatbelt command carries no `-p` profile to add Zavora's protected-path \
+                 rules to"
+                    .to_string(),
+            ));
+        };
+        let mut rules = profile.to_string_lossy().into_owned();
+        for path in &self.guarded {
+            rules.push_str(&format!(
+                "(deny file-write* (subpath {}))\n",
+                sbpl_literal(path)?
+            ));
+        }
+        *profile = std::ffi::OsString::from(rules);
+        Ok(wrapped)
+    }
+
+    fn configure_command(
+        &self,
+        cmd: &mut tokio::process::Command,
+        policy: &adk_sandbox::sandbox::SandboxPolicy,
+    ) -> Result<(), adk_sandbox::error::SandboxError> {
+        self.inner.configure_command(cmd, policy)
+    }
+}
+
+/// `path` as an SBPL string literal, escaped as adk-sandbox escapes its own
+/// paths, so no directory name can end the literal and add a directive.
+fn sbpl_literal(path: &Path) -> Result<String, adk_sandbox::error::SandboxError> {
+    let Some(text) = path.to_str() else {
+        return Err(adk_sandbox::error::SandboxError::PolicyViolation(format!(
+            "protected path '{}' is not valid UTF-8 and cannot be named in a Seatbelt profile; \
+             rename the workspace directory",
+            path.display()
+        )));
+    };
+    let mut literal = String::from("\"");
+    for ch in text.chars() {
+        match ch {
+            '\\' => literal.push_str("\\\\"),
+            '"' => literal.push_str("\\\""),
+            control if control.is_ascii_control() => {
+                literal.push_str(&format!("\\x{:02x}", u32::from(control)));
+            }
+            other => literal.push(other),
+        }
+    }
+    literal.push('"');
+    Ok(literal)
+}
+
+/// Holds a `bash` call for a person while a root-level protected path is
+/// missing or a symbolic link, on an enforcer that cannot keep a command from
+/// creating or replacing it (bubblewrap), whenever the harness would otherwise
+/// run the command unasked: AUTO, or BUILD with sandboxed commands unasked.
+/// The harness re-checks only its own names per call; this adds Zavora's.
+#[derive(Debug, Clone)]
+pub struct UnguardedNames {
+    root: PathBuf,
+    auto_allow: bool,
+    default_mode: adk_harness::HarnessMode,
+}
+
+impl UnguardedNames {
+    /// The policy for a workspace rooted at `root`; `auto_allow` is whether
+    /// the build runs sandboxed commands unasked in BUILD.
+    pub fn new(root: &Path, auto_allow: bool, default_mode: adk_harness::HarnessMode) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            auto_allow,
+            default_mode,
+        }
+    }
+}
+
+#[adk_rust::async_trait]
+impl adk_rust::ToolPolicy for UnguardedNames {
+    async fn evaluate(&self, request: &ToolPolicyRequest) -> PolicyDecision {
+        if request.tool_name != "bash" {
+            return PolicyDecision::Allow;
+        }
+        let missing = missing_protected_names(&self.root);
+        if missing.is_empty() {
+            return PolicyDecision::Allow;
+        }
+        let mode = match super::mode_store()
+            .get(&request.app_name, &request.user_id, &request.session_id)
+            .await
+        {
+            Ok(Some(record)) => record.mode,
+            _ => self.default_mode,
+        };
+        let unasked = match mode {
+            adk_harness::HarnessMode::Ask => self.auto_allow,
+            // PLAN runs commands read-only; READ-ONLY runs none.
+            adk_harness::HarnessMode::Plan | adk_harness::HarnessMode::ReadOnly => false,
+            // AUTO, and any mode added later, could run the command unasked.
+            _ => true,
+        };
+        if !unasked {
+            return PolicyDecision::Allow;
+        }
+        PolicyDecision::require_approval(format!(
+            "the sandbox cannot stop a command creating these protected paths, which do not \
+             exist in this workspace: {}; every command asks until they exist",
+            missing.join(", ")
+        ))
+    }
+
+    fn policy_ref(&self) -> Option<String> {
+        Some("zavora-unguarded-protected-paths".to_string())
+    }
 }
