@@ -109,7 +109,7 @@ impl LspManager {
         client.request(method, Some(params)).await
     }
 
-    /// Notify that a file was modified externally (by file_edit/fs_write).
+    /// Notify that a file was modified externally (by edit_file/write_file).
     pub async fn notify_file_changed(&self, file_path: &Path, new_content: &str) -> Result<()> {
         let lang = match Language::detect(file_path) {
             Some(l) => l,

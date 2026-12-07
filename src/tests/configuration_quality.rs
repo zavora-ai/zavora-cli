@@ -549,8 +549,9 @@ Design the smallest coherent system.
         architect.config.description.as_deref(),
         Some("Project architect")
     );
-    assert_eq!(architect.config.allow_tools, vec!["grep", "fs_read"]);
-    assert_eq!(architect.config.deny_tools, vec!["execute_bash"]);
+    // Imported tool names (`Read`, `Bash`) become the harness's.
+    assert_eq!(architect.config.allow_tools, vec!["grep", "read_file"]);
+    assert_eq!(architect.config.deny_tools, vec!["bash"]);
     assert_eq!(
         architect.config.skills,
         vec!["repository-*", "source-research"]

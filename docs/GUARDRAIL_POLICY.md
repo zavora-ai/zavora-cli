@@ -121,10 +121,9 @@ Not detected:
 
 | Agent or surface | Screened by |
 |---|---|
-| The worker, default build | A tool guardrail on the worker |
-| The worker, governed core | A tool guardrail on the harness agent, run after every after-tool stage |
+| The worker | A tool guardrail on the harness agent, run after every after-tool stage |
 | Team members, built-in specialists, configured subagents | A tool guardrail on each |
-| `mcp serve` (both builds) | The same guard on every result and every tool error the client gets |
+| `mcp serve` | The same guard on every result and every tool error the client gets |
 
 The guard runs on error responses too. `guardrail_tool_result_mode = "disabled"`
 attaches nothing.

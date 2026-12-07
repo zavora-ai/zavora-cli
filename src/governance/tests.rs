@@ -11,7 +11,6 @@ use adk_rust::{
 };
 use serde_json::{Value, json};
 
-use super::approvals::ApprovalHandler;
 use super::rules::{PermissionPolicy, RuleError, RuleList, validate};
 use crate::tool_policy::{PermissionRules, ToolPattern};
 
@@ -23,12 +22,17 @@ fn rules(deny: &[&str], ask: &[&str]) -> PermissionRules {
     }
 }
 
-fn builtin(name: &str) -> Arc<dyn Tool> {
-    crate::tools::build_builtin_tools()
-        .into_iter()
-        .find(|tool| tool.name() == name)
-        .unwrap_or_else(|| panic!("built-in tool {name}"))
+/// A tool called `name` that does nothing: these tests decide calls by name
+/// and arguments.
+fn named_tool(name: &str) -> Arc<dyn Tool> {
+    Arc::new(FunctionTool::new(
+        name,
+        "does nothing",
+        |_ctx, _args| async move { Ok(json!({ "ran": true })) },
+    ))
 }
+
+use crate::test_support::ApprovesEverything;
 
 fn decide(policy: &PermissionPolicy, tool: &str, args: Value) -> PolicyDecision {
     policy.decide(&ToolPolicyRequest::new(tool, args))
@@ -38,15 +42,15 @@ fn is_deny(decision: &PolicyDecision) -> bool {
     matches!(decision, PolicyDecision::Deny { .. })
 }
 
-/// A config with the permission policy, a handler that never asks a person,
-/// and its own kill switch (the process switch is shared by parallel tests).
-fn governed_config(policy: PermissionPolicy, handler: ApprovalHandler) -> RunConfig {
-    let policy = Arc::new(policy);
-    let mut config = super::run_config_layer(
-        RunConfig::default(),
-        policy,
-        Arc::new(handler.without_person()),
-    );
+/// A config with the permission policy, `handler` answering held calls (none:
+/// held calls stay pending), and its own kill switch (the process switch is
+/// shared by parallel tests).
+fn governed_config(
+    policy: PermissionPolicy,
+    handler: Option<Arc<dyn adk_rust::ToolConfirmationHandler>>,
+) -> RunConfig {
+    let mut config = super::run_config(RunConfig::default(), Arc::new(policy));
+    config.tool_confirmation_handler = handler;
     config.governance = vec![GovernanceControl::new()];
     config
 }
@@ -215,7 +219,7 @@ fn inner_and_suffix_globs_are_rejected_with_guidance() {
 
 #[test]
 fn allow_rules_are_not_policy_and_are_not_validated() {
-    // `always_allow` stays an approval, matched by the confirmation wrapper.
+    // `always_allow` stays an approval: standing rules answer it.
     let rules = PermissionRules {
         always_allow: vec![ToolPattern("fs_read:*.md".into())],
         ..PermissionRules::default()
@@ -239,10 +243,9 @@ fn a_policy_that_failed_to_translate_refuses_everything() {
 #[tokio::test]
 async fn deny_is_decided_before_any_approval() {
     let policy = PermissionPolicy::from_rules(&rules(&["execute_bash:rm *"], &[])).unwrap();
-    let handler = ApprovalHandler::new(Arc::new(policy.clone()), &["execute_bash".into()])
-        .with_always_approve(true);
-    let config = governed_config(policy, handler);
-    let bash = builtin("execute_bash");
+    // Every approval source answers yes, as `--always-approve` does.
+    let config = governed_config(policy, Some(Arc::new(ApprovesEverything)));
+    let bash = named_tool("bash");
 
     let refused = authorize(
         &config,
@@ -268,42 +271,32 @@ async fn deny_is_decided_before_any_approval() {
 #[tokio::test]
 async fn ask_rules_hold_the_call_until_an_approval_answers_it() {
     let policy = PermissionPolicy::from_rules(&rules(&[], &["execute_bash:git push*"])).unwrap();
-    let shared = Arc::new(policy.clone());
-    let bash = builtin("execute_bash");
+    let bash = named_tool("bash");
     let push = json!({ "command": "git push origin main" });
 
-    // Nobody to ask: refused, with the flags that would answer it.
-    let headless = governed_config(
-        policy.clone(),
-        ApprovalHandler::new(shared.clone(), &[]).with_always_approve(false),
-    );
-    let refused = authorize(&headless, &bash, "c1", push.clone()).await;
-    let ToolAuthorization::Refuse { reason, .. } = refused else {
-        panic!("expected a refusal, got {refused:?}");
+    // Nobody answers: the call is held, with the rule as the reason.
+    let held = governed_config(policy.clone(), None);
+    let pending = authorize(&held, &bash, "c1", push.clone()).await;
+    let ToolAuthorization::Pending { reason, .. } = pending else {
+        panic!("expected a held call, got {pending:?}");
     };
-    assert!(reason.contains("--approve-tool execute_bash"), "{reason}");
+    assert!(reason.contains("execute_bash:git push*"), "{reason}");
 
-    // `--approve-tool` answers it, and the wrapper is told so it does not ask again.
-    let approved = governed_config(
-        policy,
-        ApprovalHandler::new(shared, &["execute_bash".into()]).with_always_approve(false),
-    );
+    // An approval answers it; a command the rule does not name never asks.
+    let approved = governed_config(policy, Some(Arc::new(ApprovesEverything)));
     assert!(matches!(
         authorize(&approved, &bash, "c-approved", push).await,
         ToolAuthorization::Execute { .. }
     ));
-    assert!(crate::tools::confirming::take_upstream_approval(
-        "c-approved"
-    ));
-    assert!(!crate::tools::confirming::take_upstream_approval(
-        "c-approved"
+    assert!(matches!(
+        authorize(&held, &bash, "c2", json!({ "command": "git status" })).await,
+        ToolAuthorization::Execute { .. }
     ));
 }
 
 #[test]
 fn the_layer_composes_with_an_existing_policy_and_adds_the_kill_switch_once() {
     let policy = Arc::new(PermissionPolicy::from_rules(&rules(&["fs_write"], &[])).unwrap());
-    let handler = Arc::new(ApprovalHandler::new(policy.clone(), &[]));
     let operator: Arc<dyn adk_rust::ToolPolicy> = Arc::new(
         adk_rust::DeclarativePolicy::builder()
             .name("operator")
@@ -312,8 +305,8 @@ fn the_layer_composes_with_an_existing_policy_and_adds_the_kill_switch_once() {
     );
     let config = RunConfig::builder().tool_policy(operator).build();
 
-    let config = super::run_config_layer(config, policy.clone(), handler.clone());
-    let config = super::run_config_layer(config, policy, handler);
+    let config = super::run_config(config, policy.clone());
+    let config = super::run_config(config, policy);
     assert_eq!(
         config
             .tool_policy
@@ -324,7 +317,9 @@ fn the_layer_composes_with_an_existing_policy_and_adds_the_kill_switch_once() {
     );
     assert_eq!(config.governance.len(), 1);
     assert!(config.governance[0].same_as(super::process_control()));
-    assert!(config.tool_confirmation_handler.is_some());
+    // Who answers held calls is the surface's prompter, which the harness
+    // installs; the rules layer adds none.
+    assert!(config.tool_confirmation_handler.is_none());
 }
 
 // ---------------------------------------------------------------------------
@@ -373,22 +368,22 @@ async fn a_denied_call_never_runs_through_zavoras_runner() {
     let model = Arc::new(ScriptedLlm::new(
         "scripted",
         vec![
-            ScriptedResponse::function_call(
-                "execute_bash",
-                json!({ "command": "cd out && rm -r x" }),
-            ),
-            ScriptedResponse::function_call("execute_bash", json!({ "command": "ls" })),
+            ScriptedResponse::function_call("bash", json!({ "command": "cd out && rm -r x" })),
+            ScriptedResponse::function_call("bash", json!({ "command": "ls" })),
             ScriptedResponse::text("done"),
         ],
     ));
     let agent = LlmAgentBuilder::new("assistant")
         .model(model.clone())
-        .tool(counting_tool("execute_bash", ran.clone()))
+        .tool(counting_tool("bash", ran.clone()))
         .build()
         .unwrap();
     let policy = PermissionPolicy::from_rules(&rules(&["execute_bash:rm *"], &[])).unwrap();
-    let handler = ApprovalHandler::new(Arc::new(policy.clone()), &[]);
-    let events = run_to_end(Arc::new(agent), governed_config(policy, handler)).await;
+    let events = run_to_end(
+        Arc::new(agent),
+        governed_config(policy, Some(Arc::new(ApprovesEverything))),
+    )
+    .await;
 
     assert!(events.iter().all(Result::is_ok), "{events:?}");
     assert_eq!(ran.load(Ordering::SeqCst), 1, "only the allowed call ran");

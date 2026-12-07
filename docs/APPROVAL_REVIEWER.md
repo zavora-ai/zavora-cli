@@ -6,8 +6,8 @@ the reviewer sees the call and your recent messages and answers with one of
 three verdicts: approve it, deny it, or pass it to you.
 
 > **Note:** the reviewer is part of the governed core
-> ([`GOVERNED_CORE.md`](GOVERNED_CORE.md)) and is **off by default**, even in a
-> build with the `governed-core` feature. It is a model: it will sometimes
+> ([`GOVERNED_CORE.md`](GOVERNED_CORE.md)) and is **off by default**. It is a
+> model: it will sometimes
 > approve a call you would have refused, and sometimes pass on a call you would
 > have approved. Read [Limits](#limits) before turning it on.
 
@@ -89,7 +89,7 @@ first answer stands.
 | A specialist's or subagent's call | Refuses if it matches | Asks | May allow | — | Never | Decide the rest |
 
 `--approve-tool` and `--always-approve` answer before the reviewer: it leaves
-every call they name alone. [`PERMISSIONS.md`](PERMISSIONS.md#the-governed-core)
+every call they name alone. [`PERMISSIONS.md`](PERMISSIONS.md#evaluation-order)
 gives the whole evaluation order.
 
 ## What it sees
@@ -155,7 +155,7 @@ Every failure passes the call to you; none approves it.
 |---|---|
 | Workspace, classic chat | The approval card or `[y/n/t/a/e]` prompt |
 | `ask`, `approvals resume` | Held: exit code 20, `pending_approvals` with a `reviewer` field ([`HEADLESS.md`](HEADLESS.md#held-calls)) |
-| `server serve` | Held: `409` with `pending_approvals` ([`SERVER_MODE.md`](SERVER_MODE.md#held-calls-governed-core)) |
+| `server serve` | Held: `409` with `pending_approvals` ([`SERVER_MODE.md`](SERVER_MODE.md#held-calls)) |
 | `mcp serve` | Asked through MCP elicitation, or held for a client that cannot be asked |
 | `workflow`, `agents run`, `ralph` | Refused with a message naming `--approve-tool` and `--always-approve`, as without a reviewer |
 

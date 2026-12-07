@@ -14,7 +14,6 @@ use serde_json::{Value, json};
 use super::{ApprovalReviewer, NotReviewed, REVIEWER_INSTRUCTION, take_note, users_own_words};
 use crate::config::RuntimeConfig;
 use crate::governance::WorkMode;
-use crate::governance::approvals::ApprovalHandler;
 use crate::governance::reviewer::{ReviewCall, ReviewerScope, stats};
 use crate::governance::rules::PermissionPolicy;
 use crate::governed::{WorkerParts, build_harness, build_worker, held, set_session_mode};
@@ -128,8 +127,7 @@ async fn run(
     hold: Option<Arc<adk_rust::InMemoryApprovalStore>>,
 ) -> Vec<adk_rust::Result<Event>> {
     let policy = Arc::new(PermissionPolicy::from_rules(run_rules).unwrap());
-    let handler = Arc::new(ApprovalHandler::new(policy.clone(), &[]));
-    let mut run_config = crate::governance::run_config_layer(RunConfig::default(), policy, handler);
+    let mut run_config = crate::governance::run_config(RunConfig::default(), policy);
     if let Some(store) = hold {
         run_config = held::hold_calls(run_config);
         run_config.approval_store = Some(store as Arc<dyn adk_rust::ApprovalStore>);
@@ -304,7 +302,7 @@ async fn the_approval_card_says_why_the_reviewer_passed_the_call_on() {
             "it is unclear the user wants this",
         )],
     ));
-    let mut cards = crate::tools::confirming::install_approval_bridge();
+    let mut cards = crate::approval_card::install_approval_bridge();
     let shown = Arc::new(Mutex::new(Vec::new()));
     let seen = shown.clone();
     let answerer = tokio::spawn(async move {
@@ -312,7 +310,7 @@ async fn the_approval_card_says_why_the_reviewer_passed_the_call_on() {
             seen.lock().unwrap().push(card.detail.clone());
             let _ = card
                 .response
-                .send(crate::tools::confirming::ApprovalDecision::AllowOnce.into());
+                .send(crate::approval_card::ApprovalDecision::AllowOnce.into());
         }
     });
     let agent = build_worker(
@@ -321,7 +319,7 @@ async fn the_approval_card_says_why_the_reviewer_passed_the_call_on() {
     )
     .unwrap();
     all_ok(&run(agent, &cfg, &PermissionRules::default(), "go", None).await);
-    crate::tools::confirming::clear_approval_bridge();
+    crate::approval_card::clear_approval_bridge();
     answerer.abort();
     let shown = shown.lock().unwrap().clone();
     assert_eq!(shown.len(), 1, "{shown:?}");

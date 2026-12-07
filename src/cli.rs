@@ -181,9 +181,7 @@ pub enum AgentCommands {
         run_id: String,
         message: Vec<String>,
     },
-    #[command(
-        about = "Wait for a durable subagent run to finish or to wait for approval (governed core)"
-    )]
+    #[command(about = "Wait for a durable subagent run to finish or to wait for approval")]
     Wait {
         run_id: String,
         #[arg(long, default_value_t = 300)]
@@ -202,7 +200,7 @@ pub enum AgentCommands {
         worktree: bool,
     },
     #[command(
-        about = "Continue a run waiting for approval once a person has decided every held call (governed core)"
+        about = "Continue a run waiting for approval once a person has decided every held call"
     )]
     Resume { run_id: String },
     #[command(about = "Read the structured event stream for a subagent run")]
@@ -355,7 +353,7 @@ pub enum McpCommands {
         json: bool,
     },
     #[command(
-        about = "Run as an MCP server over stdio, exposing built-in tools (governed core: a harness worker per session that asks through elicitation or holds calls)"
+        about = "Run as an MCP server over stdio, exposing the file, shell and built-in tools under the session's mode; a call that needs approval is asked through elicitation or held"
     )]
     Serve,
 }
@@ -670,7 +668,7 @@ pub enum EvalCommands {
 #[derive(Debug, Subcommand)]
 pub enum ServerCommands {
     #[command(
-        about = "Run HTTP server mode for health, ask, and A2A endpoints (governed core: held calls answer 409; /v1/approvals decides them)"
+        about = "Run HTTP server mode for health, ask, and A2A endpoints (held calls answer 409; /v1/approvals decides them)"
     )]
     Serve {
         #[arg(long, default_value = "127.0.0.1")]
@@ -768,9 +766,10 @@ pub struct Cli {
     #[arg(long, global = true, conflicts_with = "stdin")]
     pub no_stdin: bool,
 
-    /// Approve every tool for this process, including MCP tools, tools connected
-    /// later, and calls a `permission_rules.always_ask` rule holds.
-    /// `permission_rules.always_deny`, PLAN mode and the kill switch still refuse calls.
+    /// Approve every call that needs approval, including MCP tools and calls a
+    /// `permission_rules.always_ask` rule holds. Deny rules, the mode's denials
+    /// (PLAN, READ-ONLY), protected paths and the kill switch still refuse; the
+    /// sandbox stays on, and a retry on the host also needs --allow-unsandboxed.
     #[arg(long, global = true, alias = "yolo")]
     pub always_approve: bool,
 
@@ -882,43 +881,40 @@ pub struct Cli {
     #[arg(long, env = "ZAVORA_RAG_EMBEDDER", value_enum)]
     pub rag_embedder: Option<RagEmbedder>,
 
-    /// When tools ask before running: `mcp-only` (default) and `always` ask for
-    /// every tool that changes anything; `never` lets local file and shell tools run
-    /// without asking. Egress and MCP tools ask in every mode.
+    /// Deprecated (goes in 3.0): use --mode. `never` starts sessions in `auto`,
+    /// `mcp-only` in `ask`, and `always` in `ask` with every call asking.
     #[arg(long, env = "ZAVORA_TOOL_CONFIRMATION_MODE", value_enum)]
     pub tool_confirmation_mode: Option<ToolConfirmationMode>,
 
     /// The mode a session starts in: `read-only`, `plan`, `ask` (BUILD) or
-    /// `auto`. Enforced by builds with the governed core (`governed-core`); see
-    /// docs/MODES.md. Default: the profile's `mode`, else `auto` for
-    /// `--tool-confirmation-mode never` and `ask` otherwise.
+    /// `auto`; see docs/MODES.md. Default: the profile's `mode`, else `ask`.
     #[arg(long, env = "ZAVORA_MODE", value_parser = parse_work_mode)]
     pub mode: Option<crate::governance::WorkMode>,
 
     /// Make PATH writable inside the OS sandbox for this run, as the workspace
-    /// is (governed core). May be repeated. See docs/SANDBOX.md.
+    /// is. May be repeated. See docs/SANDBOX.md.
     #[arg(long = "add-dir", value_name = "PATH")]
     pub add_dir: Vec<String>,
 
     /// Let sandboxed commands reach HOST:PORT through a proxy for this run
-    /// (governed core). May be repeated; `*.example.com` matches subdomains.
+    /// May be repeated; `*.example.com` matches subdomains.
     #[arg(long = "allow-host", value_name = "HOST:PORT")]
     pub allow_host: Vec<String>,
 
-    /// Run `bash` on the host instead of the OS sandbox (governed core); every
-    /// command then asks. Also the way to use the shell where no sandbox works.
+    /// Run `bash` on the host instead of the OS sandbox; every command then
+    /// asks. Also the way to use the shell where no sandbox works.
     #[arg(long = "no-sandbox")]
     pub no_sandbox: bool,
 
     /// Let a run with nobody to ask retry a failed command on the host when an
     /// approval flag (`--always-approve` or a matching `--approve-tool`) also
-    /// allows it (governed core).
+    /// allows it.
     #[arg(long = "allow-unsandboxed")]
     pub allow_unsandboxed: bool,
 
     /// Turn the approval reviewer on for this run (`--reviewer=false` turns
     /// it off): a small model answers calls that would otherwise wait for
-    /// you, approving, denying or passing each to you (governed core). It
+    /// you, approving, denying or passing each to you. It
     /// never answers deny rules, `always_ask` rules, protected paths or
     /// retries on the host. See docs/APPROVAL_REVIEWER.md.
     #[arg(
@@ -941,14 +937,15 @@ pub struct Cli {
     pub reviewer_model: Option<String>,
 
     /// Tool pattern that asks before every matching call, like
-    /// `permission_rules.always_ask` (`execute_bash:git push*`). Content may end in
+    /// `permission_rules.always_ask` (`bash:git push*`). Content may end in
     /// one `*`; a `*` elsewhere in it is refused. May be repeated.
     #[arg(long, env = "ZAVORA_REQUIRE_CONFIRM_TOOL")]
     pub require_confirm_tool: Vec<String>,
 
-    /// Tool name pattern that runs without asking, for example `fs_write` or
-    /// `mcp:server:tool`; also answers an `always_ask` rule for it in runs with
-    /// nobody to ask. Deny rules still win. May be repeated.
+    /// Tool name pattern whose calls are approved when they need approval,
+    /// for example `write_file`, `bash:cargo test*` or `mcp:server:tool`; also
+    /// answers an `always_ask` rule. Deny rules and the mode's denials still
+    /// refuse. May be repeated.
     #[arg(long, env = "ZAVORA_APPROVE_TOOL")]
     pub approve_tool: Vec<String>,
 
@@ -1085,13 +1082,13 @@ pub enum Commands {
         command: PluginCommands,
     },
     #[command(
-        about = "List, approve, deny and resume calls held for approval by ask, server serve, mcp serve or a background agent (governed core)"
+        about = "List, approve, deny and resume calls held for approval by ask, server serve, mcp serve or a background agent"
     )]
     Approvals {
         #[command(subcommand)]
         command: ApprovalCommands,
     },
-    /// Runs an agent hook for the governed core, keeping Zavora's hook contract
+    /// Runs an agent hook for the harness, keeping Zavora's hook contract
     /// (internal; started by the harness, never by a person).
     #[command(name = "hook-shim", hide = true)]
     HookShim {

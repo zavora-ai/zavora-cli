@@ -20,7 +20,7 @@ every project-level input:
 | Instruction files | `AGENTS.md`, `AGENTS.override.md`, `CLAUDE.md`, `CLAUDE.local.md`, `.claude/CLAUDE.md`, `.claude/rules/*.md`, `GEMINI.md` and its configured names, from the project root down to the working directory | Add to the model's instructions |
 | Teams | `.zavora/teams`, `.agents/teams` | Define delegation |
 | Language servers (feature `lsp`) | `.zavora/lsp.json`, `.kiro/settings/lsp.json` | Start language-server commands |
-| Governed core settings (feature `governed-core`) | `.adk/harness.toml` | Choose a stricter mode; run hook commands on tool calls |
+| Harness settings | `.adk/harness.toml` | Choose a stricter mode; run hook commands on tool calls |
 
 Your own configuration always loads: `~/.zavora/config.toml`, `~/.zavora/agents.toml`,
 skills, plugins and agents under your home directory, `~/.config/zavora/teams`,
@@ -46,7 +46,7 @@ This folder has project configuration you have not trusted yet:
   /home/ana/src/acme-api
 
   Hooks (run shell commands on tool calls) (1):
-    - agent reviewer pre_tool [execute_bash]: ./scripts/check.sh
+    - agent reviewer pre_tool [bash]: ./scripts/check.sh
   MCP servers (started or connected) (1):
     - docs (profile default): npx
   Agents (2):
@@ -180,7 +180,7 @@ Command-line flags and `ZAVORA_*` environment variables are yours and are not
 restricted. A file named with `--config-path` (or `ZAVORA_CONFIG`) is your own
 choice and is used whole, as in 2.1; the folder's other inputs still need trust.
 
-A trusted folder's `.adk/harness.toml` (governed core only) follows the same
+A trusted folder's `.adk/harness.toml` follows the same
 rule: its `mode` applies only when stricter than the profile's, `sandbox = true`
 and `fail_if_unavailable` can only require the OS sandbox, and `network_allow`
 only narrows the network ([`SANDBOX.md`](SANDBOX.md#what-a-project-may-change)). Any change to the file

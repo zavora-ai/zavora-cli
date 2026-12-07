@@ -1,8 +1,8 @@
 //! Model-facing controls for the durable subagent supervisor.
 //!
 //! These tools use the same SQLite run graph and detached worker entry point as
-//! the CLI. Mutating operations remain subject to the sealed tool policy and
-//! confirmation wrapper; inspection and waiting are marked read-only.
+//! the CLI. Mutating operations are decided by the governed tool path like any
+//! other tool with effects; inspection and waiting are marked read-only.
 //!
 //! A child that holds calls for approval is shown as `awaiting_approval` with
 //! its pending calls and [`AWAITING_APPROVAL_NOTE`]. No tool here decides a

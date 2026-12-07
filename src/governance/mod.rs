@@ -7,14 +7,14 @@
 //! | Piece | ADK-Rust type | Module |
 //! |---|---|---|
 //! | Profile `always_deny` and `always_ask` rules | `ToolPolicy` (a `DeclarativePolicy` underneath) | [`rules`] |
-//! | Who answers a call a rule holds | `ToolConfirmationHandler` | [`approvals`] |
 //! | The kill switch | `GovernanceControl` | this module |
-//! | Modes of the governed core | `HarnessMode` (with `governed-core`) | [`mode`] |
-//! | The approval reviewer's settings and counts | `ToolReviewer` (with `governed-core`) | [`reviewer`] |
+//! | Modes | `HarnessMode` | [`mode`] |
+//! | The approval reviewer's settings and counts | `ToolReviewer` | [`reviewer`] |
 //!
-//! [`run_config_layer`] puts the first three on a run's `RunConfig`.
+//! [`run_config`] puts the rules and the kill switch on a run's `RunConfig`;
+//! the harness agent adds its mode table, standing rules and the prompter
+//! that answers held calls (`crate::governed`).
 
-pub mod approvals;
 pub mod mode;
 pub mod reviewer;
 pub mod rules;
@@ -23,19 +23,10 @@ pub mod trust;
 
 pub use mode::WorkMode;
 
-/// Whether this build runs the governed core: the worker is ADK-Rust's harness
-/// agent and the modes are enforced by its policy (cargo feature
-/// `governed-core`, off by default).
-pub const GOVERNED_CORE: bool = cfg!(feature = "governed-core");
-
-/// What `/sandbox` answers in a build without the governed core.
-pub const SANDBOX_NEEDS_GOVERNED_CORE: &str = "The OS sandbox for shell commands needs the \
-     governed core (a build with `--features governed-core`); this build runs execute_bash \
-     on the host behind its own approval checks.";
-
-/// What `/permissions` answers in a build without the governed core.
-pub const PERMISSIONS_NEED_GOVERNED_CORE: &str = "Standing approvals need the governed core (a \
-     build with `--features governed-core`); use `/allow` and `/deny` for session rules.";
+/// What `/agent` answers: it is `/mode auto`, kept as an alias until 3.0.
+pub const AGENT_COMMAND_NOTE: &str = "Mode is now AUTO. `/agent` is deprecated and goes in \
+     Zavora 3.0; use `/mode auto`. Edits run without asking; commands and tools with effects \
+     still ask, and sandboxed commands run.";
 
 use std::sync::{Arc, LazyLock};
 
@@ -97,24 +88,16 @@ pub fn status_line() -> String {
 }
 
 /// Adds Zavora's governed-path inputs to `run_config`: the permission-rule
-/// policy, the handler that answers calls it holds, and the process kill
-/// switch.
+/// policy and the process kill switch.
 ///
 /// A policy already on the config is kept and composed with this one, the
 /// strictest decision winning, so a caller's own policy is never replaced.
-pub fn run_config_layer(
-    mut run_config: RunConfig,
-    policy: Arc<rules::PermissionPolicy>,
-    handler: Arc<approvals::ApprovalHandler>,
-) -> RunConfig {
+pub fn run_config(mut run_config: RunConfig, policy: Arc<rules::PermissionPolicy>) -> RunConfig {
     let layer: Arc<dyn ToolPolicy> = policy;
     run_config.tool_policy = Some(match run_config.tool_policy.take() {
         Some(existing) => Arc::new(adk_rust::StrictestPolicy::new(vec![existing, layer])),
         None => layer,
     });
-    if run_config.tool_confirmation_handler.is_none() {
-        run_config.tool_confirmation_handler = Some(handler);
-    }
     if !run_config
         .governance
         .iter()

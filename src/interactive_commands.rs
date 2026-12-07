@@ -184,7 +184,7 @@ define_interactive_commands! {
     shared(Help, "help", [], "/help", "Show the command reference", "Workspace", "");
     shared(Status, "status", [], "/status", "Show the active runtime and session", "Workspace", "");
     tui_only(Clear, "clear", [], "/clear", "Clear the visible conversation", "Workspace", "");
-    shared(Mode, "mode", [], "/mode <build|plan|auto|read-only>", "Switch mode (auto and read-only need the governed core)", "Workspace", "");
+    shared(Mode, "mode", [], "/mode <build|plan|auto|read-only>", "Switch mode: build (ask), plan, auto or read-only", "Workspace", "");
     shared(Tools, "tools", [], "/tools", "Inspect connected tools and approval policy", "Runtime", "");
     tui_only(Shell, "shell", [], "/shell", "Toggle direct shell mode (`!command` also works)", "Workspace", "");
     shared(Capabilities, "capabilities", [], "/capabilities", "Browse work capability packs", "Runtime", "");
@@ -211,7 +211,7 @@ define_interactive_commands! {
     shared(Delegate, "delegate", [], "/delegate [@agent|--agent NAME] <task>", "Run a named agent in an isolated retained session", "Work", "");
     shared(Parallel, "parallel", [], "/parallel @AGENT @AGENT <task>", "Run named agents concurrently with live child status", "Work", "/parallel @AGENT [@AGENT ...] <task>");
     shared(Spawn, "spawn", [], "/spawn @AGENT [--worktree] <task>", "Start a durable background agent", "Work", "/spawn @AGENT [--worktree] <task>");
-    shared(Runs, "runs", [], "/runs [decide RUN_ID]", "Inspect background agent runs; decide a waiting run's held calls (governed core)", "Work", "");
+    shared(Runs, "runs", [], "/runs [decide RUN_ID]", "Inspect background agent runs; decide a waiting run's held calls", "Work", "");
     shared(AgentSend, "send", [], "/send RUN_ID <message>", "Send a follow-up to a background agent", "Work", "/send RUN_ID <message>");
     shared(AgentCancel, "cancel", [], "/cancel RUN_ID", "Cancel a background agent run", "Work", "/cancel RUN_ID");
     shared(Ralph, "ralph", [], "/ralph <goal>", "Run the autonomous development pipeline", "Work", "");
@@ -225,13 +225,13 @@ define_interactive_commands! {
     tui_only(Activity, "activity", [], "/activity [show|autohide|off]", "Run-history pane: pinned, revealed after a run, or hidden", "Settings", "");
     tui_only(Keys, "keys", [], "/keys", "List every keyboard shortcut this terminal can send", "Settings", "");
     shared(AutoCompact, "autocompact", [], "/autocompact", "Toggle automatic context compaction", "Settings", "");
-    shared(Allow, "allow", [], "/allow <tool-pattern>", "Trust a tool pattern for this session", "Safety", "/allow <pattern> (e.g. 'execute_bash:git *', 'fs_read:*')");
-    shared(Deny, "deny", [], "/deny <tool-pattern>", "Record a denied tool pattern", "Safety", "/deny <pattern> (e.g. 'execute_bash:rm -rf *', 'fs_write:/etc/*')");
-    shared(Agent, "agent", [], "/agent", "Enable trusted agent mode after confirmation (governed core: /mode auto)", "Safety", "");
+    shared(Allow, "allow", [], "/allow <tool-pattern>", "Allow a tool pattern for this session (deprecated: /permissions allow)", "Safety", "/allow <pattern> (e.g. 'bash:git *', 'write_file:src/*')");
+    shared(Deny, "deny", [], "/deny <tool-pattern>", "Deny a tool pattern for this session (deprecated: /permissions deny)", "Safety", "/deny <pattern> (e.g. 'bash:rm -rf *', 'write_file:.github/*')");
+    shared(Agent, "agent", [], "/agent", "Switch to AUTO (deprecated: /mode auto)", "Safety", "");
     shared(Freeze, "freeze", [], "/freeze [reason]", "Kill switch: stop every tool and model call in this process", "Safety", "");
     shared(Unfreeze, "unfreeze", [], "/unfreeze", "Lift the kill switch", "Safety", "");
-    shared(Sandbox, "sandbox", [], "/sandbox", "Show the OS sandbox: enforcer, network, granted paths (governed core)", "Safety", "");
-    shared(Permissions, "permissions", [], "/permissions [list|allow P|deny P|revoke N|decide RUN_ID]", "Standing approvals, the approval reviewer, and background runs waiting for approval (governed core)", "Safety", "");
+    shared(Sandbox, "sandbox", [], "/sandbox", "Show the OS sandbox: enforcer, network, granted paths", "Safety", "");
+    shared(Permissions, "permissions", [], "/permissions [list|allow P|deny P|revoke N|decide RUN_ID]", "Standing approvals, the approval reviewer, and background runs waiting for approval", "Safety", "");
     shared(Trust, "trust", [], "/trust [grant|revoke]", "Show this folder's trust and what its project configuration would activate", "Safety", "");
     shared(Memory, "memory", [], "/memory <recall|remember|forget> <text>", "Use the durable memory service", "Utilities", "");
     shared(Time, "time", [], "/time [relative expression]", "Show or resolve date and time", "Utilities", "");

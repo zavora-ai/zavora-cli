@@ -16,9 +16,7 @@ use crate::config::{ResolvedAgent, RuntimeConfig, apply_agent_overrides};
 use crate::guardrail::apply_guardrail;
 use crate::provider::resolve_model;
 use crate::retrieval::{RetrievalPolicy, RetrievalService, augment_prompt_with_retrieval};
-use crate::runner::{
-    ResolvedRuntimeTools, build_single_runner_for_chat, resolve_tool_confirmation_settings,
-};
+use crate::runner::{ResolvedRuntimeTools, build_single_runner_for_chat, governed_run_config};
 use crate::session::build_session_service;
 use crate::streaming::run_prompt;
 use crate::telemetry::{TelemetrySink, unix_ms_now};
@@ -249,7 +247,7 @@ async fn run_one(
         let input = augment_prompt_with_retrieval(retrieval.as_ref(), &input, policy)?;
         let (_, provider, model_name) = resolve_model(&cfg)?;
         let scoped_tools = parent_tools.restricted(&cfg.agent_allow_tools, &cfg.agent_deny_tools);
-        let confirmation = resolve_tool_confirmation_settings(&cfg, &scoped_tools);
+        let confirmation = governed_run_config(&cfg, &scoped_tools);
         let sessions = match session_service {
             Some(sessions) => sessions,
             None => build_session_service(&cfg).await?,

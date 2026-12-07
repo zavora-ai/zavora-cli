@@ -749,12 +749,15 @@ fn tool_matches_category(tool: &dyn Tool, category: CapabilityCategory) -> bool 
 /// and shell tools describe themselves in words no category lists, so matching
 /// them would strip a specialist of the tools it needs to do anything.
 pub const ALWAYS_AVAILABLE_TOOLS: &[&str] = &[
-    "fs_read",
-    "fs_write",
-    "file_edit",
+    "read_file",
+    "write_file",
+    "edit_file",
+    "apply_patch",
     "glob",
     "grep",
-    "execute_bash",
+    "bash",
+    "shell_output",
+    "shell_kill",
     "todo_list",
     "time_agent",
     "memory_agent",
@@ -1397,11 +1400,8 @@ mod tests {
     #[test]
     fn specialists_keep_core_tools_and_gain_only_matching_extras() {
         let tools = vec![
-            named_tool(
-                "fs_write",
-                "Writes files within the workspace with safe modes.",
-            ),
-            named_tool("execute_bash", "Executes shell commands."),
+            named_tool("write_file", "Writes a file inside the workspace."),
+            named_tool("bash", "Runs a command in the OS sandbox."),
             named_tool("create_slide", "Create a PowerPoint presentation"),
             named_tool("run_tests", "Run code tests"),
         ];
@@ -1413,11 +1413,11 @@ mod tests {
         };
         assert_eq!(
             names(CapabilityCategory::Development),
-            ["fs_write", "execute_bash", "run_tests"]
+            ["write_file", "bash", "run_tests"]
         );
         assert_eq!(
             names(CapabilityCategory::Productivity),
-            ["fs_write", "execute_bash", "create_slide"]
+            ["write_file", "bash", "create_slide"]
         );
     }
 

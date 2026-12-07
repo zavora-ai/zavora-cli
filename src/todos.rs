@@ -182,7 +182,7 @@ use adk_session::SessionService;
 use std::sync::Arc;
 
 use crate::config::RuntimeConfig;
-use crate::runner::{ResolvedRuntimeTools, ToolConfirmationSettings, build_single_runner_for_chat};
+use crate::runner::{ResolvedRuntimeTools, build_single_runner_for_chat};
 use crate::streaming::run_prompt;
 use crate::telemetry::TelemetrySink;
 
@@ -190,7 +190,7 @@ pub struct DelegateContext<'a> {
     pub cfg: &'a RuntimeConfig,
     pub session_service: Arc<dyn SessionService>,
     pub runtime_tools: &'a ResolvedRuntimeTools,
-    pub tool_confirmation: &'a ToolConfirmationSettings,
+    pub tool_confirmation: &'a adk_rust::RunConfig,
     pub telemetry: &'a TelemetrySink,
 }
 
@@ -249,7 +249,7 @@ pub async fn run_delegate(
     cfg: &RuntimeConfig,
     session_service: Arc<dyn SessionService>,
     runtime_tools: &ResolvedRuntimeTools,
-    tool_confirmation: &ToolConfirmationSettings,
+    tool_confirmation: &adk_rust::RunConfig,
     telemetry: &TelemetrySink,
 ) -> DelegateResult {
     fork_sub_agent(
@@ -274,7 +274,7 @@ pub async fn run_named_delegate(
     cfg: &RuntimeConfig,
     session_service: Arc<dyn SessionService>,
     runtime_tools: &ResolvedRuntimeTools,
-    tool_confirmation: &ToolConfirmationSettings,
+    tool_confirmation: &adk_rust::RunConfig,
     telemetry: &TelemetrySink,
 ) -> DelegateResult {
     fork_sub_agent(
@@ -341,7 +341,7 @@ pub async fn fork_sub_agent(
         &delegate_cfg.agent_deny_tools,
     );
     let scoped_confirmation = if agent_name.is_some() {
-        crate::runner::resolve_tool_confirmation_settings(&delegate_cfg, &scoped_tools)
+        crate::runner::governed_run_config(&delegate_cfg, &scoped_tools)
     } else {
         tool_confirmation.clone()
     };

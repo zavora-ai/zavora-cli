@@ -106,7 +106,8 @@ pub struct ApprovalReviewer {
     /// The run's own policy as its surface composed it (aliases resolved).
     run_policy: Option<Arc<dyn ToolPolicy>>,
     approve_tools: Vec<ToolPattern>,
-    always_approve: Option<bool>,
+    /// `--always-approve`: the prompter answers, so the reviewer stays out.
+    always_approve: bool,
     telemetry: Option<TelemetrySink>,
 }
 
@@ -173,15 +174,15 @@ impl ApprovalReviewer {
                 .filter(|pattern| !pattern.is_empty())
                 .map(|pattern| ToolPattern(pattern.to_string()))
                 .collect(),
-            always_approve: None,
+            always_approve: cfg.always_approve,
             telemetry: Some(TelemetrySink::new(cfg, "approval-reviewer".to_string())),
         }
     }
 
-    /// Fixes `--always-approve` instead of reading the process setting.
+    /// Sets `--always-approve` for this reviewer's surface.
     #[must_use]
     pub fn with_always_approve(mut self, enabled: bool) -> Self {
-        self.always_approve = Some(enabled);
+        self.always_approve = enabled;
         self
     }
 
@@ -195,7 +196,6 @@ impl ApprovalReviewer {
 
     fn always_approve(&self) -> bool {
         self.always_approve
-            .unwrap_or_else(crate::tools::confirming::always_approve_enabled)
     }
 
     /// Whether the reviewer decides `review`, with the session's mode and the
@@ -352,7 +352,7 @@ fn flag_matches(patterns: &[ToolPattern], tool: &str, args: &serde_json::Value) 
     }
     let content = names
         .iter()
-        .find_map(|name| crate::tools::confirming::policy_content(name, args));
+        .find_map(|name| crate::governance::rules::policy_content(name, args));
     patterns.iter().any(|pattern| {
         names
             .iter()

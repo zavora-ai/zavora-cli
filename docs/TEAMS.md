@@ -75,7 +75,19 @@ For governed teams, Zavora registers local, plugin, and compatible imported agen
 
 Configured is not connected: a team member only receives tools already present in the sealed runtime tool surface. Agent tool/skill allow and deny policy is applied before ADK binds the member.
 
-With the governed core ([`GOVERNED_CORE.md`](GOVERNED_CORE.md)), team members stay plain agents under the team runner's permission rules and kill switch, and the harness's modes do not apply inside a team. A call that needs approval shows the approval card with `Y` (once), `T` (trust the tool for the session) and `N`, plus `E` (edit the arguments) for a governed team relationship; standing rules (`A`, `/permissions`) do not apply to team members. A headless `teams run` does not hold calls for approval: a call that needs one is refused unless `--approve-tool` or `--always-approve` answers it, unlike `ask` and background agents, which hold.
+## Approvals and modes inside a team
+
+A team member is a plain agent, because ADK-Rust's harness agent runs only at the root of a runner. Every team runs under a harness of its own ([`GOVERNED_CORE.md`](GOVERNED_CORE.md#agents-below-the-worker-and-teams)):
+
+| | In a team |
+|---|---|
+| File and shell tools | The harness's `read_file`, `glob`, `grep`, `write_file`, `edit_file`, `apply_patch` and `bash` (in the OS sandbox, never retried on the host), in place of Zavora's own |
+| Rules | Your permission rules, protected paths and the [kill switch](KILL_SWITCH.md), decided on the governed tool path for every member's call |
+| Mode | The session's mode: reads run in every mode; members' edits, commands and tools with effects ask in BUILD and AUTO and are refused in PLAN and READ-ONLY |
+| Who answers | The approval card (`Y`, `T`, `A`, `E`, `N`) in the Workspace and classic chat; standing rules (`A`, `/permissions allow`) apply. The approval reviewer does not cover members |
+| Relationships | Handing work to a member is allowed in every mode; a relationship that requires confirmation asks, and `--approve-tool MEMBER` or `--always-approve` answers it |
+| Secrets | Every member's tool results are redacted before its model sees them |
+| Headless `teams run` | Does not hold calls: a call that needs a person is refused with a message naming `--approve-tool` and `--always-approve`, unlike `ask` and background agents, which hold |
 
 ## ADK-Rust dependency
 

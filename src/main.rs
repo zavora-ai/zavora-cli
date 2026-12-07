@@ -82,7 +82,7 @@ fn init_tracing(log_filter: &str, terminal_ui: bool) -> Result<()> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    // A hook process the governed core starts: no configuration, trust or
+    // A hook process the harness starts: no configuration, trust or
     // telemetry, only the hook.
     if let Some(Commands::HookShim { point, command }) = cli.command.as_ref() {
         return run_hook_shim(point, command).await;
@@ -117,105 +117,90 @@ async fn run_approvals(
     telemetry: &TelemetrySink,
     headless_options: &HeadlessOptions,
 ) -> Result<()> {
-    #[cfg(feature = "governed-core")]
-    {
-        use zavora_cli::cli::ApprovalCommands;
-        use zavora_cli::governed::held;
-        // A background agent's calls are held in its own session.
-        let run = match &command {
-            ApprovalCommands::List { run: Some(run) }
-            | ApprovalCommands::Approve { run: Some(run), .. }
-            | ApprovalCommands::Deny { run: Some(run), .. } => {
-                let store = AgentRunStore::open_default().await?;
-                Some(required_agent_run(&store, run).await?)
-            }
-            _ => None,
-        };
-        if let Some(run) = run {
-            return run_approvals_for_run(command, cfg, &run, headless_options).await;
+    use zavora_cli::cli::ApprovalCommands;
+    use zavora_cli::governed::held;
+    // A background agent's calls are held in its own session.
+    let run = match &command {
+        ApprovalCommands::List { run: Some(run) }
+        | ApprovalCommands::Approve { run: Some(run), .. }
+        | ApprovalCommands::Deny { run: Some(run), .. } => {
+            let store = AgentRunStore::open_default().await?;
+            Some(required_agent_run(&store, run).await?)
         }
-        match command {
-            ApprovalCommands::List { .. } => {
-                let pending = held::pending(cfg).await?;
-                if headless_options.output_format == OutputFormat::Text {
-                    if pending.is_empty() {
-                        println!(
-                            "No calls are held for approval in session '{}'.",
-                            cfg.session_id
-                        );
-                    } else {
-                        println!("{}", held::pending_text(&pending));
-                    }
-                } else {
+        _ => None,
+    };
+    if let Some(run) = run {
+        return run_approvals_for_run(command, cfg, &run, headless_options).await;
+    }
+    match command {
+        ApprovalCommands::List { .. } => {
+            let pending = held::pending(cfg).await?;
+            if headless_options.output_format == OutputFormat::Text {
+                if pending.is_empty() {
                     println!(
-                        "{}",
-                        json!({ "session_id": cfg.session_id, "pending_approvals": held::pending_json(&pending) })
+                        "No calls are held for approval in session '{}'.",
+                        cfg.session_id
                     );
+                } else {
+                    println!("{}", held::pending_text(&pending));
                 }
-                Ok(())
-            }
-            ApprovalCommands::Approve { call, .. } => {
-                println!("{}", held::decide(cfg, &call, true, None).await?);
-                Ok(())
-            }
-            ApprovalCommands::Deny { call, reason, .. } => {
+            } else {
                 println!(
                     "{}",
-                    held::decide(cfg, &call, false, reason.as_deref()).await?
+                    json!({ "session_id": cfg.session_id, "pending_approvals": held::pending_json(&pending) })
                 );
-                Ok(())
             }
-            ApprovalCommands::Resume => {
-                // Resuming continues the session's history, where the held calls
-                // are; a session without it would start an empty conversation.
-                held::resumable(cfg, &build_session_service(cfg).await?).await?;
-                let (model, provider, model_name) = resolve_model(cfg)?;
-                let runtime_tools = resolve_runtime_tools(cfg).await;
-                approve_runtime_tools(&runtime_tools, headless_options.always_approve);
-                let confirmation = resolve_tool_confirmation_settings(cfg, &runtime_tools);
-                let agent = build_single_agent_with_tools(
-                    model,
-                    runtime_tools.tools(),
-                    confirmation.policy,
-                    Duration::from_secs(cfg.tool_timeout_secs),
-                    Some(cfg),
-                )?;
-                let run_config =
-                    holding_run_config(confirmation.run_config, headless_options.always_approve);
-                let runner = build_runner_with_run_config(agent, cfg, Some(run_config)).await?;
-                // An empty prompt continues the session without a new message.
-                run_headless(
-                    &runner,
-                    cfg,
-                    "",
-                    &zavora_cli::retrieval::DisabledRetrievalService,
-                    telemetry,
-                    &RunMetadata {
-                        command: "approvals.resume".to_string(),
-                        session_id: cfg.session_id.clone(),
-                        provider: format!("{provider:?}").to_ascii_lowercase(),
-                        model: model_name,
-                    },
-                    headless_options.output_format,
-                )
-                .await?;
-                Ok(())
-            }
+            Ok(())
         }
-    }
-    #[cfg(not(feature = "governed-core"))]
-    {
-        let _ = (command, cfg, telemetry, headless_options);
-        anyhow::bail!(
-            "held calls need the governed core (a build with --features governed-core); this \
-             build refuses calls that need approval in headless runs"
-        )
+        ApprovalCommands::Approve { call, .. } => {
+            println!("{}", held::decide(cfg, &call, true, None).await?);
+            Ok(())
+        }
+        ApprovalCommands::Deny { call, reason, .. } => {
+            println!(
+                "{}",
+                held::decide(cfg, &call, false, reason.as_deref()).await?
+            );
+            Ok(())
+        }
+        ApprovalCommands::Resume => {
+            // Resuming continues the session's history, where the held calls
+            // are; a session without it would start an empty conversation.
+            held::resumable(cfg, &build_session_service(cfg).await?).await?;
+            let (model, provider, model_name) = resolve_model(cfg)?;
+            let runtime_tools = resolve_runtime_tools(cfg).await;
+            let confirmation = governed_run_config(cfg, &runtime_tools);
+            let agent = build_single_agent_with_tools(
+                model,
+                runtime_tools.tools(),
+                Duration::from_secs(cfg.tool_timeout_secs),
+                Some(cfg),
+            )?;
+            let run_config = holding_run_config(confirmation, headless_options.always_approve);
+            let runner = build_runner_with_run_config(agent, cfg, Some(run_config)).await?;
+            // An empty prompt continues the session without a new message.
+            run_headless(
+                &runner,
+                cfg,
+                "",
+                &zavora_cli::retrieval::DisabledRetrievalService,
+                telemetry,
+                &RunMetadata {
+                    command: "approvals.resume".to_string(),
+                    session_id: cfg.session_id.clone(),
+                    provider: format!("{provider:?}").to_ascii_lowercase(),
+                    model: model_name,
+                },
+                headless_options.output_format,
+            )
+            .await?;
+            Ok(())
+        }
     }
 }
 
 /// `approvals list|approve|deny --run RUN`: a background agent's held calls,
 /// in its own session, with the reviewer's notes its worker recorded.
-#[cfg(feature = "governed-core")]
 async fn run_approvals_for_run(
     command: zavora_cli::cli::ApprovalCommands,
     cfg: &RuntimeConfig,
@@ -293,17 +278,7 @@ async fn run_approvals_for_run(
 }
 
 async fn run_hook_shim(point: &str, command: &str) -> Result<()> {
-    #[cfg(feature = "governed-core")]
-    {
-        zavora_cli::governed::run_hook_shim(point, command).await
-    }
-    #[cfg(not(feature = "governed-core"))]
-    {
-        let _ = (point, command);
-        anyhow::bail!(
-            "hook-shim runs hooks for the governed core; build with --features governed-core"
-        )
-    }
+    zavora_cli::governed::run_hook_shim(point, command).await
 }
 
 async fn run_cli(mut cli: Cli) -> Result<()> {
@@ -406,6 +381,7 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
         {
             let result = run_onboarding_wizard(None)?;
             persist_onboarding_config(&result, &profile_write_path(&cli.config_path))?;
+            println!("\n{}\n", zavora_cli::governed::sandbox::first_run_note());
             profiles = load_run_profiles(&cli.config_path)?;
         }
     }
@@ -465,12 +441,18 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
             | Some(Commands::Ralph { .. })
             | Some(Commands::Approvals { .. })
     );
-    zavora_cli::tools::confirming::set_headless_mode(
-        automation_command || serves_remote_callers(cli.command.as_ref()),
-    );
-    // The surfaces that hold calls (governed core) open the approval store
+    // Nobody at this terminal answers an approval card in an automation run or
+    // a server: their prompters hold or refuse what needs a person.
+    cfg.unattended = automation_command || serves_remote_callers(cli.command.as_ref());
+    if !cfg.deprecated_settings.is_empty() {
+        eprintln!(
+            "note: deprecated settings in use: {}. They still work in Zavora 2.2 and go in 3.0; \
+             see docs/MIGRATION_GUIDE_v2.2.md.",
+            cfg.deprecated_settings.join("; ")
+        );
+    }
+    // The surfaces that hold calls open the approval store
     // before their worker is built, so held calls outlive the process.
-    #[cfg(feature = "governed-core")]
     if matches!(
         cli.command,
         Some(Commands::Ask { .. })
@@ -560,19 +542,14 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
                 }),
             );
             let runtime_tools = resolve_runtime_tools(&cfg).await;
-            approve_runtime_tools(&runtime_tools, headless_options.always_approve);
-            let tool_confirmation = resolve_tool_confirmation_settings(&cfg, &runtime_tools);
+            let tool_confirmation = governed_run_config(&cfg, &runtime_tools);
             let agent = build_single_agent_with_tools(
                 model,
                 runtime_tools.tools(),
-                tool_confirmation.policy,
                 Duration::from_secs(cfg.tool_timeout_secs),
                 Some(&cfg),
             )?;
-            let run_config = holding_run_config(
-                tool_confirmation.run_config,
-                headless_options.always_approve,
-            );
+            let run_config = holding_run_config(tool_confirmation, headless_options.always_approve);
             let runner = build_runner_with_run_config(agent, &cfg, Some(run_config)).await?;
             let retrieval = retrieval_service
                 .as_deref()
@@ -596,8 +573,7 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
         }
         Commands::Chat => {
             let runtime_tools = resolve_runtime_tools(&cfg).await;
-            approve_runtime_tools(&runtime_tools, headless_options.always_approve);
-            let tool_confirmation = resolve_tool_confirmation_settings(&cfg, &runtime_tools);
+            let tool_confirmation = governed_run_config(&cfg, &runtime_tools);
             let retrieval = retrieval_service
                 .as_ref()
                 .context("retrieval service should be initialized for chat command")?
@@ -641,20 +617,16 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
                 &runtime_tools,
                 &format!("workflow.{}", workflow_mode_label(mode)),
             );
-            approve_runtime_tools(&runtime_tools, headless_options.always_approve);
-            let tool_confirmation = resolve_tool_confirmation_settings(&cfg, &runtime_tools);
+            let tool_confirmation = governed_run_config(&cfg, &runtime_tools);
             let agent = build_workflow_agent(
                 mode,
                 model,
                 max_iterations,
                 runtime_tools.tools(),
-                tool_confirmation.policy,
                 Duration::from_secs(cfg.tool_timeout_secs),
                 Some(&cfg),
             )?;
-            let runner =
-                build_runner_with_run_config(agent, &cfg, Some(tool_confirmation.run_config))
-                    .await?;
+            let runner = build_runner_with_run_config(agent, &cfg, Some(tool_confirmation)).await?;
             let retrieval = retrieval_service
                 .as_deref()
                 .context("retrieval service should be initialized for workflow command")?;
@@ -761,18 +733,15 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
                 )?;
                 let (model, resolved_provider, model_name) = resolve_model(&agent_cfg)?;
                 let runtime_tools = resolve_runtime_tools(&agent_cfg).await;
-                approve_runtime_tools(&runtime_tools, headless_options.always_approve);
-                let confirmation = resolve_tool_confirmation_settings(&agent_cfg, &runtime_tools);
+                let confirmation = governed_run_config(&agent_cfg, &runtime_tools);
                 let agent = build_single_agent_with_tools(
                     model,
                     runtime_tools.tools(),
-                    confirmation.policy,
                     Duration::from_secs(agent_cfg.tool_timeout_secs),
                     Some(&agent_cfg),
                 )?;
                 let runner =
-                    build_runner_with_run_config(agent, &agent_cfg, Some(confirmation.run_config))
-                        .await?;
+                    build_runner_with_run_config(agent, &agent_cfg, Some(confirmation)).await?;
                 let retrieval = retrieval_service
                     .as_deref()
                     .context("retrieval service should be initialized for agents run")?;
@@ -817,7 +786,6 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
                 let prompt = load_prompt(&task, &headless_options)?;
                 enforce_prompt_limit(&prompt, cfg.max_prompt_chars)?;
                 let runtime_tools = resolve_runtime_tools(&cfg).await;
-                approve_runtime_tools(&runtime_tools, headless_options.always_approve);
                 let retrieval = retrieval_service
                     .clone()
                     .context("retrieval service should be initialized for agents parallel")?;
@@ -1127,20 +1095,10 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
                     )?;
                     let runtime_tools = resolve_runtime_tools(&cfg).await;
                     report_degraded_surface(&runtime_tools, &format!("teams.run.{name}"));
-                    approve_runtime_tools(&runtime_tools, headless_options.always_approve);
-                    let confirmation = resolve_tool_confirmation_settings(&cfg, &runtime_tools);
+                    // `--always-approve` and `--approve-tool MEMBER` answer the
+                    // team's relationship calls through its prompter.
+                    let run_config = governed_run_config(&cfg, &runtime_tools);
                     let built = build_team(team, &cfg, &runtime_tools).await?;
-                    if headless_options.always_approve {
-                        trust_team_relationships(&built);
-                    } else {
-                        for member in &built.roster {
-                            if cfg.approve_tool.iter().any(|pattern| {
-                                zavora_cli::tool_policy::matches_wildcard(pattern, member)
-                            }) {
-                                zavora_cli::tools::confirming::trust_tool(member);
-                            }
-                        }
-                    }
                     telemetry.emit(
                         "team.compiled",
                         json!({
@@ -1153,12 +1111,9 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
                             "adk_version": zavora_cli::ADK_RUST_VERSION,
                         }),
                     );
-                    let runner = build_runner_with_run_config(
-                        built.root.clone(),
-                        &cfg,
-                        Some(with_team_confirmation_handler(confirmation.run_config)),
-                    )
-                    .await?;
+                    let runner =
+                        build_runner_with_run_config(built.root.clone(), &cfg, Some(run_config))
+                            .await?;
                     let retrieval = retrieval_service
                         .as_deref()
                         .context("retrieval service should be initialized for teams run")?;
@@ -1273,18 +1228,9 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
             } => run_mcp_prompts(&cfg, &server, name.as_deref(), arguments.as_deref(), json).await,
             McpCommands::Protocol { json } => run_mcp_protocol(json),
             McpCommands::Serve => {
-                // With the governed core each MCP session gets a harness worker:
-                // modes, the sandboxed shell, standing rules and held calls.
-                #[cfg(feature = "governed-core")]
+                // Each MCP session gets a harness worker: modes, the sandboxed
+                // shell, standing rules and held calls.
                 zavora_cli::governed::mcp::run(&cfg, headless_options.always_approve).await?;
-                #[cfg(not(feature = "governed-core"))]
-                zavora_cli::mcp_server::run_mcp_server(
-                    zavora_cli::mcp_server::McpServePolicy::from_config(
-                        &cfg,
-                        headless_options.always_approve,
-                    ),
-                )
-                .await?;
                 Ok(())
             }
         },
@@ -1550,6 +1496,7 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
             } else {
                 println!("Configuration saved! You can start chatting with `zavora`.");
             }
+            println!("\n{}", zavora_cli::governed::sandbox::first_run_note());
             Ok(())
         }
         Commands::LspInit => {
@@ -1597,8 +1544,6 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
             }),
         ),
     }
-
-    zavora_cli::tools::confirming::set_headless_mode(false);
 
     execution
 }
@@ -1807,18 +1752,16 @@ async fn run_supervised_worker(
     apply_agent_overrides(cfg, selected);
     // Where this worker's held calls are kept, so a person's decision and a
     // cancel find them.
-    #[cfg(feature = "governed-core")]
     store
         .record_identity(run_id, &cfg.app_name, &cfg.user_id)
         .await?;
 
     let result: Result<()> = async {
         let runtime_tools = resolve_runtime_tools(cfg).await;
-        approve_runtime_tools(&runtime_tools, always_approve);
-        let mut confirmation = resolve_tool_confirmation_settings(cfg, &runtime_tools);
+        let mut confirmation = governed_run_config(cfg, &runtime_tools);
         // Nobody is at a worker's terminal: a call that needs approval is held
         // for a person instead of refused, unless --always-approve answers it.
-        confirmation.run_config = holding_run_config(confirmation.run_config, always_approve);
+        confirmation = holding_run_config(confirmation, always_approve);
         let session_service = build_session_service(cfg).await?;
         ensure_session_exists(&session_service, cfg).await?;
         let (runner, provider, model) = build_single_runner_for_chat(
@@ -1921,7 +1864,6 @@ async fn settle_turn(
 ) -> Result<Option<String>> {
     match outcome {
         Ok(answer) => Ok(Some(answer)),
-        #[cfg(feature = "governed-core")]
         Err(error)
             if error
                 .to_string()
@@ -2037,23 +1979,16 @@ fn load_run_profiles(config_path: &str) -> Result<ProfilesFile> {
 }
 
 /// The run config of `ask`, `approvals resume` and a background agent's
-/// worker: with the governed core the run holds what needs approval, unless
-/// `--always-approve` answers it.
+/// worker: the run holds what needs approval, unless `--always-approve`
+/// answers it.
 fn holding_run_config(
     run_config: adk_rust::RunConfig,
     always_approve: bool,
 ) -> adk_rust::RunConfig {
-    #[cfg(feature = "governed-core")]
-    if !always_approve {
-        return zavora_cli::governed::held::hold_calls(run_config);
-    }
-    let _ = always_approve;
-    run_config
-}
-
-fn approve_runtime_tools(_runtime_tools: &ResolvedRuntimeTools, always_approve: bool) {
     if always_approve {
-        zavora_cli::tools::confirming::approve_all_tools();
+        run_config
+    } else {
+        zavora_cli::governed::held::hold_calls(run_config)
     }
 }
 

@@ -1,7 +1,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use adk_rust::ToolConfirmationPolicy;
 use adk_rust::futures::StreamExt;
 use adk_rust::prelude::*;
 use anyhow::{Context, Result};
@@ -16,18 +15,13 @@ pub fn build_workflow_agent(
     model: Arc<dyn Llm>,
     max_iterations: u32,
     tools: &[Arc<dyn Tool>],
-    tool_confirmation_policy: ToolConfirmationPolicy,
     tool_timeout: Duration,
     runtime_cfg: Option<&RuntimeConfig>,
 ) -> Result<Arc<dyn Agent>> {
     match mode {
-        WorkflowMode::Single => build_single_agent_with_tools(
-            model,
-            tools,
-            tool_confirmation_policy,
-            tool_timeout,
-            runtime_cfg,
-        ),
+        WorkflowMode::Single => {
+            build_single_agent_with_tools(model, tools, tool_timeout, runtime_cfg)
+        }
         WorkflowMode::Sequential => build_sequential_agent(model, runtime_cfg),
         WorkflowMode::Parallel => build_parallel_agent(model, runtime_cfg),
         WorkflowMode::Loop => build_loop_agent(model, max_iterations, runtime_cfg),

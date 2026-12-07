@@ -1,5 +1,6 @@
-//! The governed core (cargo feature `governed-core`): the worker is ADK-Rust's
-//! harness agent, run as the root agent of Zavora's own runner.
+//! The governed core: the worker is ADK-Rust's harness agent, run as the root
+//! agent of Zavora's own runner, and every tool call of every agent below it
+//! passes `authorize_tool_call` under the harness's policy.
 //!
 //! | Piece | Where it comes from |
 //! |---|---|
@@ -8,11 +9,9 @@
 //! | Modes and the mode table | The harness policy, reading each session's mode from [`mode_store`] |
 //! | Permission rules, the kill switch and approvals | Zavora's run config, composed with the harness policy (strictest wins) |
 //! | Workspace trust for `.adk/harness.toml` and its hooks | Zavora's folder trust, through [`FolderTrust`] |
-//! | Agent `pre_tool`/`post_tool` hooks on the harness tools | [`hook_set`], through `zavora hook-shim` |
+//! | Agent `pre_tool`/`post_tool` hooks | [`hook_set`], through `zavora hook-shim` |
 //! | The approval reviewer (opt-in) | [`reviewer::ApprovalReviewer`], the run's `tool_reviewer` |
-//!
-//! The shell runs on the host in this release: the OS sandbox arrives with the
-//! sandboxed shell.
+//! | File and shell tools of specialists, configured subagents and team members, and the rules a team runs under | [`DelegateHarness`] |
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -190,7 +189,7 @@ fn harness_names_for(legacy: &str) -> &'static [&'static str] {
 }
 
 /// The harness tools a pattern written with either vocabulary names.
-fn harness_tools_matching(pattern: &str) -> Vec<&'static str> {
+pub fn harness_tools_matching(pattern: &str) -> Vec<&'static str> {
     let mut names = Vec::new();
     for harness in HARNESS_TOOL_NAMES {
         if matches_wildcard(pattern, harness) && !names.contains(harness) {
@@ -288,14 +287,16 @@ fn trimmed(patterns: &[String]) -> Vec<&str> {
         .collect()
 }
 
-/// The agent's `pre_tool` and `post_tool` hooks for the harness tools.
+/// The agent's `pre_tool` and `post_tool` hooks.
 ///
-/// Zavora's own tools keep running their hooks themselves, so these specs
-/// match harness tools only and a hook never runs twice for one call. Each runs
-/// through `zavora hook-shim`, which keeps Zavora's hook contract: the same
-/// stdin fields, Zavora's tool names, and exit code 2 to block a call. Hooks
-/// of an agent defined in the project are workspace hooks: passed only while
-/// the folder is trusted, and run by the harness only under that trust.
+/// A matcher covers the tools it names in either vocabulary (`execute_bash`
+/// covers `bash`) and any other tool its glob matches. The harness runs
+/// `pre_tool` hooks inside its policy, for every call of the run, and
+/// `post_tool` hooks after its own file and shell tools. Each runs through
+/// `zavora hook-shim`, which keeps Zavora's hook contract: the same stdin
+/// fields, Zavora's tool names, and exit code 2 to block a call. Hooks of an
+/// agent defined in the project are workspace hooks: passed only while the
+/// folder is trusted, and run by the harness only under that trust.
 pub fn hook_set(cfg: &RuntimeConfig, trusted: bool) -> Option<HookSet> {
     let source = match cfg.agent_source {
         AgentSource::Local => HookSource::Workspace,
@@ -326,17 +327,36 @@ fn hook_specs(
     hook: &HookConfig,
     source: HookSource,
 ) -> Vec<HookSpec> {
-    let tools = match hook.matcher.as_deref() {
-        Some(pattern) => harness_tools_matching(pattern),
-        None => HARNESS_TOOL_NAMES.to_vec(),
+    // The pattern itself, for every tool it matches by name, plus the harness
+    // tools it names by Zavora's names; never one tool twice.
+    let matchers: Vec<Option<String>> = match hook.matcher.as_deref().map(str::trim) {
+        None | Some("") | Some("*") => vec![None],
+        Some(pattern) => std::iter::once(Some(pattern.to_string()))
+            // An MCP tool reaches the harness under its provider-safe alias
+            // (`mcp:docs:search` is `mcp__docs__search`).
+            .chain(
+                pattern
+                    .starts_with("mcp:")
+                    .then(|| Some(pattern.replace(':', "__"))),
+            )
+            .chain(
+                harness_tools_matching(pattern)
+                    .into_iter()
+                    .filter(|tool| !adk_harness::hooks::glob_matches(pattern, tool))
+                    .map(|tool| Some(tool.to_string())),
+            )
+            .collect(),
     };
     let command = shim_command(exe, point, &hook.command);
-    tools
+    matchers
         .into_iter()
-        .map(|tool| {
-            HookSpec::new(event, command.clone())
-                .matching(tool)
-                .timeout(Duration::from_millis(hook.timeout_ms.max(1)))
+        .map(|matcher| {
+            let spec = HookSpec::new(event, command.clone());
+            let spec = match matcher {
+                Some(glob) => spec.matching(glob),
+                None => spec,
+            };
+            spec.timeout(Duration::from_millis(hook.timeout_ms.max(1)))
                 // Your own hooks run on the host, as you wrote them; a
                 // repository's hooks run inside the sandbox, as its commands do.
                 .isolation(if source == HookSource::Workspace {
@@ -480,6 +500,25 @@ pub fn build_worker(cfg: Option<&RuntimeConfig>, mut parts: WorkerParts) -> Resu
 ///
 /// As [`build_worker`].
 pub fn build_harness(cfg: Option<&RuntimeConfig>, parts: WorkerParts) -> Result<HarnessAgent> {
+    build_harness_for(cfg, parts, Role::Worker)
+}
+
+/// Whose tools a harness build supplies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    /// The worker at the root of a runner, or `mcp serve`.
+    Worker,
+    /// Agents below the root: specialists, configured subagents, team members.
+    /// Their `bash` never retries on the host: a retry on the host is the
+    /// worker's question to put to a person.
+    Delegates,
+}
+
+fn build_harness_for(
+    cfg: Option<&RuntimeConfig>,
+    parts: WorkerParts,
+    role: Role,
+) -> Result<HarnessAgent> {
     let trusted = crate::governance::trust::project_inputs_allowed();
     let harness_config = if trusted {
         Some(HarnessConfig::discover(&parts.workspace).map_err(|error| anyhow!("{error}"))?)
@@ -495,7 +534,7 @@ pub fn build_harness(cfg: Option<&RuntimeConfig>, parts: WorkerParts) -> Result<
     // Why sandboxed commands ask when they were meant to run unasked.
     let mut asks_because: Option<String> = None;
     loop {
-        let builder = assemble(cfg, &parts, &plan, harness_config.clone(), trusted)?;
+        let builder = assemble(cfg, &parts, &plan, harness_config.clone(), trusted, role)?;
         match builder.build() {
             Ok(worker) => {
                 let status = match &plan {
@@ -555,8 +594,8 @@ fn warn_no_sandbox(reason: &str) {
     WARNED.call_once(|| {
         eprintln!(
             "note: no OS sandbox works on this machine ({reason}), so the worker has no bash \
-             tool. Install the sandbox (docs/SANDBOX.md), or run with --no-sandbox to run \
-             commands on the host, each asking."
+             tool; reading and editing files still work. {}",
+            sandbox::unavailable_hint()
         );
     });
 }
@@ -568,6 +607,7 @@ fn assemble(
     plan: &sandbox::ShellPlan,
     harness_config: Option<HarnessConfig>,
     trusted: bool,
+    role: Role,
 ) -> Result<adk_harness::HarnessAgentBuilder> {
     let root = parts.workspace.clone();
     // Zavora loads the project's instruction files itself, under folder trust;
@@ -628,7 +668,8 @@ fn assemble(
                 .shell(adk_harness::ShellIsolation::OsSandbox(config))
                 .fail_if_unavailable()
                 .allow_unsandboxed_retry(
-                    cfg.is_none_or(|cfg| cfg.sandbox.allow_unsandboxed_retry()),
+                    role == Role::Worker
+                        && cfg.is_none_or(|cfg| cfg.sandbox.allow_unsandboxed_retry()),
                 );
             if *auto_allow {
                 builder = builder.auto_allow_sandboxed();
@@ -669,14 +710,133 @@ fn assemble(
             Arc::new(rules::ZavoraRuleStore::for_config(cfg));
         let prompter = parts.prompter.clone().unwrap_or_else(|| {
             Arc::new(
-                prompter::ZavoraPrompter::new(Arc::new(policy), &cfg.approve_tool)
-                    .with_session_rules(store.clone(), cfg)
-                    .with_unsandboxed(cfg.allow_unsandboxed),
+                prompter::ZavoraPrompter::for_config(Arc::new(policy), cfg)
+                    .with_session_rules(store.clone(), cfg),
             )
         });
         builder = builder.prompter(prompter).standing_rules(store);
     }
     Ok(builder)
+}
+
+/// The harness tools agents below the root use in place of Zavora's own file
+/// and shell tools.
+pub const DELEGATE_TOOL_NAMES: &[&str] = &[
+    "read_file",
+    "glob",
+    "grep",
+    "write_file",
+    "edit_file",
+    "apply_patch",
+    "bash",
+    "shell_output",
+    "shell_kill",
+];
+
+/// The file and shell tools of agents below the root, and the rules a team
+/// runs under.
+///
+/// Specialists, configured subagents and team members are plain agents: a
+/// harness agent runs only at the root of a runner. They get the harness's own
+/// file and shell tools from this second harness, built from the same
+/// configuration as the worker's: the workspace containment, the OS sandbox
+/// (or no `bash` where none works), the read ledger, hooks and secret
+/// redaction. Their `bash` never retries on the host.
+///
+/// Their calls are decided by the run's policy, under their own agent name:
+///
+/// | Below | Policy | Who answers a held call |
+/// |---|---|---|
+/// | The worker (specialists, subagents) | The worker's harness layer, carried into every delegated run | The worker's prompter |
+/// | A team ([`DelegateHarness::govern`]) | This harness's layer, applied by the team's root | This harness's prompter: the card, or a refusal with nobody to ask |
+///
+/// The harness classes another agent's calls by their effect: reads run in
+/// every mode; edits and commands ask in BUILD and AUTO and are refused in
+/// PLAN and READ-ONLY.
+pub struct DelegateHarness {
+    harness: HarnessAgent,
+}
+
+impl DelegateHarness {
+    /// The delegate tools for `cfg`'s session, rooted at `workspace`. `members`
+    /// are agents a team's coordinator hands work to: calls to them are
+    /// delegations, allowed in every mode, still asked about when the team's
+    /// relationship requires it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the harness refuses the configuration, as for the
+    /// worker.
+    pub fn build(
+        cfg: Option<&RuntimeConfig>,
+        workspace: PathBuf,
+        tool_timeout: Duration,
+        members: Vec<String>,
+    ) -> Result<Self> {
+        let harness = build_harness_for(
+            cfg,
+            WorkerParts {
+                workspace,
+                name: "zavora-delegates".to_string(),
+                description: "File and shell tools for Zavora's delegated agents".to_string(),
+                prompt: String::new(),
+                // Only the tools and the layer are used; no model runs here.
+                model: Arc::new(adk_rust::model::ScriptedLlm::new(
+                    "delegates-run-no-model",
+                    Vec::<adk_rust::model::ScriptedResponse>::new(),
+                )),
+                tools: Vec::new(),
+                delegates: members,
+                tool_timeout,
+                max_turns: None,
+                prompter: None,
+                sandbox_enforcer: None,
+                reviewer_model: None,
+            },
+            Role::Delegates,
+        )?;
+        Ok(Self { harness })
+    }
+
+    /// The harness's file and shell tools ([`DELEGATE_TOOL_NAMES`]) this
+    /// configuration offers: no `bash` where the shell is off.
+    pub fn tools(&self) -> Vec<Arc<dyn Tool>> {
+        self.harness
+            .runtime()
+            .toolset()
+            .all_tools()
+            .into_iter()
+            .filter(|tool| DELEGATE_TOOL_NAMES.contains(&tool.name()))
+            .collect()
+    }
+
+    /// `root` (a compiled team) as the root agent of a runner under this
+    /// harness's layer: every call its members make passes `authorize_tool_call`
+    /// under the permission rules, protected paths, the session's mode and the
+    /// kill switch, and a held call goes to this harness's prompter, or is held
+    /// when the run is marked to hold.
+    pub fn govern(&self, root: Arc<dyn Agent>) -> Arc<dyn Agent> {
+        Arc::new(GovernedWorker {
+            inner: self.harness.governed_root(root),
+            handler: self.harness.runtime().confirmation_handler().cloned(),
+            reviewer: None,
+        })
+    }
+}
+
+/// Patterns as an agent's `allow_tools`/`deny_tools` wrote them, plus the
+/// harness names of the tools they name by Zavora's old names, so a list that
+/// says `fs_read` still covers `read_file`.
+pub fn with_harness_names(patterns: &[String]) -> Vec<String> {
+    let mut expanded = patterns.to_vec();
+    for pattern in patterns {
+        for harness in harness_tools_matching(pattern.trim()) {
+            if !expanded.iter().any(|known| known == harness) {
+                expanded.push(harness.to_string());
+            }
+        }
+    }
+    expanded
 }
 
 /// Zavora's old tool names in `cfg`, as configuration names them.

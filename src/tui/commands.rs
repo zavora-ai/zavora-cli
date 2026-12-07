@@ -14,14 +14,13 @@ pub(super) async fn dispatch_tui_command(
     session_service: &Arc<dyn adk_session::SessionService>,
     checkpoint_store: &mut CheckpointStore,
     runtime_tools: &ResolvedRuntimeTools,
-    confirmation: &ToolConfirmationSettings,
+    confirmation: &adk_rust::RunConfig,
     retrieval: Arc<dyn RetrievalService>,
     telemetry: &TelemetrySink,
     tx: &tokio::sync::mpsc::UnboundedSender<UiEvent>,
 ) -> bool {
     // A run a command starts (`/delegate`, `/spawn`, `/ralph`) starts in the
     // Workspace's current mode.
-    #[cfg(feature = "governed-core")]
     {
         cfg.mode = Some(app.mode.work());
         if let Err(error) = crate::governed::set_session_mode(cfg, app.mode.work()).await {
@@ -115,9 +114,7 @@ pub(super) async fn dispatch_tui_command(
                         built.root.clone(),
                         cfg,
                         session_service.clone(),
-                        Some(crate::teams::with_team_confirmation_handler(
-                            confirmation.run_config.clone(),
-                        )),
+                        Some(confirmation.clone()),
                     )
                     .await
                     {
@@ -241,46 +238,29 @@ pub(super) async fn dispatch_tui_command(
             Ok(message) => app.push_system(format!("✓ {message}")),
             Err(error) => app.push_system(format!("Cannot undo: {error}")),
         },
-        #[cfg(feature = "governed-core")]
         ChatCommand::Allow(pattern) => {
-            app.push_system(
-                crate::governed::rules::command(cfg, &format!("allow-session {pattern}")).await,
-            );
-        }
-        #[cfg(feature = "governed-core")]
-        ChatCommand::Deny(pattern) => {
-            app.push_system(crate::governed::rules::command(cfg, &format!("deny {pattern}")).await);
-        }
-        #[cfg(not(feature = "governed-core"))]
-        ChatCommand::Allow(pattern) => {
-            crate::tools::confirming::trust_tool(&pattern);
-            app.push_system(format!("Session rule added: always allow `{pattern}`."));
-        }
-        #[cfg(not(feature = "governed-core"))]
-        ChatCommand::Deny(pattern) => {
-            crate::tools::confirming::deny_tool(&pattern);
             app.push_system(format!(
-                "Session rule added: always deny `{pattern}`. Deny rules override allow rules."
+                "{}\n{}",
+                crate::governed::rules::command(cfg, &format!("allow-session {pattern}")).await,
+                crate::governed::rules::ALLOW_COMMAND_NOTE
+            ));
+        }
+        ChatCommand::Deny(pattern) => {
+            app.push_system(format!(
+                "{}\n{}",
+                crate::governed::rules::command(cfg, &format!("deny {pattern}")).await,
+                crate::governed::rules::DENY_COMMAND_NOTE
             ));
         }
         ChatCommand::Sandbox => {
-            #[cfg(feature = "governed-core")]
             app.push_system(crate::governed::sandbox::describe(cfg));
-            #[cfg(not(feature = "governed-core"))]
-            app.push_system(crate::governance::SANDBOX_NEEDS_GOVERNED_CORE);
         }
         ChatCommand::Permissions(argument) => {
             if let Some(run_id) = crate::agent_supervisor::decide_target(&argument) {
                 decide_run_in_background(run_id, cfg, tx);
                 return false;
             }
-            #[cfg(feature = "governed-core")]
             app.push_system(crate::governed::rules::command(cfg, &argument).await);
-            #[cfg(not(feature = "governed-core"))]
-            {
-                let _ = argument;
-                app.push_system(crate::governance::PERMISSIONS_NEED_GOVERNED_CORE);
-            }
         }
         // The Workspace handles `/mode` before commands are parsed.
         ChatCommand::Mode(_) => {}
@@ -295,29 +275,9 @@ pub(super) async fn dispatch_tui_command(
         ChatCommand::Trust(argument) => {
             app.push_system(crate::governance::trust::interactive_command(&argument));
         }
-        ChatCommand::Agent if crate::governance::GOVERNED_CORE => {
-            app.mode = super::Mode::Auto;
-            app.push_system(
-                "`/agent` is `/mode auto` with the governed core: edits run without asking; \
-                 commands and tools with effects still ask.",
-            );
-        }
         ChatCommand::Agent => {
-            if crate::tools::confirming::is_agent_mode() {
-                app.push_system("Agent mode is already active.");
-            } else {
-                app.approval = Some(PendingApproval {
-                    agent: app.active_agent.clone(),
-                    tool: "agent mode".into(),
-                    detail:
-                        "Trust fs_read, fs_write, and execute_bash for the rest of this session?"
-                            .into(),
-                    options: Default::default(),
-                    editing: false,
-                    response: None,
-                    enables_agent_mode: true,
-                });
-            }
+            app.mode = super::Mode::Auto;
+            app.push_system(crate::governance::AGENT_COMMAND_NOTE);
         }
         ChatCommand::AutoCompact => {
             cfg.auto_compact_enabled = !cfg.auto_compact_enabled;
@@ -770,7 +730,7 @@ pub(super) async fn switch_runtime(
     model_name: &mut String,
     session_service: &Arc<dyn adk_session::SessionService>,
     runtime_tools: &ResolvedRuntimeTools,
-    confirmation: &ToolConfirmationSettings,
+    confirmation: &adk_rust::RunConfig,
     telemetry: &TelemetrySink,
     switched: RuntimeConfig,
     route: &str,

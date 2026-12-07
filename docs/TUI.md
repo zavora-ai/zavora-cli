@@ -12,7 +12,7 @@ Zavora's full-screen terminal workspace is the primary interactive product surfa
 | Recall older/newer prompts | `↑` / `↓` |
 | Move or delete by word | `Alt+B`, `Alt+F`, `Ctrl+W` |
 | Add a prompt line | `Shift+Enter` or `Ctrl+J` |
-| Switch BUILD/PLAN (and AUTO with the governed core) | `Shift+Tab` or `/mode` |
+| Switch BUILD, PLAN and AUTO | `Shift+Tab` or `/mode` |
 | Direct shell mode | `!`, `/shell`, or `!command` |
 | Scroll half a screen | `PageUp` / `PageDown`, or the mouse wheel |
 | Scroll a whole screen | `Shift+PageUp` / `Shift+PageDown` |
@@ -125,37 +125,35 @@ The footer is generated from the same table the key handler dispatches through,
 so it cannot advertise a chord that is not bound or not deliverable. It sheds the
 lowest-priority hints rather than overflowing when the terminal is narrow.
 
-The header can be clicked to toggle BUILD/PLAN mode. Tool approvals stay inside the alternate screen: `Y` allows once, `T` trusts the tool for the session, and `N` (or `Esc`) denies the call. For a call a profile `always_ask` rule holds, `T` approves that call only; the rule asks again next time. `Ctrl+C` does nothing while an approval card is open.
+The header can be clicked to cycle the mode. Tool approvals stay inside the alternate screen: `Y` allows once, `T` remembers the offered rule for this session, `A` remembers it for every session, `E` edits the arguments, and `N` (or `Esc`) denies the call. For a call a profile `always_ask` rule holds, `T` and `A` approve that call only; the rule asks again next time. `Ctrl+C` does nothing while an approval card is open.
 
 Before the Workspace opens in a folder with project configuration you have not trusted, the terminal lists what it would activate and asks `[y]es / [n]ot now / never`; see [`FOLDER_TRUST.md`](FOLDER_TRUST.md). `/trust` shows the folder's state inside a session, and `/trust grant` or `/trust revoke` record a decision for the next start. `/status` shows both the kill switch and folder trust.
 
 `/freeze [reason]` is the kill switch: no new tool call or model call starts in the process — the running turn included — until `/unfreeze`. `/status` shows whether it is on. See [`KILL_SWITCH.md`](KILL_SWITCH.md).
 
-With the governed core and the approval reviewer on (`--reviewer`), a small model answers a held call before the card appears; a card it passed on says so and why. `/status` and `/permissions` show whether it is on and this session's counts, and `/usage` adds its token line. See [`APPROVAL_REVIEWER.md`](APPROVAL_REVIEWER.md).
+With the approval reviewer on (`--reviewer`), a small model answers a held call before the card appears; a card it passed on says so and why. `/status` and `/permissions` show whether it is on and this session's counts, and `/usage` adds its token line. See [`APPROVAL_REVIEWER.md`](APPROVAL_REVIEWER.md).
 
-## BUILD and PLAN
+## Modes
 
 BUILD inspects, edits, runs, and verifies. PLAN reasons through the work without
-changing anything, and the tool surface enforces it: in PLAN, writes, edits,
-mutating shell commands, MCP tools that do not declare themselves read-only, and background agents are refused with an
+changing anything: edits, commands outside the sandbox, MCP tools that do not
+declare themselves read-only, and background agents are refused with an
 explanation, even when they are approved. Reads, searches, the task list,
-`plan_work`, and shell commands that need no approval still run. The mode in
-force when a turn starts applies to the whole turn.
-
-With the governed core ([`GOVERNED_CORE.md`](GOVERNED_CORE.md)) the Workspace has
-four modes, enforced by the harness's mode table ([`MODES.md`](MODES.md)):
+`plan_work`, and sandboxed commands with the workspace read-only still run. The
+Workspace has four modes, enforced by the harness's mode table for every call
+([`MODES.md`](MODES.md), [`GOVERNED_CORE.md`](GOVERNED_CORE.md)):
 
 | Header | Mode | Reach it with |
 |---|---|---|
 | BUILD (green) | `ask`: edits and commands ask | `Shift+Tab`, `/mode build` |
 | PLAN (cyan) | `plan`: no edits or commands; `exit_plan_mode` asks to leave | `Shift+Tab`, `/mode plan` |
-| AUTO (magenta) | `auto`: edits run, commands and tools with effects ask | `Shift+Tab`, `/mode auto`, `/agent` |
+| AUTO (magenta) | `auto`: edits and sandboxed commands run; tools with effects ask | `Shift+Tab`, `/mode auto`, `/agent` (deprecated) |
 | READ-ONLY (blue) | `read_only`: reads only | `/mode read-only` |
 
 `Shift+Tab` cycles BUILD, PLAN, AUTO. The Workspace opens in the session's last
-mode, else the profile's. With the governed core the approval card also offers
-`A` (remember the offered rule) and `E` (edit the arguments in the composer;
-`Enter` runs the edited call, `Esc` returns), and an `exit_plan_mode` card shows
+mode, else the profile's. On the approval card, `A` remembers the offered rule
+and `E` edits the arguments in the composer (`Enter` runs the edited call, `Esc`
+returns); an `exit_plan_mode` card shows
 the whole plan ([`MODES.md`](MODES.md#the-approval-card)). When you approve a plan (`exit_plan_mode`), the header
 switches to BUILD and a line says so. Commands the model runs go through the OS
 sandbox ([`SANDBOX.md`](SANDBOX.md)); a retry on the host has its own card,
@@ -171,7 +169,7 @@ done; `/undo` reverts the most recent tracked file edit.
 
 ## Runtime commands
 
-The palette exposes runtime inspection (`/status`, `/tools`, `/capabilities`, `/mcp`, `/skills`, `/agents`, `/inspect`, `/doctor`), context and state controls (`/usage`, `/compact`, `/checkpoint`, `/tangent`, `/undo`), model routes (`/models`, `/provider`, `/model`, `/planner-provider`, `/planner`), work commands (`/todos`, `/delegate`, `/parallel`, `/spawn`, `/runs`, `/ralph`; with the governed core, `/runs decide RUN_ID` shows each call a waiting background run holds on the approval card, `y` or `t` approving that one call and `n` denying it, and continues the run once every call is decided), and safety commands (`/allow`, `/deny`, `/agent`, `/freeze`, `/unfreeze`, `/trust`). [`REFERENCE.md`](REFERENCE.md#slash-commands) lists every command.
+The palette exposes runtime inspection (`/status`, `/tools`, `/capabilities`, `/mcp`, `/skills`, `/agents`, `/inspect`, `/doctor`), context and state controls (`/usage`, `/compact`, `/checkpoint`, `/tangent`, `/undo`), model routes (`/models`, `/provider`, `/model`, `/planner-provider`, `/planner`), work commands (`/todos`, `/delegate`, `/parallel`, `/spawn`, `/runs`, `/ralph`; `/runs decide RUN_ID` shows each call a waiting background run holds on the approval card, `y` or `t` approving that one call and `n` denying it, and continues the run once every call is decided), and safety commands (`/mode`, `/permissions`, `/sandbox`, `/freeze`, `/unfreeze`, `/trust`; `/allow`, `/deny` and `/agent` are deprecated aliases). [`REFERENCE.md`](REFERENCE.md#slash-commands) lists every command.
 
 `/sessions` lists persisted conversations, `/sessions switch ID` loads one into the workspace, and `/new [ID]` creates a clean session. `/export [path.md]` writes the visible transcript as Markdown. Shell output is bounded in the display and added to the active ADK session so follow-up agent prompts can refer to it.
 

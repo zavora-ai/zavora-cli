@@ -4,14 +4,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use adk_rust::futures::StreamExt;
 use adk_rust::model::{ScriptedLlm, ScriptedResponse};
 use adk_rust::prelude::*;
-use adk_rust::{RunConfig, ToolConfirmationHandler, ToolConfirmationRequest};
+use adk_rust::{RunConfig, ToolConfirmationRequest};
 use serde_json::json;
 
 use super::*;
-use crate::governance::approvals::ApprovalHandler;
+use crate::approval_card as confirming;
 use crate::governance::rules::PermissionPolicy;
 use crate::tool_policy::{PermissionRules, ToolPattern};
-use crate::tools::confirming;
 
 fn rules(deny: &[&str], ask: &[&str]) -> PermissionRules {
     PermissionRules {
@@ -135,8 +134,8 @@ async fn run_turn(
     permission_rules: &PermissionRules,
 ) -> Vec<adk_rust::Result<Event>> {
     let policy = Arc::new(PermissionPolicy::from_rules(permission_rules).unwrap());
-    let handler = Arc::new(ApprovalHandler::new(policy.clone(), &[]).with_always_approve(true));
-    let run_config = crate::governance::run_config_layer(RunConfig::default(), policy, handler);
+    let mut run_config = crate::governance::run_config(RunConfig::default(), policy);
+    run_config.tool_confirmation_handler = Some(Arc::new(crate::test_support::ApprovesEverything));
     let sessions: Arc<dyn adk_session::SessionService> =
         Arc::new(adk_session::InMemorySessionService::new());
     let runner =
@@ -166,6 +165,7 @@ fn cfg_in(mode: WorkMode, session: &str) -> RuntimeConfig {
 #[tokio::test]
 async fn plan_mode_refuses_edits_and_zavora_tools_with_effects_even_when_approved() {
     let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("notes.txt"), "plan-visible").unwrap();
     let cfg = cfg_in(WorkMode::Plan, "governed-plan");
     let ran = Arc::new(AtomicUsize::new(0));
     let model = Arc::new(ScriptedLlm::new(
@@ -176,6 +176,7 @@ async fn plan_mode_refuses_edits_and_zavora_tools_with_effects_even_when_approve
                 json!({ "path": "plan.txt", "content": "x" }),
             ),
             ScriptedResponse::function_call("zavora_mutator", json!({})),
+            ScriptedResponse::function_call("read_file", json!({ "path": "notes.txt" })),
             ScriptedResponse::text("done"),
         ],
     ));
@@ -198,8 +199,13 @@ async fn plan_mode_refuses_edits_and_zavora_tools_with_effects_even_when_approve
     );
     assert_eq!(
         model.requests().len(),
-        3,
-        "both refusals went back to the model"
+        4,
+        "both refusals and the read went back to the model"
+    );
+    // Reads still run in PLAN.
+    assert!(
+        format!("{:?}", model.requests()[3]).contains("plan-visible"),
+        "the read did not run in plan mode"
     );
 }
 
@@ -353,15 +359,20 @@ fn agent_hooks_cover_the_harness_tools_their_matchers_name() {
         .iter()
         .map(|spec| spec.matcher.clone().unwrap_or_default())
         .collect::<Vec<_>>();
+    // Each pattern as written, for every tool it names, plus the harness tools
+    // it names by Zavora's old names.
     assert_eq!(
         matched,
         [
+            "execute_bash",
             "bash",
             "shell_output",
             "shell_kill",
+            "fs_*",
             "read_file",
             "write_file",
-            "apply_patch"
+            "apply_patch",
+            "mcp__*",
         ]
     );
     assert!(set.hooks.iter().all(|spec| spec.source == HookSource::User
@@ -436,57 +447,6 @@ fn a_zavora_tool_named_like_a_harness_tool_is_renamed() {
     assert_eq!(names, ["zavora_web_fetch", "github_ops"]);
     assert!(is_replaced_tool("execute_bash") && is_replaced_tool("glob"));
     assert!(!is_replaced_tool("github_ops"));
-}
-
-fn request(tool: &str, args: Value) -> ToolConfirmationRequest {
-    let mut request = ToolConfirmationRequest::new(tool, args);
-    request.function_call_id = Some(format!("call-{tool}"));
-    request
-}
-
-#[tokio::test]
-async fn mode_holds_are_answered_by_the_approvals_that_answered_tools_before() {
-    let policy = Arc::new(PermissionPolicy::from_rules(&rules(&[], &["fs_write"])).unwrap());
-    let handler = ApprovalHandler::new(policy.clone(), &["execute_bash:cargo test*".to_string()])
-        .with_always_allow(&[ToolPattern("edit_file".to_string())])
-        .with_always_approve(false)
-        .without_person();
-    let approved = |tool: &str, args: Value| {
-        let request = request(tool, args);
-        let handler = &handler;
-        async move { handler.decide_approval(&request).await.unwrap().decision }
-    };
-    use adk_rust::ToolConfirmationDecision::{Approve, Deny};
-    // Stage 1's read-only commands still run without a prompt.
-    assert_eq!(
-        approved("bash", json!({ "command": "git status" })).await,
-        Approve
-    );
-    // --approve-tool and always_allow, written with either name.
-    assert_eq!(
-        approved("bash", json!({ "command": "cargo test -p x" })).await,
-        Approve
-    );
-    assert_eq!(
-        approved("edit_file", json!({ "path": "a.rs" })).await,
-        Approve
-    );
-    // Anything else waits for a person, and a headless run has none.
-    let refused = handler
-        .decide_approval(&request("bash", json!({ "command": "rm -rf target" })))
-        .await
-        .unwrap();
-    assert_eq!(refused.decision, Deny);
-    assert!(
-        refused
-            .message
-            .as_deref()
-            .unwrap_or_default()
-            .contains("no one to ask"),
-        "{refused:?}"
-    );
-    // An ask rule still asks: always_allow and session trust never answer it.
-    assert_eq!(approved("write_file", json!({ "path": "a" })).await, Deny);
 }
 
 // ---------------------------------------------------------------------------

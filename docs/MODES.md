@@ -1,9 +1,8 @@
 # Modes
 
-A mode decides what each kind of tool call may do in a session. Every build has
-BUILD and PLAN. A build with the governed core (cargo feature `governed-core`,
-[`GOVERNED_CORE.md`](GOVERNED_CORE.md)) adds READ-ONLY and AUTO and enforces all
-four through ADK-Rust's harness policy.
+A mode decides what each kind of tool call may do in a session. There are four,
+enforced for every call by ADK-Rust's harness policy
+([`GOVERNED_CORE.md`](GOVERNED_CORE.md)).
 
 | Mode | Config name | Reads | Edits | Shell and tools with effects |
 |---|---|---|---|---|
@@ -22,10 +21,10 @@ mode, and ask rules ask in every mode, AUTO included
 
 | Where | How | Applies to |
 |---|---|---|
-| Workspace | `Shift+Tab` cycles BUILD, PLAN, AUTO (BUILD and PLAN without the governed core); clicking the header does the same | The current session, from the next prompt |
+| Workspace | `Shift+Tab` cycles BUILD, PLAN, AUTO; clicking the header does the same | The current session, from the next prompt |
 | Workspace | `/mode build`, `/mode plan`, `/mode auto`, `/mode read-only` | The current session, from the next prompt |
-| Workspace and classic chat | `/agent` | With the governed core: `/mode auto` |
-| Classic chat (governed core) | `/mode`, `/mode build\|plan\|auto\|read-only` | The current session |
+| Workspace and classic chat | `/agent` (deprecated, goes in 3.0) | Same as `/mode auto` |
+| Classic chat | `/mode`, `/mode build\|plan\|auto\|read-only` | The current session |
 | Command line | `--mode read-only\|plan\|ask\|auto` (also `build`), `ZAVORA_MODE` | Sessions without a recorded mode |
 | Profile | `mode = "plan"` | Sessions without a recorded mode |
 
@@ -34,10 +33,11 @@ mode, and ask rules ask in every mode, AUTO included
 mode = "plan"
 ```
 
-Without `mode`, a profile's `tool_confirmation_mode` picks the starting mode:
-`never` starts in AUTO, `mcp-only` and `always` in BUILD.
+Without `mode`, a profile's `tool_confirmation_mode` (deprecated, goes in 3.0)
+picks the starting mode: `never` starts in AUTO, `mcp-only` and `always` in
+BUILD.
 
-With the governed core, the mode belongs to the session. It is kept in one file
+The mode belongs to the session. It is kept in one file
 per session under `~/.zavora/modes/`, outside the session's own state, so no
 tool, delegate or instruction file can change it. Resuming a session resumes
 its mode; a new session starts in the profile's mode. A headless run on the same
@@ -51,8 +51,7 @@ yours, never a looser one, and only in a trusted folder; a project's
 
 ## What each mode allows, by kind of call
 
-With the governed core, the harness classes every call and looks the class up
-in its mode table:
+The harness classes every call and looks the class up in its mode table:
 
 | Kind of call | READ-ONLY | PLAN | BUILD | AUTO |
 |---|---|---|---|---|
@@ -83,11 +82,13 @@ Specialists (`developer_agent`, `research_agent`, ...), configured subagents,
 the search agent and `plan_work` are delegates: calling one is allowed in every
 mode, and every call the delegate makes is decided by the same mode and rules
 under the delegate's own name. A delegate cannot do in PLAN what the worker
-cannot.
+cannot, and its edits and commands ask in AUTO as well as BUILD
+([`PERMISSIONS.md`](PERMISSIONS.md#agents-below-the-worker)). Team members are
+decided the same way.
 
 ## Standing approvals
 
-With the governed core, an approval you give can stand: a standing rule answers
+An approval you give can stand: a standing rule answers
 the calls it covers without asking, in the mode the session is in.
 
 | Approval | Lasts | Set with |
@@ -95,7 +96,7 @@ the calls it covers without asking, in the mode the session is in.
 | `A` on an approval card | Every session for commands and tools; this session for edits (the harness scopes edit rules to a session) | The card |
 | `T` on an approval card | This session | The card |
 | `/permissions allow PATTERN` | Every session | The command |
-| `/allow PATTERN` | This session | The command |
+| `/allow PATTERN` (deprecated: `T` or `/permissions allow`) | This session | The command |
 | `permission_rules.always_allow` | Always | Your own `~/.zavora/config.toml` (a project's is ignored) |
 | `--approve-tool PATTERN` | The run | The flag |
 | `--always-approve` | The run | The flag |
@@ -133,7 +134,7 @@ deny rule, an ask rule, an edit of a protected path, a retry on the host or
 | `/permissions allow PATTERN` | Allows matching calls in every session |
 | `/permissions deny PATTERN` | Refuses matching calls for this session |
 | `/permissions revoke N` | Removes rule `N` from the list (not a configuration rule) |
-| `/allow PATTERN`, `/deny PATTERN` | This session's allow and deny, as before |
+| `/allow PATTERN`, `/deny PATTERN` | Deprecated, goes in 3.0: this session's allow and deny |
 
 ### The approval card
 
@@ -155,11 +156,12 @@ A headless `zavora-cli ask` holds a call the mode holds: the run stops, exits
 with code 20 and lists the call, and `zavora-cli approvals approve N` then
 `approvals resume` continue it ([`HEADLESS.md`](HEADLESS.md#held-calls)).
 `server serve` holds it too and answers `409`
-([`SERVER_MODE.md`](SERVER_MODE.md#held-calls-governed-core)); `mcp serve` asks
+([`SERVER_MODE.md`](SERVER_MODE.md#held-calls)); `mcp serve` asks
 the client's user through MCP elicitation, or holds it for a client that cannot
-be asked ([`MCP_TOOLSET_MANAGER.md`](MCP_TOOLSET_MANAGER.md#with-the-governed-core)).
+be asked ([`MCP_TOOLSET_MANAGER.md`](MCP_TOOLSET_MANAGER.md)); a background agent
+waits as `awaiting_approval`.
 The other automation commands (`workflow`, `agents run`, `teams run`, `ralph`)
-still refuse such a call with a message naming `--approve-tool TOOL`,
+refuse such a call with a message naming `--approve-tool TOOL`,
 `--always-approve`, and a mode that allows it. With the approval reviewer on, it
 answers first, and only what it passes on is held or refused. Choose the mode for an unattended
 run, a server or an MCP session with `--mode`:

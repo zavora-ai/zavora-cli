@@ -48,7 +48,9 @@ pub struct HookConfig {
     pub timeout_ms: u64,
     #[serde(default = "default_max_output")]
     pub max_output: usize,
-    /// Glob matcher for pre_tool / post_tool scoping (e.g. "fs_*", "execute_bash")
+    /// Glob matcher for pre_tool / post_tool scoping (e.g. "write_file", "bash";
+    /// Zavora's old names such as "fs_*" and "execute_bash" still cover the
+    /// harness tools they were replaced by)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub matcher: Option<String>,
 }

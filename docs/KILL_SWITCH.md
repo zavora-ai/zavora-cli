@@ -40,8 +40,8 @@ address.
 | A tool call waiting for an approval | Refused |
 | A tool call already executing | Finishes; nothing new starts after it |
 | `server serve` `/v1/ask` | Answers `503 Service Unavailable` with the reason |
-| `server serve` `/v1/sessions/{id}/resume`, `/v1/approvals/{id}/approve` (governed core) | Answer `503` with the reason; a denial is still recorded, and held calls stay held |
-| `mcp serve` `tools/call` | Answers with `isError: true` and the reason; with the governed core an elicitation waiting for the client's answer is abandoned and the call refused |
+| `server serve` `/v1/sessions/{id}/resume`, `/v1/approvals/{id}/approve` | Answer `503` with the reason; a denial is still recorded, and held calls stay held |
+| `mcp serve` `tools/call` | Answers with `isError: true` and the reason; an elicitation waiting for the client's answer is abandoned and the call refused |
 
 In the Workspace and classic chat the interrupted run reports
 `run stopped by the kill switch`. Lifting the freeze does not resume a stopped

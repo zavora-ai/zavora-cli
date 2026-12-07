@@ -339,7 +339,7 @@ async fn chat_switch_path_builds_runner_for_ollama_without_losing_session_servic
     cfg.worker_model = "llama3.2".to_string();
     let session_service: Arc<dyn SessionService> = Arc::new(InMemorySessionService::new());
     let runtime_tools = ResolvedRuntimeTools::for_test(build_builtin_tools(), BTreeSet::new());
-    let tool_confirmation = ToolConfirmationSettings::default();
+    let tool_confirmation = adk_rust::RunConfig::default();
     let telemetry = test_telemetry(&cfg);
 
     let (_runner, provider, model_name) = build_single_runner_for_chat(

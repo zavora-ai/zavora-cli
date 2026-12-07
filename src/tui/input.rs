@@ -87,7 +87,7 @@ pub(super) async fn handle_key(
     telemetry: TelemetrySink,
     tx: tokio::sync::mpsc::UnboundedSender<UiEvent>,
     runtime_tools: Arc<ResolvedRuntimeTools>,
-    confirmation: &ToolConfirmationSettings,
+    confirmation: &adk_rust::RunConfig,
 ) -> bool {
     if let Some(approval) = app.approval.as_mut() {
         if approval.editing {
@@ -135,17 +135,6 @@ pub(super) async fn handle_key(
             if let Some(decision) = decision {
                 if let Some(response) = approval.response.take() {
                     let _ = response.send(decision.into());
-                }
-                if approval.enables_agent_mode
-                    && matches!(
-                        decision,
-                        ApprovalDecision::AllowOnce | ApprovalDecision::TrustSession
-                    )
-                {
-                    for tool in ["fs_read", "fs_write", "execute_bash"] {
-                        crate::tools::confirming::trust_tool(tool);
-                    }
-                    app.push_system("Agent mode enabled for this session.");
                 }
                 app.approval = None;
             }
@@ -352,7 +341,7 @@ pub(super) async fn submit_input(
     telemetry: TelemetrySink,
     tx: tokio::sync::mpsc::UnboundedSender<UiEvent>,
     runtime_tools: Arc<ResolvedRuntimeTools>,
-    confirmation: &ToolConfirmationSettings,
+    confirmation: &adk_rust::RunConfig,
 ) -> bool {
     let mut raw = app.input.trim().to_string();
     if raw.is_empty() {
@@ -395,16 +384,10 @@ pub(super) async fn submit_input(
             app.mode = app.mode.next();
         } else {
             match crate::governance::WorkMode::parse(mode).map(Mode::from_work) {
-                Some(next @ (Mode::Build | Mode::Plan)) => app.mode = next,
-                Some(next) if crate::governance::GOVERNED_CORE => app.mode = next,
-                Some(_) => app.push_system(
-                    "AUTO and READ-ONLY need the governed core (a build with \
-                     `--features governed-core`). Usage: `/mode build` or `/mode plan`.",
-                ),
-                None if crate::governance::GOVERNED_CORE => app.push_system(
+                Some(next) => app.mode = next,
+                None => app.push_system(
                     "Usage: `/mode build` (ask), `/mode plan`, `/mode auto` or `/mode read-only`.",
                 ),
-                None => app.push_system("Usage: `/mode build` or `/mode plan`."),
             }
         }
         return false;
@@ -610,33 +593,20 @@ pub(super) async fn submit_input(
             "mode": app.mode.label().to_ascii_lowercase(),
         }),
     );
-    // The prompt says what PLAN means; the surface enforces it, refusing any
-    // call that could change files or run a mutating command. The governed
-    // core enforces every mode through the harness, whose own reminder names it.
-    runtime_tools.set_plan_mode(app.mode == Mode::Plan);
+    // The harness enforces every mode; its own reminder names the mode to the
+    // model, so the prompt goes as typed.
     let requested_mode = app.mode.work();
     // Runs this turn starts (delegates, subagents) start in the same mode.
-    if crate::governance::GOVERNED_CORE {
-        cfg.mode = Some(requested_mode);
-    }
-    let prompt = if app.mode == Mode::Plan && !crate::governance::GOVERNED_CORE {
-        format!(
-            "Planning mode. Use plan_work when it materially helps. Inspect and explain only; do not modify files.\n\n{raw}"
-        )
-    } else {
-        raw
-    };
+    cfg.mode = Some(requested_mode);
+    let prompt = raw;
     let run_cfg = cfg.clone();
     let run_runner = runner.clone();
     let task = tokio::spawn(async move {
-        #[cfg(feature = "governed-core")]
         if let Err(error) = crate::governed::set_session_mode(&run_cfg, requested_mode).await {
             let _ = tx.send(UiEvent::Error(error.to_string()));
             let _ = tx.send(UiEvent::Completed(String::new()));
             return;
         }
-        #[cfg(not(feature = "governed-core"))]
-        let _ = requested_mode;
         if let Err(error) = enforce_prompt_limit(&prompt, run_cfg.max_prompt_chars) {
             let _ = tx.send(UiEvent::Error(error.to_string()));
             let _ = tx.send(UiEvent::Completed(String::new()));
@@ -690,7 +660,6 @@ pub(super) async fn submit_input(
             let _ = tx.send(UiEvent::Error(error.to_string()));
             let _ = tx.send(UiEvent::Completed(String::new()));
         }
-        #[cfg(feature = "governed-core")]
         {
             let mode = crate::governed::session_mode(&run_cfg).await;
             if mode != requested_mode {

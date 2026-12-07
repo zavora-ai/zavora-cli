@@ -158,16 +158,12 @@ pub struct LaunchContext {
 impl LaunchContext {
     /// The context a worker started from `cfg`'s process gets.
     pub async fn of(cfg: &RuntimeConfig) -> Self {
-        #[cfg(feature = "governed-core")]
         let mode = Some(
             crate::governed::session_mode(cfg)
                 .await
                 .as_str()
                 .to_string(),
         );
-        #[cfg(not(feature = "governed-core"))]
-        let mode = None;
-        #[cfg(feature = "governed-core")]
         let (reviewer, reviewer_provider, reviewer_model) = (
             Some(cfg.reviewer.enabled()),
             cfg.reviewer
@@ -175,8 +171,6 @@ impl LaunchContext {
                 .map(|provider| format!("{provider:?}").to_ascii_lowercase()),
             cfg.reviewer.model.clone(),
         );
-        #[cfg(not(feature = "governed-core"))]
-        let (reviewer, reviewer_provider, reviewer_model) = (None, None, None);
         Self {
             mode,
             worker_provider: format!("{:?}", cfg.worker_provider).to_ascii_lowercase(),
@@ -676,14 +670,30 @@ impl AgentRunStore {
         if worker_alive(pid, &run.id) {
             return Ok(run);
         }
-        self.fail(
-            &run.id,
-            &format!(
-                "worker process {pid} exited without reporting a result; see {}",
-                run.log_path.display()
-            ),
+        // Only a run still active with that worker: the worker may have
+        // recorded its result and exited between the read above and now.
+        let error = format!(
+            "worker process {pid} exited without reporting a result; see {}",
+            run.log_path.display()
+        );
+        let now = now_i64();
+        let failed = sqlx::query(
+            "UPDATE agent_runs SET status = 'failed', error = ?, pid = NULL,
+             completed_at_ms = ?, updated_at_ms = ? WHERE id = ? AND pid = ?
+             AND status IN ('queued', 'running', 'cancel_requested')",
         )
-        .await?;
+        .bind(&error)
+        .bind(now)
+        .bind(now)
+        .bind(&run.id)
+        .bind(i64::from(pid))
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        if failed > 0 {
+            self.append_event(&run.id, "failed", json!({ "error": error }))
+                .await?;
+        }
         Ok(self.get_recorded(&run.id).await?.unwrap_or(run))
     }
 
@@ -814,7 +824,6 @@ impl AgentRunStore {
         Ok(())
     }
 
-    #[cfg(feature = "governed-core")]
     async fn record_launch(&self, id: &str, context: &LaunchContext) -> Result<()> {
         sqlx::query("UPDATE agent_runs SET launch_context = ? WHERE id = ?")
             .bind(serde_json::to_string(context)?)
@@ -1143,7 +1152,6 @@ pub async fn resume_run(store: &AgentRunStore, id: &str, cfg: &RuntimeConfig) ->
     if run.status != AgentRunStatus::AwaitingApproval {
         return Err(not_waiting(&run));
     }
-    #[cfg(feature = "governed-core")]
     {
         let worker = worker_config(cfg, &run);
         let undecided = crate::governed::held::pending(&worker).await?;
@@ -1157,8 +1165,6 @@ pub async fn resume_run(store: &AgentRunStore, id: &str, cfg: &RuntimeConfig) ->
         let sessions = crate::session::build_session_service(&worker).await?;
         crate::governed::held::resumable(&worker, &sessions).await?;
     }
-    #[cfg(not(feature = "governed-core"))]
-    let _ = cfg;
     let mut context = match run.launch.clone() {
         Some(context) => context,
         None => LaunchContext::of(cfg).await,
@@ -1209,28 +1215,21 @@ pub async fn decide_run_interactively(
     run_id: &str,
     cfg: &RuntimeConfig,
 ) -> String {
-    #[cfg(feature = "governed-core")]
     {
         match decide_run_calls(store, run_id, cfg).await {
             Ok(message) => message,
             Err(error) => format!("Could not decide run `{run_id}`: {error}"),
         }
     }
-    #[cfg(not(feature = "governed-core"))]
-    {
-        let _ = (store, run_id, cfg);
-        crate::governance::PERMISSIONS_NEED_GOVERNED_CORE.to_string()
-    }
 }
 
-#[cfg(feature = "governed-core")]
 async fn decide_run_calls(
     store: &AgentRunStore,
     run_id: &str,
     cfg: &RuntimeConfig,
 ) -> Result<String> {
+    use crate::approval_card::{ApprovalDecision, CardOptions, ask_person_card};
     use crate::governed::held;
-    use crate::tools::confirming::{ApprovalDecision, CardOptions, ask_person_card};
     let run = store
         .get(run_id)
         .await?
@@ -1347,7 +1346,6 @@ async fn launch_with(
     let explicit_config = crate::config::config_path_is_explicit();
     let trusted = context.trusted;
     // Only the governed core resumes a run, so only it keeps the context.
-    #[cfg(feature = "governed-core")]
     store.record_launch(&run.id, &context).await?;
     let mut command = Command::new(executable);
     command
@@ -1443,7 +1441,6 @@ pub async fn cancel_run(store: &AgentRunStore, id: &str) -> Result<AgentRun> {
 /// denied and the decision consumed, so no listing shows it and no later run
 /// takes it.
 async fn clear_held_calls(store: &AgentRunStore, run: &AgentRun) -> Result<()> {
-    #[cfg(feature = "governed-core")]
     if let (Some(app_name), Some(user_id)) = (&run.app_name, &run.user_id) {
         let cleared = crate::governed::held::clear(
             app_name,
@@ -1458,8 +1455,6 @@ async fn clear_held_calls(store: &AgentRunStore, run: &AgentRun) -> Result<()> {
                 .await?;
         }
     }
-    #[cfg(not(feature = "governed-core"))]
-    let _ = (store, run);
     Ok(())
 }
 
@@ -1760,6 +1755,50 @@ mod tests {
                 .is_some_and(|error| error.contains("exited without reporting a result")),
             "{reported:?}"
         );
+    }
+
+    /// A worker that records its result and exits while another process reads
+    /// the run stays completed: the reader's stale copy must not turn it into
+    /// "exited without reporting a result".
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_result_recorded_before_the_worker_exits_is_kept() {
+        let (temp, store) = store().await;
+        let run = store
+            .create_run(
+                NewAgentRun {
+                    parent_run_id: None,
+                    parent_session_id: "parent-session".into(),
+                    agent: "reviewer_agent".into(),
+                    task: "review".into(),
+                    workspace: temp.path().into(),
+                    worktree: false,
+                    retry_of: None,
+                },
+                &SupervisorPolicy::default(),
+            )
+            .await
+            .unwrap();
+        let mut exited = std::process::Command::new("true").spawn().unwrap();
+        let pid = exited.id();
+        exited.wait().unwrap();
+        store.set_process(&run.id, pid).await.unwrap();
+        // A reader's copy from while the worker ran, then the worker's result.
+        let stale = store.get_recorded(&run.id).await.unwrap().unwrap();
+        assert_eq!(stale.status, AgentRunStatus::Running, "{stale:?}");
+        store
+            .complete(&run.id, "done", "anthropic", "mock")
+            .await
+            .unwrap();
+
+        let reconciled = store.reconcile(stale).await.unwrap();
+        assert_eq!(
+            reconciled.status,
+            AgentRunStatus::Completed,
+            "{reconciled:?}"
+        );
+        assert_eq!(reconciled.response.as_deref(), Some("done"));
+        assert!(reconciled.error.is_none(), "{reconciled:?}");
     }
 
     /// D-M1: the worker is launched with arguments the CLI accepts. It used to

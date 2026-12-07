@@ -26,6 +26,16 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
+      # The worker's shell runs under bubblewrap on Linux, so the suite runs
+      # where Linux users run Zavora: with bubblewrap working. Ubuntu 24.04
+      # restricts unprivileged user namespaces through AppArmor, which
+      # bubblewrap needs.
+      - name: Install bubblewrap
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
       - name: Format
         run: cargo fmt --all --check
 
@@ -83,12 +93,15 @@ jobs:
       - name: All optional features
         run: cargo check --all-targets --features "web-fetch,lsp,oauth,browser,sandbox,rag,rag-local,semantic-search,checkpoints"
 
-      - name: Default features only
+      # The governed core is always built; this is the build without the
+      # optional default features (semantic search, the bundled office MCP
+      # servers, RAG).
+      - name: Without the default features
         run: cargo check --all-targets --no-default-features
 
-  # The governed core's shell runs under bubblewrap on Linux. The job proves
-  # the real enforcer contains writes, reads and network; ZAVORA_REQUIRE_ENFORCER
-  # makes a runner without a working bubblewrap fail instead of skipping.
+  # The worker's shell runs under bubblewrap on Linux. The job proves the real
+  # enforcer contains writes, reads and network; ZAVORA_REQUIRE_ENFORCER makes
+  # a runner without a working bubblewrap fail instead of skipping.
   sandbox-linux:
     runs-on: ubuntu-24.04
     steps:
@@ -113,17 +126,18 @@ jobs:
           bwrap --version
           bwrap --ro-bind / / --unshare-net true && echo "bubblewrap works"
 
-      - name: Governed core tests under bubblewrap
+      - name: Governed tests under bubblewrap
         env:
           ZAVORA_REQUIRE_ENFORCER: "1"
-        run: "cargo test --lib --features governed-core -- governed:: --test-threads=1"
+        run: "cargo test --lib -- governed:: --test-threads=1"
 
-  # The process-level tests of the governed core: held calls in a headless
-  # `ask`, `server serve` and `mcp serve`, decided from another process and
-  # resumed from the stored session. They start the binary against an
-  # Anthropic stand-in on 127.0.0.1 with no provider key, and none of them
-  # needs the shell, so they run with or without a working sandbox.
-  governed-integration:
+  # The process-level tests: held calls in a headless `ask`, `server serve`,
+  # `mcp serve` and background agents, decided from another process and
+  # resumed from the stored session, hooks through the hook shim. They start
+  # the binary against an Anthropic stand-in on 127.0.0.1 with no provider
+  # key; this job runs them on their own, with bubblewrap, so a failure names
+  # the process level.
+  integration:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
@@ -144,12 +158,12 @@ jobs:
           sudo apt-get install -y bubblewrap
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
-      - name: Integration tests with the governed core
-        run: "cargo test --features governed-core --test '*' -- --test-threads=1"
+      - name: Integration tests
+        run: "cargo test --test '*' -- --test-threads=1"
 
-  # Windows builds the governed core with the restricted-token enforcer, which
-  # the documentation labels partial. Its tests need Git for Windows' sh; the
-  # sandbox tests report "skipped" with the reason when no enforcer works.
+  # Windows builds with the restricted-token enforcer, which the documentation
+  # labels partial. Its tests need Git for Windows' sh; the sandbox tests
+  # report "skipped" with the reason when no enforcer works.
   windows:
     runs-on: windows-latest
     steps:
@@ -164,12 +178,12 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Build with the governed core
-        run: cargo build --features governed-core
+      - name: Build
+        run: cargo build
 
-      - name: Governed core tests
+      - name: Governed tests
         shell: bash
-        run: "cargo test --lib --features governed-core -- governed:: --test-threads=1"
+        run: "cargo test --lib -- governed:: --test-threads=1"
 
   audit:
     runs-on: ubuntu-latest

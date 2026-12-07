@@ -63,9 +63,6 @@ pub struct EnableArgs {
     /// The capability id to enable. Must be one of the built-in capabilities.
     #[serde(default)]
     pub id: String,
-    /// Set by the approval layer, never by the model.
-    #[serde(default)]
-    pub approved: bool,
 }
 
 /// Render one capability's readiness.
@@ -192,7 +189,7 @@ fn run_install(server: &capabilities::ServerReadiness) -> Value {
 ///
 /// Injected rather than called directly so that installing is visible at the
 /// boundary and cannot happen by accident. It already did once: an early test
-/// supplied `approved: true` to exercise the body and, because the body ran the
+/// exercised the body and, because the body ran the
 /// installer itself, compiled and installed eight crates onto the machine running
 /// the suite. A seam here means a test has to opt in to that explicitly, and none
 /// does.
@@ -216,14 +213,10 @@ async fn enable_with(args: &Value, install: Installer<'_>) -> Value {
                 .collect::<Vec<_>>(),
         });
     }
-    // The approval layer sets this after the developer says yes, and
-    // `scrub_model_supplied_safety_args` removes any the model supplied, so this
-    // cannot be satisfied by the model asking nicely.
-    if !parsed.approved {
-        return json!({
-            "error": "capability_enable requires approval and was not approved",
-        });
-    }
+    // No approval argument: the governed tool path decided this call before
+    // it ran. The harness classes the tool as one with effects, which needs an
+    // approval in every mode that allows it (a person, a standing rule,
+    // `--approve-tool`, `--always-approve` or the approval reviewer).
 
     let path = config_path();
     let profile = profile();
@@ -413,16 +406,6 @@ mod tests {
         assert!(available.iter().any(|id| id == "productivity.office"));
     }
 
-    /// Enable refuses without approval, whatever the model claims.
-    #[tokio::test]
-    async fn enable_refuses_without_approval() {
-        let response = enable_response(&json!({"id": "productivity.office"})).await;
-        assert_eq!(
-            response.get("error").and_then(Value::as_str),
-            Some("capability_enable requires approval and was not approved")
-        );
-    }
-
     /// The plan is empty of installs when everything is already present, and the
     /// approval text says so rather than asking to install nothing.
     #[test]
@@ -480,10 +463,10 @@ mod tests {
 
     /// Both tools reach the sealed surface, classified by their own declaration.
     ///
-    /// Registration matters as much as the tools: `capability_enable` must arrive
-    /// as `Mutating` so `seal` wraps it in the confirming path, which is what
-    /// produces the approval at all. If it were ever classified `ReadOnly` it
-    /// would install software without asking.
+    /// Registration matters as much as the tools: `capability_enable` must
+    /// declare effects, so the harness classes it as an external tool with
+    /// effects, which needs an approval in every mode that allows it. If it
+    /// were ever read-only it would install software without asking.
     #[test]
     fn the_capability_tools_reach_the_sealed_surface() {
         let tools = crate::tools::build_builtin_tools();
@@ -500,21 +483,22 @@ mod tests {
             .find(|tool| tool.name() == "capability_enable")
             .expect("enable");
 
-        use crate::tool_policy::{ToolClass, ToolProvenance, classify};
-        assert_eq!(
-            classify(status, ToolProvenance::BuiltIn),
-            ToolClass::ReadOnly,
-            "discovery must be auto-approvable or the model cannot look before asking"
-        );
-        assert_eq!(
-            classify(enable, ToolProvenance::BuiltIn),
-            ToolClass::Mutating,
-            "enabling installs software; it must be gated by the confirming wrapper"
+        assert!(
+            status.is_read_only(),
+            "discovery must run unasked or the model cannot look before asking"
         );
         assert!(
-            !ToolClass::Mutating.is_auto_approvable(),
-            "the class that gates enabling must never auto-approve"
+            !enable.is_read_only(),
+            "enabling installs software; it must need an approval"
         );
+        use adk_harness::{HarnessMode, ModeCell, TableRow, decision_cell};
+        for mode in [HarnessMode::Ask, HarnessMode::Auto] {
+            assert_eq!(
+                decision_cell(mode, TableRow::ExternalOther),
+                ModeCell::Ask,
+                "a tool with effects asks in {mode}"
+            );
+        }
     }
 
     /// A recording installer, so no test ever installs anything.
@@ -639,11 +623,7 @@ mod tests {
         }
 
         let installer = refusing_installer();
-        let response = enable_with(
-            &json!({"id": "research.core", "approved": true}),
-            &installer,
-        )
-        .await;
+        let response = enable_with(&json!({"id": "research.core"}), &installer).await;
 
         unsafe {
             std::env::remove_var("ZAVORA_CONFIG");
@@ -702,11 +682,7 @@ mod tests {
         assert!(!capabilities::take_surface_stale());
 
         let installer = refusing_installer();
-        let response = enable_with(
-            &json!({"id": "research.core", "approved": true}),
-            &installer,
-        )
-        .await;
+        let response = enable_with(&json!({"id": "research.core"}), &installer).await;
 
         unsafe {
             std::env::remove_var("ZAVORA_CONFIG");

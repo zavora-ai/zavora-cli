@@ -18,6 +18,19 @@ Tag pushes (`vX.Y.Z`) trigger `.github/workflows/release.yml` to build and uploa
 
 The npm package downloads these artifacts during `postinstall`.
 
+## Runtime requirements
+
+The shell the assistant runs commands in is the operating system's sandbox
+([`SANDBOX.md`](SANDBOX.md)); no channel can install it for you:
+
+| OS | Needs | Without it |
+|---|---|---|
+| macOS | Nothing: `sandbox-exec` is part of macOS | — |
+| Linux | `bubblewrap` (`bwrap`) and unprivileged user namespaces (Ubuntu 24.04: `sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0`) | The assistant has no shell; `--no-sandbox` runs commands on the host, each asking |
+| Windows | Git for Windows, with its `bin` folder (`sh`) on `PATH` | The assistant has no shell; `--no-sandbox` runs commands on the host, each asking |
+
+`zavora-cli doctor` reports the sandbox and what to install.
+
 Each archive contains two distribution layers:
 
 - `zavora-cli`, with DOCX, slides, worksheet, and PDF MCP servers linked in;

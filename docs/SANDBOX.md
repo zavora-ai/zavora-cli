@@ -1,7 +1,7 @@
 # The OS sandbox
 
-With the governed core ([`GOVERNED_CORE.md`](GOVERNED_CORE.md)), every command
-the model runs with `bash` runs inside the operating system's sandbox:
+Every command the model runs with `bash` runs inside the operating system's
+sandbox ([`GOVERNED_CORE.md`](GOVERNED_CORE.md)):
 Seatbelt on macOS, bubblewrap on Linux, a restricted token on Windows. The
 workspace is writable; Zavora's and the harness's protected paths are
 read-only; reads elsewhere and the network are denied. Commands you type

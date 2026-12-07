@@ -57,7 +57,7 @@ ZAVORA_CLASSIC=1 zavora-cli chat
 ## Moving around
 
 ```text
-Shift+Tab   switch BUILD / PLAN (PLAN refuses changes; AUTO too with the governed core)
+Shift+Tab   cycle BUILD / PLAN / AUTO (PLAN refuses changes; AUTO runs edits unasked)
 Enter       send
 Ctrl+J      add a line
 PageUp/Down scroll half a screen
@@ -360,7 +360,7 @@ The exact instruction discovery and precedence contract is documented in [`docs/
 
 ## Tools and operating controls
 
-The standard runtime includes workspace-aware file reading and editing, glob and ripgrep search, shell execution, GitHub operations, todos, time, memory, release planning, tool discovery, and `rag_search` once a [RAG index](docs/RAG.md) exists. Every turn declares the whole tool surface to the model; when it grows past 15 tools, `tool_search` helps the model find the right one. Optional features add web fetching, LSP, browser automation, sandboxed code execution, and the local RAG embedder.
+The standard runtime includes ADK-Rust's harness tools (workspace-confined `read_file`, `write_file`, `edit_file`, `apply_patch`, `glob`, `grep`, and `bash` in the OS sandbox), GitHub operations, todos, time, memory, release planning, tool discovery, and `rag_search` once a [RAG index](docs/RAG.md) exists. Every turn declares the whole tool surface to the model; when it grows past 15 tools, `tool_search` helps the model find the right one. Optional features add web fetching, LSP, browser automation, sandboxed code execution, and the local RAG embedder.
 
 ```bash
 cargo install zavora-cli --features "web-fetch,lsp,oauth,browser,sandbox,rag-local"
@@ -369,18 +369,19 @@ cargo install zavora-cli --features "web-fetch,lsp,oauth,browser,sandbox,rag-loc
 MCP works in both directions:
 
 - As a client, Zavora discovers tools from configured stdio or HTTP MCP servers. `mcp catalog`, `mcp add`, and `mcp remove` provide comment-preserving configuration for curated productivity, development, research, device, and registry servers.
-- As a server, `zavora-cli mcp serve` exposes the built-in tool surface over stdio. Approval comes only from how the server was started (`--approve-tool`, `--always-approve`, or the profile); `approved` or `allow_dangerous` arguments from the MCP client are discarded.
+- As a server, `zavora-cli mcp serve` exposes the harness's file and shell tools and the built-in tools over stdio, decided by the session's mode like a model's calls. A call that needs approval is asked through MCP elicitation, held for `zavora-cli approvals`, or approved by the server's own flags; `approved` or `allow_dangerous` arguments from the MCP client are discarded.
+- A server Zavora connects to that asks a question back (MCP elicitation) is declined automatically for now.
 
 Stdio tool discovery prefers the MCP `2026-07-28` `server/discover` lifecycle, falls back to `2025-11-25` for compliant legacy servers, advertises tool-call task support, and bounds the handshake by the server timeout. `zavora-cli mcp protocol --json` reports remaining transport and authorization gates instead of overstating compatibility.
 
-Write, shell, GitHub, and externally supplied MCP tools pass through confirmation and permission policy:
+Every tool call, by the worker, a specialist, a subagent or a team member, passes ADK-Rust's governed tool path before it runs ([`docs/GOVERNED_CORE.md`](docs/GOVERNED_CORE.md)):
 
-- Shell commands run without asking only when they are plain reads inside the workspace — allowlisted programs, no shell syntax, no option that writes or runs a program, and no path outside the workspace. Everything else asks.
+- Four modes decide what needs approval: READ-ONLY, PLAN, BUILD (the default: reads run, edits ask) and AUTO (edits run). Commands run in the OS sandbox — Seatbelt on macOS, bubblewrap on Linux, a partial restricted token on Windows — with the workspace writable, protected paths read-only and no network ([`docs/MODES.md`](docs/MODES.md), [`docs/SANDBOX.md`](docs/SANDBOX.md)).
 - `permission_rules.always_deny` in the profile refuses matching calls whatever else is approved, including `--always-approve`; `always_ask` asks on every matching call. Both are enforced by ADK-Rust's governed tool path (`authorize_tool_call`) before the tool runs, and a pattern it cannot enforce stops the configuration from loading.
 - The kill switch stops every tool call and model call in the process: `/freeze` in the Workspace or classic chat, or `POST /v1/admin/freeze` on the server ([`docs/KILL_SWITCH.md`](docs/KILL_SWITCH.md)).
-- PLAN mode in the Workspace refuses writes, edits, and mutating shell commands until you switch back to BUILD.
-- The governed core (opt-in, `cargo install zavora-cli --features governed-core`) runs the worker as ADK-Rust's harness agent: four modes (READ-ONLY, PLAN, BUILD, AUTO) enforced by the harness's mode table for the worker and every delegate, and the harness's file and shell tools under the same rules, with every command in the OS sandbox ([`docs/GOVERNED_CORE.md`](docs/GOVERNED_CORE.md), [`docs/MODES.md`](docs/MODES.md), [`docs/SANDBOX.md`](docs/SANDBOX.md)).
-- Headless commands, `server serve`, and `mcp serve` never wait for an approval; unapproved calls are refused with an error naming `--approve-tool`.
+- Approvals you give can stand (`A` on the card, `/permissions allow`); a cloned project's configuration, hooks, agents and MCP servers load only after you [trust the folder](docs/FOLDER_TRUST.md); secrets in tool results are redacted before the model sees them.
+- Headless commands, `server serve`, and `mcp serve` never wait for an approval: `ask`, background agents and the servers hold a call that needs one (exit code 20 for `ask`), and the other automation commands refuse it with an error naming `--approve-tool`.
+- 2.2 changed how all of this works; [`docs/SAFETY_CHANGES_2.2.md`](docs/SAFETY_CHANGES_2.2.md) lists what you will notice.
 
 [`docs/PERMISSIONS.md`](docs/PERMISSIONS.md) describes the whole evaluation order. The system prompt never commits or pushes unless the developer asks.
 

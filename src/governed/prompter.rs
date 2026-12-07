@@ -5,7 +5,7 @@
 //! |---|---|
 //! | Workspace (TUI) | The approval card: `Y` once, `T` this session, `A` every session, `E` edit the arguments, `N` deny |
 //! | Classic chat | The same answers on a `[y/n/t/a/e]` prompt |
-//! | Automation that does not hold calls (`workflow`, `agents run`, `ralph`) | No one to ask: refused with a message naming `--approve-tool`, `--always-approve` and a mode that allows the call |
+//! | Automation that does not hold calls (`workflow`, `agents run`, `teams run`, `ralph`) | No one to ask: refused with a message naming `--approve-tool`, `--always-approve` and a mode that allows the call |
 //! | `ask`, `server serve`, `mcp serve` | Not asked unless `--always-approve`: the run holds the call ([`super::held`]), or `mcp serve` asks through elicitation ([`super::mcp`]) |
 //!
 //! Before a person is asked, `--always-approve` and `--approve-tool` answer;
@@ -33,18 +33,20 @@ use adk_rust::SubjectKind;
 use adk_rust::principal::SubjectRef;
 use serde_json::Value;
 
-use crate::governance::rules::{PermissionPolicy, legacy_tool_name};
+use crate::approval_card::{self, ApprovalDecision, CardOptions};
+use crate::governance::rules::{PermissionPolicy, legacy_tool_name, policy_content};
 use crate::guardrail::secrets::{self, SecretKind};
 use crate::tool_policy::ToolPattern;
-use crate::tools::confirming::{self, ApprovalDecision, CardOptions};
 
 /// The prompter of one surface.
 #[derive(Debug)]
 pub struct ZavoraPrompter {
     policy: Arc<PermissionPolicy>,
     approve_tools: Vec<ToolPattern>,
-    always_approve: Option<bool>,
-    person: Option<bool>,
+    /// `--always-approve`.
+    always_approve: bool,
+    /// Whether a person at this terminal answers the card.
+    person: bool,
     /// Where `T` writes its session rule, and for which session.
     session_rules: Option<(Arc<dyn StandingRuleStore>, RuleOwner)>,
     /// `--allow-unsandboxed`.
@@ -62,8 +64,8 @@ impl ZavoraPrompter {
                 .filter(|pattern| !pattern.is_empty())
                 .map(|pattern| ToolPattern(pattern.to_string()))
                 .collect(),
-            always_approve: None,
-            person: None,
+            always_approve: false,
+            person: true,
             session_rules: None,
             allow_unsandboxed: false,
         }
@@ -95,27 +97,40 @@ impl ZavoraPrompter {
         self
     }
 
-    /// Fixes `--always-approve` instead of reading the process setting.
+    /// `--always-approve`: answers every call that reaches the prompter,
+    /// except a plan and a retry on the host.
     #[must_use]
     pub fn with_always_approve(mut self, enabled: bool) -> Self {
-        self.always_approve = Some(enabled);
+        self.always_approve = enabled;
         self
     }
 
-    /// Never asks a person.
+    /// Never asks a person: the run has nobody at a terminal.
     #[must_use]
     pub fn without_person(mut self) -> Self {
-        self.person = Some(false);
+        self.person = false;
         self
+    }
+
+    /// The prompter for `cfg`'s surface: its approval flags, and whether a
+    /// person is there to ask.
+    pub fn for_config(policy: Arc<PermissionPolicy>, cfg: &crate::config::RuntimeConfig) -> Self {
+        let prompter = Self::new(policy, &cfg.approve_tool)
+            .with_always_approve(cfg.always_approve)
+            .with_unsandboxed(cfg.allow_unsandboxed);
+        if cfg.unattended {
+            prompter.without_person()
+        } else {
+            prompter
+        }
     }
 
     fn can_ask(&self) -> bool {
-        self.person.unwrap_or_else(|| !confirming::headless_mode())
+        self.person
     }
 
     fn always_approve(&self) -> bool {
         self.always_approve
-            .unwrap_or_else(confirming::always_approve_enabled)
     }
 
     /// The answer the flags give without asking, if any.
@@ -124,9 +139,7 @@ impl ZavoraPrompter {
         if let Some(legacy) = legacy_tool_name(tool) {
             names.push(legacy);
         }
-        let content = names
-            .iter()
-            .find_map(|name| confirming::policy_content(name, args));
+        let content = names.iter().find_map(|name| policy_content(name, args));
         let matches = |patterns: &[ToolPattern]| {
             patterns.iter().any(|pattern| {
                 names
@@ -164,7 +177,7 @@ impl ZavoraPrompter {
                 )),
             };
         }
-        let agent = crate::governance::approvals::agent_label(&prompt.request);
+        let agent = agent_label(&prompt.request);
         let mut detail = format!(
             "OUTSIDE THE SANDBOX: runs on the host with your full permissions and network.\n\
              $ {command}\nWhy: {reason}"
@@ -177,7 +190,7 @@ impl ZavoraPrompter {
             ..CardOptions::default()
         };
         let answer =
-            confirming::ask_person_card(&agent, "bash on the host", &detail, options).await;
+            approval_card::ask_person_card(&agent, "bash on the host", &detail, options).await;
         match answer.decision {
             ApprovalDecision::AllowOnce => PromptAnswer::ApproveOnce,
             // Only once: a retry on the host is never remembered.
@@ -189,6 +202,17 @@ impl ZavoraPrompter {
             },
         }
     }
+}
+
+/// The acting agent's short name, for the approval card.
+pub(crate) fn agent_label(request: &adk_rust::ToolConfirmationRequest) -> String {
+    request
+        .acting
+        .as_ref()
+        .map(|acting| acting.agent.id.to_string())
+        .and_then(|id| id.rsplit('/').next().map(str::to_string))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "agent".to_string())
 }
 
 /// A held call as a person sees it: arguments with secrets redacted, and the
@@ -290,7 +314,7 @@ impl ApprovalPrompter for ZavoraPrompter {
                 )),
             });
         }
-        let agent = crate::governance::approvals::agent_label(&prompt.request);
+        let agent = agent_label(&prompt.request);
         let plan = tool == "exit_plan_mode";
         // The whole body is shown, which is what lets a truncated call be approved.
         let view = redacted_view(&prompt);
@@ -316,7 +340,7 @@ impl ApprovalPrompter for ZavoraPrompter {
                 .then(|| serde_json::to_string_pretty(&args).unwrap_or_else(|_| args.to_string())),
             full_detail: plan,
         };
-        let answer = confirming::ask_person_card(&agent, &tool, &detail, options).await;
+        let answer = approval_card::ask_person_card(&agent, &tool, &detail, options).await;
         Ok(match answer.decision {
             ApprovalDecision::AllowOnce => PromptAnswer::ApproveOnce,
             ApprovalDecision::TrustSession => {

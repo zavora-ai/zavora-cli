@@ -70,6 +70,18 @@ pub struct RuntimeConfig {
     pub sandbox: crate::governance::sandbox::SandboxSettings,
     /// `--allow-unsandboxed`: a run with nobody to ask may retry on the host.
     pub allow_unsandboxed: bool,
+    /// `--always-approve`: the prompter approves every call that reaches it,
+    /// except a plan and a retry on the host. Deny rules, the mode's denials and
+    /// protected paths are decided before and still refuse.
+    pub always_approve: bool,
+    /// Nobody at a terminal answers an approval card: automation commands,
+    /// `server serve` and `mcp serve`. Their calls that need a person are held
+    /// (`ask`, the server, background agents) or refused with a message that
+    /// says how to allow them.
+    pub unattended: bool,
+    /// Deprecated settings this run uses, each with its replacement; they work
+    /// in 2.2 and go in 3.0.
+    pub deprecated_settings: Vec<String>,
     /// The governed core's approval reviewer: profile `[reviewer]` plus
     /// `--reviewer`, `--reviewer-provider` and `--reviewer-model`.
     pub reviewer: crate::governance::reviewer::ReviewerSettings,
@@ -333,10 +345,10 @@ impl StringList {
 
 fn normalize_imported_tool_name(value: &str) -> String {
     match value.trim().to_ascii_lowercase().as_str() {
-        "read" => "fs_read".to_string(),
-        "write" => "fs_write".to_string(),
-        "edit" => "file_edit".to_string(),
-        "bash" | "shell" => "execute_bash".to_string(),
+        "read" => "read_file".to_string(),
+        "write" => "write_file".to_string(),
+        "edit" => "edit_file".to_string(),
+        "bash" | "shell" => "bash".to_string(),
         "glob" => "glob".to_string(),
         "grep" => "grep".to_string(),
         "webfetch" | "web_fetch" => "web_fetch".to_string(),
@@ -1545,6 +1557,24 @@ pub fn resolve_runtime_config_with_agents(
             merged
         }
     };
+    let mut deprecated_settings = Vec::new();
+    if cli.tool_confirmation_mode.is_some() {
+        deprecated_settings.push(
+            "--tool-confirmation-mode / ZAVORA_TOOL_CONFIRMATION_MODE (use --mode / ZAVORA_MODE)"
+                .to_string(),
+        );
+    }
+    if profile.tool_confirmation_mode.is_some() {
+        deprecated_settings.push(format!(
+            "tool_confirmation_mode in profile '{selected}' (use mode)"
+        ));
+    }
+    if active_agent.config.tool_confirmation_mode.is_some() {
+        deprecated_settings.push(format!(
+            "tool_confirmation_mode of agent '{}' (use the profile's mode)",
+            active_agent.name
+        ));
+    }
     let mcp_servers = profile.mcp_servers.clone();
     let mut available_agents = resolved_agents.values().cloned().collect::<Vec<_>>();
     available_agents.sort_by(|left, right| left.name.cmp(&right.name));
@@ -1667,6 +1697,9 @@ pub fn resolve_runtime_config_with_agents(
             cli.no_sandbox,
         ),
         allow_unsandboxed: cli.allow_unsandboxed,
+        always_approve: cli.always_approve,
+        unattended: false,
+        deprecated_settings,
         reviewer: profile.reviewer.clone().unwrap_or_default().with_run_flags(
             cli.reviewer,
             cli.reviewer_provider,

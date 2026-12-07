@@ -139,7 +139,7 @@ pub fn print_startup_banner(cfg: &RuntimeConfig) {
     );
     println!("  {DIM}└──────────────────────────────────────────────────────────────{RESET}");
     println!(
-        "  {CYAN}/models{RESET} roles & limits  {DIM}·{RESET}  {CYAN}/help{RESET} commands  {DIM}·{RESET}  {CYAN}/agent{RESET} permissions  {DIM}·{RESET}  {CYAN}/exit{RESET} quit"
+        "  {CYAN}/models{RESET} roles & limits  {DIM}·{RESET}  {CYAN}/help{RESET} commands  {DIM}·{RESET}  {CYAN}/mode{RESET} modes  {DIM}·{RESET}  {CYAN}/permissions{RESET} approvals  {DIM}·{RESET}  {CYAN}/exit{RESET} quit"
     );
     println!();
 }
@@ -293,15 +293,15 @@ const THINKING_VERBS: &[(&str, &str)] = &[
 /// Tips shown below the spinner after a delay.
 const SPINNER_TIPS: &[&str] = &[
     "Use /compact to free up context when conversations get long",
-    "Use /allow <pattern> to auto-approve tools for this session",
+    "Use /permissions allow <pattern> to stop being asked about a command or tool",
     "Use /delegate @agent <task> to fork a governed sub-agent",
-    "Use file_edit for surgical changes — it's faster than fs_write",
+    "Shift+Tab cycles the mode: BUILD, PLAN, AUTO",
     "Use glob and grep instead of shell find/grep — they're safer and structured",
-    "Use /agent to trust fs_read, fs_write, and execute_bash for the session",
+    "Use /mode auto to let edits run without asking; commands still run in the sandbox",
     "Use /memory recall to check what the agent remembers from past sessions",
     "Use /checkpoint save <label> to snapshot your session",
     "Use /model to switch models mid-conversation",
-    "Read-only tools (fs_read, glob, grep) are auto-approved — no confirmation needed",
+    "Use /sandbox to see what shell commands can reach",
 ];
 
 /// Pick a random thinking verb with its language.

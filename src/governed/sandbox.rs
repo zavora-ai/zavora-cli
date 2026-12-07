@@ -130,14 +130,75 @@ pub fn enforcer_status() -> Result<String, String> {
         .map_err(|error| error.to_string())
 }
 
+/// How to get a working sandbox on this operating system, for a machine
+/// where none works.
+pub fn unavailable_hint() -> &'static str {
+    if cfg!(target_os = "linux") {
+        "Install bubblewrap (`sudo apt install bubblewrap` or `sudo dnf install bubblewrap`); \
+         on Ubuntu 24.04 also allow unprivileged user namespaces \
+         (`sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0`). Or start with \
+         --no-sandbox to run commands on the host, each asking. See docs/SANDBOX.md."
+    } else if cfg!(windows) {
+        "Install Git for Windows and put its `bin` folder (with `sh`) on PATH, or start with \
+         --no-sandbox to run commands on the host, each asking. See docs/SANDBOX.md."
+    } else {
+        "macOS ships `sandbox-exec`; check that `/usr/bin/sandbox-exec` runs, or start with \
+         --no-sandbox to run commands on the host, each asking. See docs/SANDBOX.md."
+    }
+}
+
+/// What the first-run wizard says about how Zavora asks before it acts, for
+/// this machine's sandbox.
+pub fn first_run_note() -> String {
+    let shell = match enforcer_status() {
+        Ok(name) if cfg!(windows) => format!(
+            "Commands run under a {name} restricted token, which does not confine reads or the \
+             network, so every command asks."
+        ),
+        Ok(name) if name == "seatbelt" => format!(
+            "Commands run in the OS sandbox ({name}) without asking: the workspace is \
+             writable, the network is off, and your other files are out of reach."
+        ),
+        Ok(name) => format!(
+            "Commands run in the OS sandbox ({name}): the workspace is writable and the \
+             network is off. They ask in BUILD until a project's protected paths exist; \
+             `/sandbox` says how to stop that."
+        ),
+        Err(_) => format!(
+            "No OS sandbox works on this machine, so the assistant has no shell until you \
+             install one. {}",
+            unavailable_hint()
+        ),
+    };
+    [
+        "How Zavora asks before it acts:".to_string(),
+        "  - Sessions start in BUILD: reads run, edits ask. Shift+Tab or /mode switches to \
+         PLAN, AUTO or READ-ONLY."
+            .to_string(),
+        format!("  - {shell}"),
+        "  - A cloned project's configuration, hooks, agents and MCP servers load only after \
+         you trust the folder."
+            .to_string(),
+        "  - `zavora-cli doctor` shows the sandbox and folder trust; \
+         docs/SAFETY_CHANGES_2.2.md has the details."
+            .to_string(),
+    ]
+    .join("\n")
+}
+
 /// `/sandbox`, and the sandbox lines of `/status` and `doctor`.
 pub fn describe(cfg: &RuntimeConfig) -> String {
     let mut lines = Vec::new();
     lines.push(match enforcer_status() {
-        Ok(name) if cfg!(windows) => {
-            format!("enforcer: {name} (partial: protected paths writable, reads and network not confined)")
-        }
+        Ok(name) if cfg!(windows) => format!(
+            "enforcer: {name} (partial: protected paths writable, reads and network not \
+             confined, so every command asks)"
+        ),
         Ok(name) => format!("enforcer: {name}"),
+        Err(reason) if cfg.sandbox.enabled() => format!(
+            "enforcer: unavailable ({reason}), so the worker has no bash tool. {}",
+            unavailable_hint()
+        ),
         Err(reason) => format!("enforcer: unavailable ({reason})"),
     });
     if let Some(status) = last_status() {

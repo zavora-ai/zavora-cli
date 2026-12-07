@@ -3,8 +3,8 @@
 //! `always_deny` and `always_ask` patterns (and `require_confirm_tool`, which
 //! is an ask) are translated once into a `DeclarativePolicy` and evaluated by
 //! `authorize_tool_call` on every call, before any approval is consulted.
-//! `always_allow` and `approve_tool` are approvals, not policy: they stay with
-//! the confirmation wrapper.
+//! `always_allow` and `approve_tool` are approvals, not policy: standing rules
+//! and the prompter's flags answer them (`crate::governed`).
 //!
 //! `DeclarativePolicy` decides by the first matching rule, so the order of the
 //! emitted rules is what makes deny win: every deny rule, then every ask rule,
@@ -89,7 +89,7 @@ pub const TOOL_RENAMES: &[(&str, &str)] = &[
 /// The harness tool that writes several files from one patch.
 pub const APPLY_PATCH_TOOL_NAME: &str = "apply_patch";
 
-/// The tools the governed worker gets from the harness (`governed-core`).
+/// The tools the worker gets from the harness.
 pub const HARNESS_TOOL_NAMES: &[&str] = &[
     "read_file",
     "glob",
@@ -134,6 +134,20 @@ pub const HARNESS_RESERVED_NAMES: &[&str] = &[
     "mcp_list_resources",
     "mcp_read_resource",
 ];
+
+/// The argument a permission rule's content pattern matches after `tool:`: the
+/// command for the shell, the path for the file tools.
+pub fn policy_content(tool_name: &str, args: &serde_json::Value) -> Option<String> {
+    let key = match tool_name {
+        "execute_bash" | "bash" => "command",
+        "fs_read" | "fs_write" | "read_file" | "write_file" | "edit_file" => "path",
+        "file_edit" => "file_path",
+        _ => return None,
+    };
+    args.get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+}
 
 /// Zavora's name for a harness tool that replaces one of its own
 /// (`execute_bash` for `bash`).

@@ -113,44 +113,41 @@ and exit code. Exit codes are stable:
 | 10 | Provider/configuration failure |
 | 11 | Session/storage failure, including `approvals resume` on a session with nothing to resume |
 | 12 | Tool, MCP, or retrieval failure |
-| 20 | The run held calls for approval (governed core; see [Held calls](#held-calls)) |
+| 20 | The run held calls for approval (see [Held calls](#held-calls)) |
 | 42 | Invalid or missing input, including a prompt over the character limit |
 | 70 | Internal failure |
 
 ## Tool approvals
 
-Automation never waits for an interactive approval. Read-only tools,
-explicitly approved tools, and shell commands that need no approval run; any
-other call returns a tool error to the model naming `--approve-tool` and
-`--always-approve`. Approval flags are global options, so they go before the
-command name. Use a narrow approval where possible:
-
-```bash
-zavora-cli --approve-tool fs_write ask "Create the requested file"
-zavora-cli --approve-tool "mcp:docs:search" ask "Find the release date in the docs"
-```
-
-MCP tools are approved by their `mcp:<server>:<tool>` name, the name the error
-prints. `--always-approve` (alias `--yolo`) approves every tool for the process,
-including MCP tools; it is intended only for an already isolated environment.
-Profile `permission_rules.always_deny` still refuses matching calls. A call an
-`always_ask` (or `require_confirm_tool`) rule holds is refused unless
-`--approve-tool` names it or `--always-approve` is set. A deny or ask pattern the
-governed tool path cannot enforce, such as `fs_read:*.env`, stops the command
-before it runs, with exit code `42`. See [`PERMISSIONS.md`](PERMISSIONS.md).
-
-### With the governed core
-
-A build with the governed core ([`GOVERNED_CORE.md`](GOVERNED_CORE.md)) decides
-what needs approval from the session's mode ([`MODES.md`](MODES.md)). Choose it
-for the run with `--mode`; the same approval flags answer what the mode holds:
+Automation never waits for an interactive approval. The session's mode decides
+what needs one ([`MODES.md`](MODES.md)); choose it for the run with `--mode`.
+`ask` and background agents hold a call that needs approval
+([Held calls](#held-calls)); `workflow`, `release-plan`, `agents run`,
+`agents parallel`, `teams run` and `ralph` refuse it with a tool error naming
+`--approve-tool`, `--always-approve` and a mode that allows it. Approval flags
+are global options, so they go before the command name:
 
 | Run | Edits | Shell commands |
 |---|---|---|
 | `--mode read-only` | Refused | Refused |
 | `--mode plan` | Refused | Run in the OS sandbox, workspace read-only |
-| `--mode ask` (the default) | Refused unless approved | Run in the OS sandbox |
+| `--mode ask` (the default) | Held or refused unless approved | Run in the OS sandbox |
 | `--mode auto` | Run | Run in the OS sandbox |
+
+```bash
+zavora-cli --approve-tool write_file ask "Create the requested file"
+zavora-cli --approve-tool "mcp:docs:search" ask "Find the release date in the docs"
+```
+
+MCP tools are approved by their `mcp:<server>:<tool>` name, the name the error
+prints. `--always-approve` (alias `--yolo`) approves every call that needs
+approval, MCP tools included; it is intended only for an already isolated
+environment, and the sandbox stays on. Profile `permission_rules.always_deny`
+and the mode's refusals still refuse. A call an `always_ask` (or
+`require_confirm_tool`) rule holds is answered only by `--approve-tool` naming
+it or `--always-approve`. A deny or ask pattern the governed tool path cannot
+enforce, such as `read_file:*.env`, stops the command before it runs, with exit
+code `42`. See [`PERMISSIONS.md`](PERMISSIONS.md).
 
 A command that needs the host is refused unless the run passes
 `--allow-unsandboxed` together with `--always-approve` or `--approve-tool bash`;
@@ -173,8 +170,7 @@ visible to commands the model runs.
 
 ### Held calls
 
-With the governed core, `ask` does not refuse a call that needs approval: it
-holds it. The run stops after the model's turn, the output lists the held calls,
+`ask` does not refuse a call that needs approval: it holds it. The run stops after the model's turn, the output lists the held calls,
 and the command exits with code `20`. Nothing waits on a terminal.
 
 | Output | Held calls appear as |
@@ -242,7 +238,7 @@ configuration, so one process can serve runs that hold beside runs that ask.
 | Surface | A call that needs approval |
 |---|---|
 | `ask`, `approvals resume` | Held; exit code `20` |
-| `server serve` | Held; the request answers `409` ([`SERVER_MODE.md`](SERVER_MODE.md#held-calls-governed-core)) |
+| `server serve` | Held; the request answers `409` ([`SERVER_MODE.md`](SERVER_MODE.md#held-calls)) |
 | `mcp serve` | Asked through MCP elicitation when the client supports it, otherwise held ([`MCP_TOOLSET_MANAGER.md`](MCP_TOOLSET_MANAGER.md#server-mode-mcp-serve)) |
 | Background agents (`agents spawn`, `/spawn`, `spawn_agent`) | Held; the run waits as `awaiting_approval` ([`SUBAGENTS.md`](SUBAGENTS.md#runs-waiting-for-approval)) |
 | `workflow`, `teams run`, `ralph`, `agents parallel` | Refused, with a message naming `--approve-tool` and `--always-approve` |

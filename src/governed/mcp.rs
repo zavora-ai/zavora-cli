@@ -25,8 +25,8 @@ use std::time::Duration;
 
 use adk_harness::{ApprovalPrompt, ApprovalPrompter, HarnessAgent, PromptAnswer};
 use adk_rust::{
-    ApprovalScope, GovernedCall, RunConfig, Tool, ToolAuthorization, ToolConfirmationDecision,
-    ToolConfirmationHandler, ToolGate,
+    ApprovalScope, GovernedCall, RunConfig, Tool, ToolAuthorization, ToolConfirmationHandler,
+    ToolGate,
 };
 use anyhow::Result;
 use rmcp::model::{
@@ -46,6 +46,33 @@ use crate::guardrail::secrets::SecretGuard;
 /// The tools an MCP client never sees: changing the mode is the operator's
 /// decision, and `harness_help` describes the model's loop.
 const NOT_FOR_CLIENTS: &[&str] = &["exit_plan_mode", "harness_help"];
+
+/// The client's arguments without `approved` and `allow_dangerous`: no tool
+/// takes them, and a client claiming an approval must not change the call a
+/// decision binds to.
+fn without_approval_claims(mut args: Value) -> Value {
+    if let Some(object) = args.as_object_mut() {
+        object.remove("approved");
+        object.remove("allow_dangerous");
+    }
+    args
+}
+
+/// The MCP declaration of `tool`: its name, description and parameter schema.
+pub fn mcp_tool_definition(tool: &dyn Tool) -> rmcp::model::Tool {
+    let schema = tool
+        .parameters_schema()
+        .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+    let input_schema: rmcp::model::JsonObject = match schema {
+        Value::Object(map) => map.into_iter().collect(),
+        _ => Default::default(),
+    };
+    rmcp::model::Tool::new(
+        tool.name().to_string(),
+        tool.description().to_string(),
+        Arc::new(input_schema),
+    )
+}
 
 /// The session `mcp serve` uses: the one named with `--session-id` (or the
 /// profile), else a new one per process, so its mode, approvals and held calls
@@ -397,7 +424,7 @@ impl GovernedMcpServer {
         let Some(tool) = self.tools.iter().find(|tool| tool.name() == name) else {
             return (format!("tool '{name}' not found"), true);
         };
-        let args = crate::tools::confirming::scrub_model_supplied_safety_args(args);
+        let args = without_approval_claims(args);
         let mut config = self.base.clone();
         config.tool_confirmation_handler = if ask || self.eliciting.is_none() {
             self.handler.clone()
@@ -411,8 +438,8 @@ impl GovernedMcpServer {
             .with_screen(self.secrets.as_ref());
         let acting = gate.acting_context().clone();
         let call = GovernedCall::for_tool(tool.as_ref(), function_call_id.as_str(), args);
-        let (mut args, confirmation) = match adk_rust::authorize_tool_call(&gate, call).await {
-            Ok(ToolAuthorization::Execute { args, confirmation }) => (args, confirmation),
+        let args = match adk_rust::authorize_tool_call(&gate, call).await {
+            Ok(ToolAuthorization::Execute { args, .. }) => args,
             Ok(ToolAuthorization::Refuse { reason, .. }) => return (reason, true),
             Ok(ToolAuthorization::Pending { request, reason }) => {
                 return (
@@ -423,14 +450,6 @@ impl GovernedMcpServer {
             }
             Err(error) => return (error.to_string(), true),
         };
-        // The one Zavora tool that reads an approval argument gets it only from
-        // a decision taken here.
-        if name == "capability_enable"
-            && confirmation == Some(ToolConfirmationDecision::Approve)
-            && let Some(object) = args.as_object_mut()
-        {
-            object.insert("approved".to_string(), Value::Bool(true));
-        }
         let ctx: Arc<dyn adk_rust::ToolContext> = Arc::new(McpToolContext {
             cfg: self.cfg.clone(),
             agent_name: self.agent_name.clone(),
@@ -556,7 +575,7 @@ impl GovernedMcpServer {
     fn mcp_tools(&self) -> Vec<rmcp::model::Tool> {
         self.tools
             .iter()
-            .map(|tool| crate::mcp_server::mcp_tool_definition(tool.as_ref()))
+            .map(|tool| mcp_tool_definition(tool.as_ref()))
             .collect()
     }
 }
@@ -715,7 +734,7 @@ impl adk_rust::ToolContext for McpToolContext {
     }
 }
 
-/// `mcp serve` with the governed core: one session's worker on stdio.
+/// `mcp serve`: one session's worker on stdio.
 ///
 /// # Errors
 ///

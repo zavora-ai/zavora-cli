@@ -6,17 +6,45 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
 
 ## [Unreleased]
 
+The 2.2.0 release. Version numbers change in the release commit.
+
+### What changed in safety
+
+Zavora's own approval layer is gone. Every tool call, by the worker, a
+specialist, a configured subagent, a team member, a background agent or an
+`mcp serve` client, is decided by ADK-Rust 3.0's governed tool path before it
+runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
+`docs/MIGRATION_GUIDE_v2.2.md` how to move each setting.
+
+- The worker is ADK-Rust's harness agent. Its file and shell tools are
+  `read_file`, `write_file`, `edit_file`, `apply_patch`, `glob`, `grep` and
+  `bash`; configuration with the 2.1 names keeps working until 3.0.
+- Four modes, READ-ONLY, PLAN, BUILD (the default) and AUTO, decide what needs
+  approval, for every call of every agent.
+- Shell commands run in the OS sandbox: Seatbelt on macOS, bubblewrap on Linux,
+  a partial restricted token on Windows. Where no sandbox works the assistant
+  has no shell until one is installed, or `--no-sandbox` runs commands on the
+  host, each asking.
+- A cloned repository's configuration, hooks, agents, plugins, skills and MCP
+  servers load only after you trust the folder.
+- Deny rules win over every approval; ask rules win over standing approvals;
+  an approval binds to the exact call.
+- Runs with nobody to ask hold a call that needs a person: `ask` exits with
+  code 20, `server serve` answers `409`, a background agent waits as
+  `awaiting_approval`; `zavora-cli approvals` decides from any process.
+- Secrets in tool results are redacted before the model sees them.
+- A kill switch stops every tool and model call in the process.
+
 ### Added
 
-- Governed core (cargo feature `governed-core`, off by default): the worker runs
-  as ADK-Rust's harness agent at the root of Zavora's runner, with the harness's
-  `read_file`, `write_file`, `edit_file`, `apply_patch`, `glob`, `grep` and
-  `bash` in place of Zavora's file and shell tools. Specialists, configured
-  subagents, `time_agent`, `memory_agent` and `plan_work` are harness delegates
-  whose calls are governed under their own names. See `docs/GOVERNED_CORE.md`.
+- The governed core: the worker runs as ADK-Rust's harness agent at the root
+  of Zavora's runner, with the harness's `read_file`, `write_file`,
+  `edit_file`, `apply_patch`, `glob`, `grep` and `bash` in place of Zavora's
+  file and shell tools. Specialists, configured subagents, `time_agent`,
+  `memory_agent` and `plan_work` are harness delegates whose calls are governed
+  under their own names. See `docs/GOVERNED_CORE.md`.
 - Modes: `--mode`, `ZAVORA_MODE` and profile `mode` (`read_only`, `plan`, `ask`,
-  `auto`). With the governed core the harness's mode table enforces them for
-  every call, each session's mode is kept in `~/.zavora/modes/`, `Shift+Tab`
+  `auto`). The harness's mode table enforces them for every call, each session's mode is kept in `~/.zavora/modes/`, `Shift+Tab`
   cycles BUILD, PLAN and AUTO, `/mode` accepts `auto` and `read-only`, and an
   approved `exit_plan_mode` switches the session out of PLAN. See
   `docs/MODES.md`.
@@ -24,7 +52,7 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
   `allow_tools`/`deny_tools` and hook matchers accept the harness tool names and
   are enforced on both names; a rule on writes or edits also covers
   `apply_patch`.
-- Standing approvals (governed core): `always_allow` from your configuration
+- Standing approvals: `always_allow` from your configuration
   becomes read-only standing rules, ahead of rules you grant with `A`, `T`,
   `/allow` or `/permissions allow`, kept in `~/.zavora/rules/`. `/permissions`
   lists, grants, denies and revokes them. One prompter answers held calls on
@@ -33,7 +61,7 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
   classic chat; delegated tasks, subagents and durable workers start in the
   session's mode; `tool_confirmation_mode = "always"` asks before every call;
   old tool names in configuration print a deprecation note.
-- OS sandbox for the governed core's shell (Seatbelt on macOS, bubblewrap on
+- OS sandbox for the shell (Seatbelt on macOS, bubblewrap on
   Linux, a partial restricted token on Windows): the workspace writable,
   `.zavora/`, `.agents/`, `.mcp.json` and the harness's protected paths
   read-only, no network unless allowed. Sandboxed commands run without asking in
@@ -48,19 +76,19 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
   and edits to project agent, MCP and plugin configuration ask; `rag_search`
   runs in every mode, as a read-only tool. Repository hooks run inside the sandbox; your own hooks on
   the host. See `docs/SANDBOX.md`.
-- Held calls (governed core): a headless `ask` holds a call that needs approval
+- Held calls: a headless `ask` holds a call that needs approval
   instead of refusing it, lists it in `text`, `json` and `stream-json` output
   (`pending_approvals`) and exits with code 20. `zavora-cli approvals
   list|approve|deny|resume` decides and continues the run from any process;
   held calls and decisions persist in `~/.zavora/approvals.db`.
-- Held calls on `server serve` (governed core): a run that holds calls answers
+- Held calls on `server serve`: a run that holds calls answers
   `409` with `status: "approval_required"`, the session id and
   `pending_approvals` (each with an `id`, the SHA-256 of its fingerprint).
   `GET /v1/approvals`, `POST /v1/approvals/{id}/approve` and `/deny`, and
   `POST /v1/sessions/{id}/resume` list, decide and continue the run, deciding
   through the same store as `zavora-cli approvals`. Decisions are scoped to the
   session they name; the decision endpoints need `ZAVORA_SERVER_AUTH_TOKEN`.
-- Background agents wait for approval (governed core): a worker started by
+- Background agents wait for approval: a worker started by
   `agents spawn`, `/spawn` or `spawn_agent` holds a call that needs approval
   instead of refusing it. The run waits as `awaiting_approval` with
   `pending_approvals` (secrets redacted, the approval reviewer's note
@@ -73,14 +101,14 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
   the run once every call is decided. No tool decides or resumes a held call;
   `agents cancel` clears a waiting run's held calls. `agents retry` still
   starts a run over.
-- `mcp serve` on the governed path (governed core): each MCP session gets a
+- `mcp serve` on the governed path: each MCP session gets a
   harness worker with the harness's file tools, the sandboxed `bash`, the
   session's mode, standing rules, permission rules, protected paths and folder
   trust. A call that needs approval is asked through MCP elicitation
   (`elicitation/create`) when the client supports it, and otherwise held, with
   the `zavora-cli approvals approve` command in the tool error. `mcp serve`
   uses its own session unless `--session-id` names one.
-- A session that holds calls survives the process (governed core): with the
+- A session that holds calls survives the process: with the
   default `memory` session backend it is copied to
   `~/.zavora/held-sessions/<project>.db` when a run stops with held calls and
   removed once none is left, so `approvals resume`, the next `ask` of the
@@ -88,14 +116,14 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
   of an empty conversation. With `--session-backend sqlite` the configured
   database keeps it. `approvals resume` and `POST /v1/sessions/{id}/resume`
   refuse a session with nothing to resume (exit code 11, HTTP `404`) before any
-  model call. CI runs the governed core's process-level tests on Linux
-  (`governed-integration`).
+  model call. CI runs the process-level tests on Linux with bubblewrap
+  (`integration`).
 - Each run decides whether it holds calls (a mark on its run configuration)
   instead of a process-wide switch, so one process serves runs that hold beside
   runs that ask. `zavora-cli approvals approve` and `deny` also accept a call's
   `id`.
-- `.adk/harness.toml` is listed and fingerprinted by folder trust; with the
-  governed core its `mode` applies only when stricter and its hooks run only in
+- `.adk/harness.toml` is listed and fingerprinted by folder trust; its `mode`
+  applies only when stricter and its hooks run only in
   a trusted folder. A project profile's `mode` applies only when stricter.
 - A persistent project RAG index: `rag ingest`, `rag status`, `rag list`,
   `rag search` and `rag clear`, and the agent's read-only `rag_search` tool over
@@ -110,7 +138,7 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
   `ZAVORA_RAG_EMBEDDER` or profile `rag_embedder`. A hosted embedder is used
   only when selected, never because an index names it.
 
-- Approval reviewer (governed core, off by default): with `--reviewer`
+- Approval reviewer (off by default): with `--reviewer`
   (`ZAVORA_REVIEWER`) or `[reviewer] enabled = true`, a small model of the
   worker's provider (`claude-haiku-5-5` for Anthropic; `--reviewer-provider`,
   `--reviewer-model`) answers calls the mode holds before a person is asked:
@@ -161,13 +189,13 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
   `require_confirm_tool`) are enforced by ADK-Rust's governed tool path
   (`adk_core::authorize_tool_call`) before a tool runs, for the worker,
   specialists, subagents, teams, Ralph, `server serve` and `mcp serve`. This
-  replaces Zavora's own deny check inside the approval wrapper. A denied call is
+  replaces Zavora's own deny check. A denied call is
   answered `denied by policy: denied by permission rule '...'`.
 - `always_ask` rules are matched on every call, including their `tool:content`
   form, and win over `always_allow` and session trust; `--approve-tool` and
   `--always-approve` answer them, and runs with nobody to ask refuse them.
 - MCP tools keep their publisher (`mcp:<server>`), declared effect, annotations,
-  timeout and delegation marker through Zavora's renaming and approval wrapper.
+  timeout and delegation marker through Zavora's renaming.
   Before, an aliased MCP tool reported itself as a built-in, so approvals and
   audit records could not bind to the server that published it.
 - Kill switch: `/freeze [reason]` and `/unfreeze` in the Workspace and classic
@@ -175,24 +203,32 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
   `server serve`, stop every tool call and model call in the process through
   ADK-Rust's `GovernanceControl`. A frozen server answers `/v1/ask` with `503`.
 
-- Shell commands skip approval only when every part is a plain read inside the
-  workspace. The previous name allowlist let `awk -f`, `awk 'BEGIN{system(...)}'`,
-  `sort -o`, `uniq`/`xxd` output files, `git config`, `git branch`, and
-  `git diff --output` run without approval, including in headless runs, and let
-  `cat` read files outside the workspace that `fs_read` refuses.
+- Shell commands no longer skip approval by a name allowlist: 2.1's let
+  `awk -f`, `awk 'BEGIN{system(...)}'`, `sort -o`, `uniq`/`xxd` output files,
+  `git config`, `git branch` and `git diff --output` run without approval,
+  including in headless runs, and let `cat` read files outside the workspace.
+  Commands now run in the OS sandbox, which keeps writes inside the workspace
+  and denies the network and reads of your other files.
 - `mcp serve` discards `approved` and `allow_dangerous` arguments from the MCP
-  client. Calls that change anything run only with server-side approval
-  (`--approve-tool`, `--always-approve`, or the profile).
+  client, and no tool takes an approval argument any more (`execute_bash`'s
+  `approved`/`allow_dangerous` and `capability_enable`'s `approved` are gone).
 - Profile `permission_rules.always_deny` is enforced on every call, including
   the shell (each command of a list or pipeline), and wins over `--approve-tool`,
   session trust, and `--always-approve`. A deny pattern naming a tool removes it.
-- PLAN mode refuses writes, edits, mutating shell commands, and other state
-  changes on the tool surface instead of only asking the model not to.
-- `server serve` refuses tool calls that need approval instead of waiting for an
+- PLAN and READ-ONLY refuse edits, commands outside the sandbox and tools with
+  effects on the governed path, for every agent, instead of only asking the
+  model not to.
+- `server serve` holds tool calls that need approval instead of waiting for an
   answer on its own terminal, which left HTTP requests hanging.
-- An MCP client's arguments never approve a call under the governed core
-  either: `mcp serve` asks the client's user through elicitation and runs a call
-  only on an accepted `approve: true`.
+- `mcp serve` asks the client's user through elicitation and runs a call only
+  on an accepted `approve: true`.
+- Specialists, configured subagents and team members use the harness's file
+  and shell tools under the session's mode, the OS sandbox, the permission
+  rules, protected paths and secret redaction, instead of Zavora's own tools on
+  the host behind a read-only command list. Their edits and commands ask in
+  BUILD and AUTO and are refused in PLAN and READ-ONLY, and their `bash` never
+  retries on the host. A team runs under a harness of its own, so members'
+  calls are decided like the worker's and answered by the same prompter.
 
 ### Fixed
 
@@ -200,27 +236,54 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
   when the process exited, and the agent's RAG tool searched a second, empty
   in-memory store, so ingested documents were never found.
 - Coding requests keep their tools: the worker no longer chooses tools from
-  keywords in the request ("fix the failing test" lost `fs_read`, `fs_write`,
-  `file_edit`, and `execute_bash`). Built-in specialists always keep the core
+  keywords in the request ("fix the failing test" lost the file and shell
+  tools). Built-in specialists always keep the core
   built-ins and add the tools of their category.
 - MCP tools can be approved in headless runs: `--always-approve` covers them, and
   `--approve-tool mcp:<server>:<tool>` matches the name the error prints.
 - `agents spawn` starts its worker with `--config-path`; a worker that exits
   without a result now marks its run `failed`.
+- A background agent whose worker records its result while another process
+  reads the run (`agents wait`, `agents status`) stays `completed` instead of
+  being marked "exited without reporting a result".
 - `RUST_LOG=debug` and `RUST_LOG=trace` no longer stall model requests over
   HTTP/2. Logs go to stderr in every output format, and errors are printed once.
 - `zavora-cli setup` without a terminal exits with guidance instead of repeating
   its menu forever.
 - Cancelling a turn with `Esc` records the cancellation, so the next request is
   not answered by resuming the cancelled work.
-- `tool_confirmation_mode = "never"` lets local file and shell tools run without
-  asking, as documented; egress and MCP tools still ask.
-- Trusting a tool with `t` in classic chat lasts for the session.
-- `capability_enable` receives the approval given in the confirmation prompt.
+- `tool_confirmation_mode = "never"` starts sessions in AUTO, where edits run
+  without asking, as documented; egress and MCP tools still ask.
+- `T` in classic chat remembers its rule for the session.
+- `capability_enable` runs once its call is approved.
 - The classic banner and team receipts report ADK-Rust 3.0.0.
 
 ### Changed
 
+- The governed core is the only build: the `governed-core` cargo feature is
+  removed and its dependencies (`adk-harness`, `adk-devtools`, `adk-sandbox`
+  with its native enforcers, rmcp elicitation) are always built.
+  `--no-default-features` now builds without semantic search, the bundled
+  office MCP servers and RAG only.
+- `--always-approve` answers every call that needs approval instead of trusting
+  every tool for the process: deny rules, PLAN and READ-ONLY still refuse, the
+  sandbox stays on, and a retry on the host also needs `--allow-unsandboxed`.
+- Whether a person can be asked is decided per surface: automation commands,
+  `server serve` and `mcp serve` never wait on stdin; there is no process-wide
+  headless switch, session trust map or trusted-tool list any more.
+- `pre_tool` hooks run inside the harness's policy for every tool and agent;
+  `post_tool` hooks run after the harness's file and shell tools only. A hook
+  matcher `mcp:server:*` also matches the tools' provider-safe aliases.
+- Imported agent definitions map `Read`, `Write`, `Edit` and `Bash` to
+  `read_file`, `write_file`, `edit_file` and `bash`.
+- `/tools` lists the harness's file and shell tools and the session's starting
+  mode instead of per-tool confirmation decisions.
+- The first-run setup and `zavora-cli setup` end with how Zavora asks before it
+  acts on this machine; `doctor` and `/sandbox` say what to install when no
+  sandbox works (bubblewrap on Linux, Git for Windows' `sh` on Windows).
+- CI runs the whole suite with bubblewrap on Linux; the `sandbox-linux`,
+  `integration` (formerly `governed-integration`) and `windows` jobs run the
+  same tests without a feature flag.
 - rmcp is required at 3.12 or later (the first release with server-side
   elicitation); `Cargo.lock` already resolved 3.12.0.
 - `--provider`, `ZAVORA_PROVIDER` and the profile's `provider` choose the
@@ -268,13 +331,39 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
 
 ### Deprecated
 
+- `tool_confirmation_mode` (profile and agent key), `--tool-confirmation-mode`
+  and `ZAVORA_TOOL_CONFIRMATION_MODE`: use `mode`, `--mode` and `ZAVORA_MODE`.
+  They still choose the starting mode and print one note; they go in 3.0.
+- Zavora's 2.1 tool names (`fs_read`, `fs_write`, `file_edit`,
+  `execute_bash`) in rules, flags, agent tool lists and hook matchers; they
+  work with one note per process and go in 3.0.
+- `/agent` (use `/mode auto`), `/allow` (use `T` or `/permissions allow`) and
+  `/deny` (use `/permissions deny`); they work with a note and go in 3.0.
 - `retrieval_backend`, `retrieval_doc_path`, `retrieval_max_chunks`,
   `retrieval_max_chars`, `retrieval_min_score`, their flags and
   `ZAVORA_RETRIEVAL_*` variables. They still work and print a notice; ingest
   the document with `zavora-cli rag ingest` instead
   (`docs/RAG.md#migrating-from-retrieval_backend`).
 
+### Removed
+
+- The `governed-core` cargo feature (the governed core is always built).
+- `mcp serve`'s server-side approval layer (`McpServePolicy`); the governed
+  `mcp serve` is the only one.
+- Zavora's approval wrapper around every tool, its process-wide trust and
+  headless state, and its approval handler for teams; the read-only shell
+  command list; `execute_bash`'s `approved` and `allow_dangerous` and
+  `capability_enable`'s `approved` arguments; `fs_write`'s `append` and `patch`
+  modes. The old file and shell tool modules remain in the source until they
+  are deleted, unused at run time.
+
 ### Documentation
+
+- Added `docs/SAFETY_CHANGES_2.2.md`; `docs/GOVERNED_CORE.md` describes how
+  every tool call is decided; PERMISSIONS, MODES, SANDBOX, TEAMS, SUBAGENTS,
+  HEADLESS, SERVER_MODE, MCP_TOOLSET_MANAGER, TUI, REFERENCE, SECURITY_HARDENING,
+  DISTRIBUTION (runtime requirements per OS), the capability matrix, README,
+  QUICKSTART and the migration guide describe the one build.
 
 - Added `docs/RAG.md` (commands, which files are indexed, embedders, store
   locations and folder trust, the agent tool, what leaves the machine, limits,
@@ -292,8 +381,7 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
   path and which patterns deny and ask rules accept.
 - Added `docs/FOLDER_TRUST.md`; the migration guide covers the trust prompt,
   where settings now live, and pre-trusting folders in CI.
-- Added `docs/GOVERNED_CORE.md` (the flag, tool names before and after, what
-  breaks) and `docs/MODES.md` (modes, standing approvals); PERMISSIONS,
+- Added `docs/GOVERNED_CORE.md` (tool names before and after, what changes) and `docs/MODES.md` (modes, standing approvals); PERMISSIONS,
   REFERENCE, TUI, HEADLESS, SUBAGENTS, FOLDER_TRUST, README, QUICKSTART and the
   migration guide describe the governed core.
 - Added `docs/APPROVAL_REVIEWER.md` (turning it on, who answers what, what it

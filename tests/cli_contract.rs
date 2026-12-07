@@ -379,14 +379,12 @@ fn an_explicit_config_path_is_used_whole() {
 /// prompt gets a failure marker too, which is what a resume that lost the
 /// session's history sends. Resuming therefore passes only when the stored
 /// history comes back and the approved (or denied) call is answered from it.
-#[cfg(feature = "governed-core")]
 struct MockAnthropic {
     url: String,
     bodies: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     issued: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
-#[cfg(feature = "governed-core")]
 impl MockAnthropic {
     const NOT_RESUMED: &'static str = "the held call has no result in the conversation";
     const NO_HISTORY: &'static str = "the conversation has neither the prompt nor the call";
@@ -573,7 +571,6 @@ impl MockAnthropic {
 
 /// A key-shaped value made at run time, so no key-shaped literal sits in the
 /// repository.
-#[cfg(feature = "governed-core")]
 fn deploy_key() -> String {
     const ALNUM: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     let mut state = 0x9E37_79B9_7F4A_7C15u64;
@@ -588,7 +585,6 @@ fn deploy_key() -> String {
     format!("sk-{body}Q7")
 }
 
-#[cfg(feature = "governed-core")]
 fn zavora_mocked(home: &std::path::Path, url: &str, args: &[&str]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_zavora-cli"));
     command
@@ -612,7 +608,6 @@ fn zavora_mocked(home: &std::path::Path, url: &str, args: &[&str]) -> Output {
     command.output().expect("binary runs")
 }
 
-#[cfg(feature = "governed-core")]
 fn assert_exit(output: &Output, code: i32) {
     assert_eq!(
         output.status.code(),
@@ -627,7 +622,6 @@ fn assert_exit(output: &Output, code: i32) {
 /// keeping its session although sessions are in memory; a second process
 /// approves it; a third resumes from the stored history and the edit runs
 /// without the model asking for it again.
-#[cfg(feature = "governed-core")]
 #[test]
 fn a_held_call_is_approved_from_another_process_and_resumed() {
     let home = tempfile::tempdir().unwrap();
@@ -692,11 +686,66 @@ fn a_held_call_is_approved_from_another_process_and_resumed() {
     );
 }
 
+/// Requirement 7.8: an agent's `pre_tool` hook runs for the harness's tools,
+/// through `zavora-cli hook-shim`, and exit code 2 refuses the call before any
+/// approval: `--always-approve` does not run it, and the model is told why. The
+/// hook names the tool by Zavora's old name (`fs_write`), which still covers
+/// `write_file`.
+#[test]
+fn a_pre_tool_hook_blocks_a_call_through_the_hook_shim() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = home.path().join("project");
+    std::fs::create_dir_all(home.path().join(".zavora")).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(
+        home.path().join(".zavora/agents.toml"),
+        "[agents.hooked]\ndescription = \"Blocks writes\"\n\n[agents.hooked.hooks]\n\
+         pre_tool = [{ command = \"echo stopped by the test hook >&2; exit 2\", matcher = \"fs_write\" }]\n",
+    )
+    .unwrap();
+    let mock = MockAnthropic::start();
+    let output = Command::new(env!("CARGO_BIN_EXE_zavora-cli"))
+        .args([
+            "--provider",
+            "anthropic",
+            "--model",
+            "claude-sonnet-5-5",
+            "--mode",
+            "ask",
+            "--agent",
+            "hooked",
+            "--always-approve",
+            "--output-format",
+            "json",
+            "ask",
+            "write the file",
+        ])
+        .current_dir(&workspace)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home.path())
+        .env("ANTHROPIC_API_KEY", "mock-not-a-key")
+        .env("ANTHROPIC_BASE_URL", &mock.url)
+        .env("ANTHROPIC_ALLOW_INSECURE_HTTP", "1")
+        .stdin(Stdio::null())
+        .output()
+        .expect("binary runs");
+    assert_exit(&output, 0);
+    assert!(
+        !workspace.join("held.txt").exists(),
+        "the hook did not block the write"
+    );
+    let last = mock.last_body();
+    assert!(
+        last.contains("stopped by the test hook"),
+        "the model was not told the hook's reason: {last}"
+    );
+}
+
 /// With `--reviewer`, the approval reviewer (the worker's provider, its small
 /// model) answers the edit a headless `ask` would hold: an approval runs it
 /// and is recorded in telemetry; an escalation holds it, listed with the
 /// reviewer's reason. No provider key is used: the stand-in answers both.
-#[cfg(feature = "governed-core")]
 #[test]
 fn the_approval_reviewer_answers_a_held_edit_or_holds_it_for_a_person() {
     let home = tempfile::tempdir().unwrap();
@@ -788,7 +837,6 @@ fn the_approval_reviewer_answers_a_held_edit_or_holds_it_for_a_person() {
 
 /// A denied held call is refused on resume: the model reads the denial, with
 /// its reason, from the stored history, and the edit never runs.
-#[cfg(feature = "governed-core")]
 #[test]
 fn a_denied_held_call_is_refused_on_resume() {
     let home = tempfile::tempdir().unwrap();
@@ -821,7 +869,6 @@ fn a_denied_held_call_is_refused_on_resume() {
 
 /// With the SQLite session backend the configured database keeps the session:
 /// no copy is made, and resuming continues from it.
-#[cfg(feature = "governed-core")]
 #[test]
 fn a_sqlite_session_is_resumed_from_its_own_database() {
     let home = tempfile::tempdir().unwrap();
@@ -858,7 +905,6 @@ fn a_sqlite_session_is_resumed_from_its_own_database() {
 
 /// `approvals resume` on a session with no held call fails with what is
 /// missing, before any model is asked.
-#[cfg(feature = "governed-core")]
 #[test]
 fn resuming_a_session_that_holds_nothing_fails_precisely() {
     let home = tempfile::tempdir().unwrap();
@@ -879,14 +925,12 @@ fn resuming_a_session_that_holds_nothing_fails_precisely() {
 
 /// `server serve` against the Anthropic stand-in, in a private HOME; killed
 /// when dropped.
-#[cfg(feature = "governed-core")]
 struct ServerUnderTest {
     child: std::process::Child,
     port: u16,
     stderr: std::path::PathBuf,
 }
 
-#[cfg(feature = "governed-core")]
 impl ServerUnderTest {
     const TOKEN: &'static str = "test-token";
 
@@ -1000,7 +1044,6 @@ impl ServerUnderTest {
     }
 }
 
-#[cfg(feature = "governed-core")]
 impl Drop for ServerUnderTest {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -1013,7 +1056,6 @@ impl Drop for ServerUnderTest {
 /// resume, also after the server restarts, from the session's stored history.
 /// Decisions bind to the session they were held in, and every endpoint needs
 /// the bearer token.
-#[cfg(feature = "governed-core")]
 #[test]
 fn the_server_holds_calls_and_resumes_them_after_a_decision() {
     use serde_json::json;
@@ -1137,7 +1179,6 @@ fn the_server_holds_calls_and_resumes_them_after_a_decision() {
 }
 
 /// A line-delimited JSON-RPC client of `zavora-cli mcp serve` over stdio.
-#[cfg(feature = "governed-core")]
 struct McpClient {
     child: std::process::Child,
     stdin: std::process::ChildStdin,
@@ -1146,7 +1187,6 @@ struct McpClient {
     stderr: std::path::PathBuf,
 }
 
-#[cfg(feature = "governed-core")]
 impl McpClient {
     /// Starts `mcp serve` in `home` for session `session` and initializes it,
     /// declaring the elicitation capability when `elicitation`.
@@ -1268,7 +1308,6 @@ impl McpClient {
     }
 }
 
-#[cfg(feature = "governed-core")]
 impl Drop for McpClient {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -1276,7 +1315,6 @@ impl Drop for McpClient {
     }
 }
 
-#[cfg(feature = "governed-core")]
 fn tool_text(response: &serde_json::Value) -> String {
     response["result"]["content"][0]["text"]
         .as_str()
@@ -1288,7 +1326,6 @@ fn tool_text(response: &serde_json::Value) -> String {
 /// command that approves it. The server restarts, the call is approved from
 /// another process, and the client's repeated call to the restarted server on
 /// the same session runs.
-#[cfg(feature = "governed-core")]
 #[test]
 fn mcp_serve_holds_calls_for_a_client_that_cannot_be_asked() {
     let home = tempfile::tempdir().unwrap();
@@ -1344,7 +1381,6 @@ fn mcp_serve_holds_calls_for_a_client_that_cannot_be_asked() {
 
 /// A client with elicitation is asked through `elicitation/create`: an accepted
 /// approval runs the call once, a decline refuses it.
-#[cfg(feature = "governed-core")]
 #[test]
 fn mcp_serve_asks_a_client_that_supports_elicitation() {
     let home = tempfile::tempdir().unwrap();
@@ -1392,7 +1428,6 @@ fn mcp_serve_asks_a_client_that_supports_elicitation() {
 /// redacted, in the `409` and in `GET /v1/approvals`, and says so; approved by
 /// its id, the call writes the real value, and nothing the server logs carries
 /// the key.
-#[cfg(feature = "governed-core")]
 #[test]
 fn the_server_lists_a_held_call_with_its_secrets_redacted() {
     use serde_json::json;
@@ -1452,7 +1487,6 @@ fn the_server_lists_a_held_call_with_its_secrets_redacted() {
 }
 
 /// The JSON a command printed on stdout (pretty-printed or one line).
-#[cfg(feature = "governed-core")]
 fn stdout_json(output: &Output) -> serde_json::Value {
     let stdout = String::from_utf8_lossy(&output.stdout);
     serde_json::from_str(stdout.trim())
@@ -1460,7 +1494,6 @@ fn stdout_json(output: &Output) -> serde_json::Value {
 }
 
 /// Starts a background agent on `task` and returns its run id.
-#[cfg(feature = "governed-core")]
 fn spawn_background_agent(home: &std::path::Path, url: &str, task: &str) -> String {
     let spawned = zavora_mocked(
         home,
@@ -1483,7 +1516,6 @@ fn spawn_background_agent(home: &std::path::Path, url: &str, task: &str) -> Stri
 }
 
 /// Polls `agents status RUN` until the run is `wanted`, and returns the run.
-#[cfg(feature = "governed-core")]
 fn wait_for_run(
     home: &std::path::Path,
     url: &str,
@@ -1514,7 +1546,6 @@ fn wait_for_run(
 /// it from another process, `agents resume` continues the worker's session,
 /// the edit runs once without the model asking for it again, and the run
 /// completes; a second resume is refused.
-#[cfg(feature = "governed-core")]
 #[test]
 fn a_background_agent_holds_a_call_until_a_person_approves_it() {
     let home = tempfile::tempdir().unwrap();
@@ -1638,7 +1669,6 @@ fn a_background_agent_holds_a_call_until_a_person_approves_it() {
 
 /// A denied call is refused when the run resumes: the model reads the denial
 /// and its reason from the worker's stored history, and the run completes.
-#[cfg(feature = "governed-core")]
 #[test]
 fn a_background_agent_continues_with_the_refusal_after_a_denial() {
     let home = tempfile::tempdir().unwrap();
@@ -1683,7 +1713,6 @@ fn a_background_agent_continues_with_the_refusal_after_a_denial() {
 
 /// Cancelling a waiting run leaves nothing held: neither the run nor the
 /// approval store lists the call, and the run cannot be resumed.
-#[cfg(feature = "governed-core")]
 #[test]
 fn cancelling_a_waiting_background_agent_clears_its_held_calls() {
     let home = tempfile::tempdir().unwrap();
@@ -1744,7 +1773,6 @@ fn cancelling_a_waiting_background_agent_clears_its_held_calls() {
 /// With the approval reviewer on, a call it passes on is held with its note:
 /// the note is recorded by the worker, shown by `agents status`, and merged
 /// into `approvals list --run`, although the listing runs in another process.
-#[cfg(feature = "governed-core")]
 #[test]
 fn a_background_agent_keeps_the_reviewers_note_on_a_held_call() {
     let home = tempfile::tempdir().unwrap();
@@ -1796,7 +1824,6 @@ fn a_background_agent_keeps_the_reviewers_note_on_a_held_call() {
 /// `/runs decide RUN` in the classic chat shows the held call on the approval
 /// prompt a foreground call gets; answering `y` approves it, and with no call
 /// left undecided the chat resumes the run, which completes with the edit.
-#[cfg(feature = "governed-core")]
 #[test]
 fn the_chat_decides_a_waiting_run_on_the_approval_card_and_resumes_it() {
     use std::io::Write;

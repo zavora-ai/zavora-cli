@@ -13,6 +13,12 @@ These instructions apply to the repository. A deeper `AGENTS.md` or `AGENTS.over
 - Run focused tests before the full suite. Use the Rust version declared by `rust-version` in `Cargo.toml`.
 - Do not commit, push, publish, send messages, or perform device mutations unless the user requests the external action.
 
+## Tool calls
+
+- Every tool call goes through ADK-Rust's governed tool path (`authorize_tool_call`); see `docs/GOVERNED_CORE.md`. Do not wrap tools to approve, refuse or display calls, and do not add process-global approval state: whether a person can be asked is the surface's (`RuntimeConfig::unattended`), and holding calls is a mark on the run's configuration (`governed::held`).
+- File and shell tools are the harness's. A new agent below the worker takes them from `governed::DelegateHarness`, never Zavora's own.
+- A new approval source is a prompter answer, a standing rule or the reviewer; a new restriction is a policy layer. Deny always wins.
+
 ## Capability surfaces
 
 - Keep CLI, classic chat, and TUI results consistent for capabilities, skills, agents, MCP status, inspection, and diagnostics.

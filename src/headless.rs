@@ -251,7 +251,6 @@ async fn run_headless_to<W: Write>(
         match format {
             OutputFormat::Text => {
                 writeln!(writer, "{answer}")?;
-                #[cfg(feature = "governed-core")]
                 if !pending.is_empty() {
                     writeln!(
                         writer,
@@ -404,7 +403,6 @@ fn write_event<W: Write>(
 /// Before a run that holds calls: brings back the session an earlier process
 /// held calls in, when sessions are otherwise kept in memory.
 async fn restore_held_session(runner: &Runner, cfg: &RuntimeConfig) -> Result<()> {
-    #[cfg(feature = "governed-core")]
     if crate::governed::held::holds(runner.run_config())
         && crate::governed::held::restore_session(cfg, runner.session_service()).await?
     {
@@ -421,7 +419,6 @@ async fn restore_held_session(runner: &Runner, cfg: &RuntimeConfig) -> Result<()
 /// marked to hold calls has any. A session that holds calls is kept so another
 /// process can resume it.
 async fn held_calls(runner: &Runner, cfg: &RuntimeConfig) -> Result<Vec<Value>> {
-    #[cfg(feature = "governed-core")]
     if crate::governed::held::holds(runner.run_config()) {
         let pending = crate::governed::held::pending(cfg).await?;
         crate::governed::held::keep_session(cfg, runner.session_service(), !pending.is_empty())
@@ -441,10 +438,7 @@ fn finish_held<W: Write>(writer: &mut W, pending: &[Value]) -> Result<()> {
         return Ok(());
     }
     writer.flush()?;
-    #[cfg(feature = "governed-core")]
-    return Err(crate::governed::held::held_error(pending.len()));
-    #[cfg(not(feature = "governed-core"))]
-    Ok(())
+    Err(crate::governed::held::held_error(pending.len()))
 }
 
 #[allow(clippy::too_many_arguments)]
