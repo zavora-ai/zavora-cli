@@ -787,6 +787,8 @@ pub struct Cli {
     /// `permission_rules.always_ask` rule holds. Deny rules, the mode's denials
     /// (PLAN, READ-ONLY), protected paths and the kill switch still refuse; the
     /// sandbox stays on, and a retry on the host also needs --allow-unsandboxed.
+    /// A call already held for a decision is not answered by it: decide it
+    /// with `zavora-cli approvals approve N` or `approvals deny N`.
     #[arg(long, global = true, alias = "yolo")]
     pub always_approve: bool,
 
@@ -963,7 +965,8 @@ pub struct Cli {
     /// for example `write_file`, `bash:cargo test*` or `mcp:server:tool`.
     /// Never answers an `always_ask` rule or an edit of a protected path, which
     /// only a person or --always-approve answers. Deny rules and the mode's
-    /// denials still refuse. May be repeated.
+    /// denials still refuse. A call already held for a decision is not
+    /// answered by it: decide it with `zavora-cli approvals`. May be repeated.
     #[arg(long, env = "ZAVORA_APPROVE_TOOL")]
     pub approve_tool: Vec<String>,
 

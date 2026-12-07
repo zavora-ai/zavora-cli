@@ -524,14 +524,21 @@ pub fn unreadable_patch(tool: &str, args: &Value) -> Option<String> {
 }
 
 /// Where `path`, as a file tool's argument, lands from `directory`: the
-/// lexical path, and where its symlinks lead when that differs.
+/// lexical path, and where its symlinks lead when that differs, or the name
+/// on disk when it differs only in case.
 pub fn acted_on(directory: &Path, path: &str) -> String {
     let lexical = normalize(&directory.join(path));
     let real = resolve(&lexical);
     // Resolving also rewrites the directory itself (`/tmp` to `/private/tmp`,
     // a drive and `\\?\` prefix on Windows), which is no link in `path`.
-    if real == lexical || real == normalize(&resolve(directory).join(path)) {
-        lexical.display().to_string()
+    let in_directory = normalize(&resolve(directory).join(path));
+    if real == lexical || real == in_directory {
+        return lexical.display().to_string();
+    }
+    let folded = |path: &Path| path.display().to_string().to_lowercase();
+    if folded(&real) == folded(&lexical) || folded(&real) == folded(&in_directory) {
+        // A case-insensitive volume answers `.ZAVORA` with `.zavora`.
+        format!("{} (named {} on disk)", lexical.display(), real.display())
     } else {
         format!("{} (a link to {})", lexical.display(), real.display())
     }
@@ -557,6 +564,62 @@ impl adk_rust::ToolPolicy for ProtectedPaths {
 
     fn policy_ref(&self) -> Option<String> {
         Some("zavora-protected-paths".to_string())
+    }
+}
+
+/// Folders adk-devtools' `grep` never descends into, at any depth.
+pub const GREP_SKIPPED_FOLDERS: &[&str] =
+    &[".git", "target", "node_modules", ".venv", "dist", "build"];
+
+/// Refuses a `grep` that starts in a folder `grep` skips.
+///
+/// adk-devtools 3.0 skips [`GREP_SKIPPED_FOLDERS`] by name, the folder the
+/// search starts in included, so a `grep` with no path in a project whose
+/// folder is named `build`, or with a path naming such a folder, finds nothing
+/// and reports no error. This policy turns that into a refusal that says how
+/// to search instead.
+#[derive(Debug, Clone)]
+pub struct GrepStart {
+    root: PathBuf,
+}
+
+impl GrepStart {
+    /// The policy for a workspace rooted at `root`.
+    pub fn new(root: &Path) -> Self {
+        Self {
+            root: normalize(root),
+        }
+    }
+}
+
+#[adk_rust::async_trait]
+impl adk_rust::ToolPolicy for GrepStart {
+    async fn evaluate(&self, request: &ToolPolicyRequest) -> PolicyDecision {
+        if request.tool_name != "grep" {
+            return PolicyDecision::Allow;
+        }
+        let start = match request.args.get("path").and_then(Value::as_str) {
+            Some(path) => resolve(&normalize(&self.root.join(path))),
+            None => resolve(&self.root),
+        };
+        let name = start
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if !GREP_SKIPPED_FOLDERS.contains(&name.as_str()) {
+            return PolicyDecision::Allow;
+        }
+        PolicyDecision::deny(format!(
+            "grep skips every folder named {}, the one it starts in included, so a search \
+             starting in '{}' would find nothing; nothing was searched. Name a folder \
+             inside it as `path` (such as \"src\"), or run `grep -rn PATTERN .` with bash",
+            GREP_SKIPPED_FOLDERS.join(", "),
+            start.display()
+        ))
+    }
+
+    fn policy_ref(&self) -> Option<String> {
+        Some("zavora-grep-start".to_string())
     }
 }
 

@@ -1689,7 +1689,7 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
                     );
                 } else {
                     let path = ".zavora/lsp.json";
-                    std::fs::create_dir_all(".zavora")?;
+                    zavora_cli::state_dir::create(std::path::Path::new(""))?;
                     let json = serde_json::to_string_pretty(&config)?;
                     std::fs::write(path, &json)?;
                     println!("LSP config written to {path}:");

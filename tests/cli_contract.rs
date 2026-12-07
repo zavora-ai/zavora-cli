@@ -1292,6 +1292,14 @@ fn an_approved_plan_exit_resumes_in_the_mode_it_was_held_in() {
         Some("plan"),
         &["ask", "make a plan"],
     );
+    // The prompt the resume asks for continues the conversation the plan was
+    // approved in (2.2.0 release candidate 7: it started with no history).
+    assert!(
+        stderr_of(&next).contains("continuing session 'default-session'")
+            && mock.last_body().contains("toolu_plan"),
+        "{}",
+        stderr_of(&next)
+    );
     assert!(
         stderr_of(&next).contains(
             "warning: session 'default-session' is in BUILD mode, recorded by `/mode` or an \
@@ -2798,9 +2806,13 @@ fn a_background_agent_holds_a_call_until_a_person_approves_it() {
         0,
     );
     let early = zavora_mocked(home.path(), &mock.url, &["agents", "resume", &run_id]);
-    assert!(!early.status.success(), "resumed past an undecided call");
+    // Exit 20, as `approvals resume` ends with an undecided call, with the
+    // commands for an agent run (2.2.0 release candidate 7).
+    assert_exit(&early, 20);
     assert!(
-        stderr_of(&early).contains("still has 1 call(s) waiting for a decision"),
+        stderr_of(&early).contains("still has 1 call(s) waiting for a decision")
+            && stderr_of(&early).contains("zavora-cli agents resume RUN")
+            && !stderr_of(&early).contains("Correct what the message names"),
         "{}",
         stderr_of(&early)
     );
@@ -4208,4 +4220,64 @@ fn a_background_agent_never_runs_a_denied_call() {
         "{}",
         mock.last_body()
     );
+}
+
+/// D42 (2.2.0 release candidate 7): the `.zavora/` folder a run creates, in
+/// the project or a subdirectory, carries a `.gitignore` of `*`, so
+/// `git add -A` commits none of Zavora's state; a `.zavora/` that already
+/// exists and the project's own `.gitignore` are left as they are.
+#[test]
+fn a_zavora_folder_a_run_creates_stays_out_of_commits() {
+    let home = tempfile::tempdir().unwrap();
+    let project = home.path().join("project");
+    std::fs::create_dir_all(project.join("sub")).unwrap();
+    std::fs::write(project.join(".gitignore"), "target\n").unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(&project)
+            .env("HOME", home.path())
+            .output()
+            .expect("git runs");
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    git(&["init", "-q"]);
+    for dir in [project.clone(), project.join("sub")] {
+        // The model request fails (nothing listens); the folder is made at start.
+        let _ = zavora_mocked_at(
+            home.path(),
+            &dir,
+            "http://127.0.0.1:9",
+            None,
+            &["ask", "hi"],
+        );
+        let ignore = std::fs::read_to_string(dir.join(".zavora/.gitignore"))
+            .unwrap_or_else(|error| panic!("{}: {error}", dir.display()));
+        assert!(ignore.ends_with("\n*\n"), "{ignore}");
+        assert!(dir.join(".zavora/memory.db").exists(), "{}", dir.display());
+    }
+    git(&["add", "-A"]);
+    assert_eq!(
+        git(&["diff", "--cached", "--name-only"]),
+        ".gitignore\n",
+        "only the project's own .gitignore is staged"
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.join(".gitignore")).unwrap(),
+        "target\n"
+    );
+
+    // A `.zavora/` that exists is the project's: nothing is added to it.
+    let existing = home.path().join("existing");
+    std::fs::create_dir_all(existing.join(".zavora")).unwrap();
+    let _ = zavora_mocked_at(
+        home.path(),
+        &existing,
+        "http://127.0.0.1:9",
+        None,
+        &["ask", "hi"],
+    );
+    assert!(existing.join(".zavora/memory.db").exists());
+    assert!(!existing.join(".zavora/.gitignore").exists());
 }

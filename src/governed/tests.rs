@@ -3311,3 +3311,145 @@ fn spellings_of_one_call_act_on_the_same_files() {
         None
     );
 }
+
+/// D41 (2.2.0 release candidate 7): the listing of a held call never cuts a
+/// path it acts on, and a path that differs from the file on disk only in
+/// case is not called a link.
+#[test]
+fn a_held_call_lists_every_path_it_acts_on_in_full() {
+    let long = format!("/w/{}", "deep/".repeat(40));
+    let paths = [
+        format!("{long}a.md"),
+        format!("{long}b.md"),
+        format!("{long}.mcp.json"),
+    ];
+    let call = json!({ "directory": "/w", "paths": paths });
+    let listed = held::place_line(&call).expect("a directory is recorded");
+    assert_eq!(
+        listed,
+        format!(
+            "     held in /w; acts on:\n       {}\n       {}\n       {}\n",
+            paths[0], paths[1], paths[2]
+        )
+    );
+    let short = json!({ "directory": "/w", "paths": ["a.md", ".mcp.json"] });
+    assert_eq!(
+        held::place_line(&short).as_deref(),
+        Some("     held in /w; acts on a.md, .mcp.json\n")
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("sub/.zavora")).unwrap();
+    std::fs::write(root.join("sub/.zavora/config.toml"), "").unwrap();
+    let shown = sandbox::acted_on(&root, "sub/.ZAVORA/config.toml");
+    assert!(!shown.contains("a link to"), "{shown}");
+    if root.join("sub/.ZAVORA/config.toml").exists() {
+        // A case-insensitive volume: the name on disk is shown.
+        assert!(
+            shown.ends_with(&format!(
+                "(named {} on disk)",
+                root.join("sub/.zavora/config.toml").display()
+            )),
+            "{shown}"
+        );
+    }
+}
+
+/// D45 (2.2.0 release candidate 7): adk-devtools' `grep` skips a folder named
+/// `build` even when the search starts in it, so a project folder of that
+/// name returned no matches and no error; the search is refused instead, with
+/// what to do.
+#[tokio::test]
+async fn grep_from_a_folder_it_skips_is_refused_with_a_way_forward() {
+    use adk_rust::ToolPolicy as _;
+    let dir = tempfile::tempdir().unwrap();
+    for name in sandbox::GREP_SKIPPED_FOLDERS {
+        let root = dir.path().join(name.trim_start_matches('.')).join(name);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let policy = sandbox::GrepStart::new(&root.canonicalize().unwrap());
+        for args in [
+            json!({ "pattern": "fn" }),
+            json!({ "pattern": "fn", "path": "." }),
+            json!({ "pattern": "fn", "path": "src/.." }),
+        ] {
+            let decision = policy
+                .evaluate(&adk_rust::ToolPolicyRequest::new("grep", args.clone()))
+                .await;
+            assert!(
+                matches!(&decision, PolicyDecision::Deny { reason } if reason.contains("`grep -rn PATTERN .` with bash")),
+                "{name} {args}: {decision:?}"
+            );
+        }
+        for (tool, args) in [
+            ("grep", json!({ "pattern": "fn", "path": "src" })),
+            ("glob", json!({ "pattern": "**/*.rs" })),
+        ] {
+            assert_eq!(
+                policy
+                    .evaluate(&adk_rust::ToolPolicyRequest::new(tool, args.clone()))
+                    .await,
+                PolicyDecision::Allow,
+                "{name} {tool} {args}"
+            );
+        }
+    }
+}
+
+/// D43 (2.2.0 release candidate 7): `.env.example`, `.env.sample` and
+/// `.env.template` are read, searched and so edited like any file; `.env` and
+/// `.env.local` are still refused.
+#[tokio::test]
+async fn environment_templates_are_read_and_secrets_are_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for name in [
+        ".env.example",
+        ".env.sample",
+        ".env.template",
+        ".env",
+        ".env.local",
+    ] {
+        std::fs::write(root.join(name), format!("NAME={name}\n")).unwrap();
+    }
+    let cfg = cfg_in(WorkMode::Auto, "env-templates");
+    let read = |path: &str| ScriptedResponse::function_call("read_file", json!({ "path": path }));
+    let model = Arc::new(ScriptedLlm::new(
+        "scripted",
+        vec![
+            read(".env.example"),
+            read(".env.sample"),
+            read(".env.template"),
+            read(".env"),
+            read(".env.local"),
+            ScriptedResponse::function_call("grep", json!({ "pattern": "NAME=" })),
+            ScriptedResponse::text("done"),
+        ],
+    ));
+    let agent = worker_with(
+        &root,
+        &cfg,
+        model,
+        Vec::new(),
+        ScriptedPrompter::answering(Vec::new()),
+    );
+    let events = run_turn(agent, &cfg, &cfg.permission_rules.clone()).await;
+    let outputs = tool_outputs(&events);
+    assert_eq!(outputs.len(), 6, "{outputs:#?}");
+    for (output, name) in outputs
+        .iter()
+        .zip([".env.example", ".env.sample", ".env.template"])
+    {
+        assert!(output.contains(&format!("NAME={name}")), "{output}");
+    }
+    for output in &outputs[3..5] {
+        assert!(output.contains("devtools.path_excluded"), "{output}");
+    }
+    let grep = &outputs[5];
+    assert!(
+        grep.contains(".env.example")
+            && !grep.contains("NAME=.env\"")
+            && !grep.contains(".env.local"),
+        "{grep}"
+    );
+}

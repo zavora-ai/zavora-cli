@@ -1164,11 +1164,15 @@ pub async fn resume_run(store: &AgentRunStore, id: &str, cfg: &RuntimeConfig) ->
         let resumable = crate::governed::held::resumable(&worker, &sessions).await;
         let undecided = crate::governed::held::pending(&worker).await?;
         if !undecided.is_empty() {
-            return Err(crate::error::input_error(format!(
-                "agent run '{id}' still has {} call(s) waiting for a decision; approve or deny \
-                 each with `zavora-cli approvals approve N --run {id}` (or `deny`), then resume",
+            // Exit 20, as `approvals resume` ends for the same state.
+            return Err(anyhow::anyhow!(
+                "{}: agent run '{id}' still has {} call(s) waiting for a decision; list them \
+                 with `zavora-cli approvals list --run {id}`, approve or deny each with \
+                 `zavora-cli approvals approve N --run {id}` (or `deny`), then run \
+                 `zavora-cli agents resume {id}`",
+                crate::governed::held::HELD_MESSAGE,
                 undecided.len()
-            )));
+            ));
         }
         resumable?;
     }
@@ -1357,6 +1361,12 @@ async fn launch_with(
     // log goes where Zavora names it for the run, not where the record says.
     let log_path = run_log_path(&run.workspace, &run.id)?;
     if let Some(parent) = log_path.parent() {
+        crate::state_dir::create(&run.workspace).with_context(|| {
+            format!(
+                "failed to create the .zavora directory in '{}'",
+                run.workspace.display()
+            )
+        })?;
         std::fs::create_dir_all(parent).with_context(|| {
             format!(
                 "failed to create agent log directory '{}'",

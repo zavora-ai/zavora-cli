@@ -342,6 +342,9 @@ zavora-cli approvals approve 1 --run RUN_ID
 zavora-cli agents resume RUN_ID
 ```
 
+`agents resume` of a run with a call still undecided changes nothing and exits
+with `20`, as `approvals resume` does.
+
 `agents wait` returns at once with a run that waits for approval (`"status":
 "awaiting_approval"` and its `pending_approvals` in the JSON run), and `agents
 events --follow` stops at the run's `awaiting_approval` event. Workers inherit

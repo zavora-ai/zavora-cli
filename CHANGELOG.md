@@ -309,6 +309,18 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
   it. PERMISSIONS.md states that bash rules are lexical and that the sandbox is
   the boundary for commands, and that git aliases from git's configuration
   cannot be read.
+- A path deny or ask rule also answers a hard link to the file it names
+  (`grep notes.txt`, where `notes.txt` is a link to `secrets/key.txt`, under
+  `read_file:secrets/*`, D37), a link made after the rule included: the file is
+  compared by identity where the rule looks.
+- The approval reviewer never answers `git reset --merge` or `--keep`, `git
+  checkout -B` or `git switch -C`/`--force-create` over a branch; they go to a
+  person like `git reset --hard` and `git branch -f` (D19-e).
+- The listing of a held call (`approvals list`, the text a held run prints)
+  never cuts a path it acts on: a long list puts each path on a line of its
+  own, so the protected destination of a move chain is shown. A path that
+  differs from the file on disk only in case is shown with the name on disk,
+  not called a link (D41).
 - An allow for an exact command (`bash:git status`) answers that command (D38);
   it never did, because the harness reads shell allows only as prefixes. A
   longer command (`git status --short`) still goes to a person.
@@ -415,6 +427,22 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
 
 ### Fixed
 
+- A `.zavora/` folder Zavora creates gets a `.gitignore` of `*`, so `git add
+  -A` no longer commits `memory.db`, telemetry and other state (D42). An
+  existing `.zavora/` and the project's own `.gitignore` are not changed.
+- `.env.example`, `.env.sample` and `.env.template` are read, searched and
+  edited like other files; `.env` and every other `.env.*` file are still
+  refused (D43).
+- `grep` with no path, or a path naming a folder called `build`, `dist`,
+  `target`, `node_modules`, `.venv` or `.git`, returned no matches and no
+  error, because adk-devtools' `grep` skips those names even where the search
+  starts; the call is now refused with what to do instead (D45).
+- After `approvals resume` approves a held plan, the next `--session-id S ask`
+  continues the conversation the plan was made in; with the default memory
+  session backend it started with no history.
+- `agents resume` of a run with a call still undecided exits with code 20, as
+  `approvals resume` does, with a hint naming `--run` and `agents resume`,
+  instead of 42 and the generic input hint.
 - RAG works end to end: `rag ingest` wrote into an in-memory store that was gone
   when the process exited, and the agent's RAG tool searched a second, empty
   in-memory store, so ingested documents were never found.
@@ -612,6 +640,13 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
 
 ### Documentation
 
+- MODES.md lists the paths whose edits ask in AUTO — the harness's names at
+  any depth, Zavora's configuration names at any depth, and CI, scripts and
+  Rust build files at the root — and says that `package.json`, `Makefile`,
+  `build.rs`, `pyproject.toml` and `.gitmodules` are ordinary edits (D44).
+  `--always-approve` and `--approve-tool` help says neither answers a call
+  already held; SANDBOX.md says what an `--add-dir` directory's configuration
+  names are protected by (D39).
 - Added `docs/SAFETY_CHANGES_2.2.md` (what changed for 2.1 users),
   `docs/GOVERNED_CORE.md` (how every tool call is decided, tool names before
   and after) and `docs/MODES.md` (modes, standing approvals); PERMISSIONS,

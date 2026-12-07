@@ -167,6 +167,7 @@ or ask applies when any spelling matches. The spellings of a path are:
 | With `.` and `..` resolved, relative to the workspace and absolute | `.ENV`, `/work/.ENV` |
 | With the symlinks of its existing parents followed, and a link to a file not yet created followed to that file, relative to the workspace's real path and absolute | `.ENV`, `/work/.ENV` (or where a link leads) |
 | Each of these case-folded the Unicode way, as APFS and NTFS compare names | `.env`, `/work/.env` |
+| On Linux and macOS, for a file with more than one hard link: each other name of the same file where a rule looks (the file a rule names, or up to 10,000 entries below the directory a rule ending in `*` names) | `secrets/key.txt` for `notes.txt`, a hard link to it |
 
 The rule's own content is compared as written, with `.` and `..` resolved, and
 case-folded; an absolute one also with its symlinks followed. So
@@ -179,7 +180,8 @@ The paths a call acts on are:
 |---|---|
 | `write_file`, `edit_file`, `read_file` | `path` |
 | `apply_patch` | Every file of the patch, each as a write and as an edit |
-| `grep`, `glob` | `path`, the directory searched, as a read of the files in it: `read_file:secrets/*` covers `grep` with `path` `secrets`, not a search from a parent directory |
+| `grep`, `glob` | `path`, the directory searched, as a read of the files in it: `read_file:secrets/*` covers `grep` with `path` `secrets`, not a search from a parent directory, nor a hard link to a secret inside another directory searched |
+| `lsp` | `filePath`, as a read |
 
 Pair a shell rule with the matching file-tool rule: `bash` reads and writes
 files no path rule sees.

@@ -465,7 +465,7 @@ async fn restore_held_session(runner: &Runner, cfg: &RuntimeConfig) -> Result<()
         && crate::governed::held::restore_session(cfg, runner.session_service()).await?
     {
         eprintln!(
-            "note: continuing session '{}', which holds calls from an earlier run",
+            "note: continuing session '{}' where an earlier run left it",
             cfg.session_id
         );
     }

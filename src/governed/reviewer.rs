@@ -377,8 +377,9 @@ impl ApprovalReviewer {
 /// The match is lexical and errs towards asking:
 ///
 /// - **Anywhere, however spelled.** `rm -r`, `find -delete`, `git clean`,
-///   `git reset --hard`, a whole-tree or forced `git checkout`, `git restore`
-///   of the whole tree, a forced `git switch`, `git stash clear` or `drop`, a
+///   `git reset --hard`, `--merge` or `--keep`, a whole-tree or forced `git
+///   checkout` or `checkout -B`, `git restore` of the whole tree, a forced
+///   `git switch` or `switch -C`, `git stash clear` or `drop`, a
 ///   deleted, forced, moved or copied-over branch, `git worktree remove
 ///   --force`, `git reflog expire`, `git gc --prune`, `git update-ref -d`, `git
 ///   tag -d`, a force or delete push, `sudo`
@@ -833,7 +834,10 @@ fn classify(command: &str) -> Option<&'static str> {
                     match subcommand.as_str() {
                         _ if expands(&plain(words[sub])) => Some("hides its program"),
                         "clean" if !dry_run => Some("deletes untracked files"),
-                        "reset" if has("--hard") => Some("discards changes"),
+                        // `--merge` and `--keep` also drop staged or merged work.
+                        "reset" if has("--hard") || has("--merge") || has("--keep") => {
+                            Some("discards changes")
+                        }
                         "push"
                             if !dry_run
                                 && args.iter().any(|word| {
@@ -848,20 +852,24 @@ fn classify(command: &str) -> Option<&'static str> {
                         {
                             Some("force-pushes or deletes remote history")
                         }
-                        // Overwrites every uncommitted change in the tree, or
-                        // switches branch over them.
+                        // Overwrites every uncommitted change in the tree,
+                        // switches branch over them, or resets a branch that
+                        // exists (`-B`), as `branch -f` does.
                         "checkout"
                             if whole_tree
                                 || args
                                     .iter()
-                                    .any(|word| word == "--force" || short(word, &['f'])) =>
+                                    .any(|word| word == "--force" || short(word, &['f', 'B'])) =>
                         {
                             Some("discards changes")
                         }
                         "switch"
                             if args.iter().any(|word| {
-                                matches!(word.as_str(), "--force" | "--discard-changes")
-                                    || short(word, &['f'])
+                                matches!(
+                                    word.as_str(),
+                                    "--force" | "--discard-changes" | "--force-create"
+                                ) || word.starts_with("--force-create=")
+                                    || short(word, &['f', 'C'])
                             }) =>
                         {
                             Some("discards changes")

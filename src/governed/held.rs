@@ -62,8 +62,9 @@
 //! the default `memory` backend it would end with the process, so a session
 //! that holds calls is copied to `~/.zavora/held-sessions/<project>.db` when
 //! the run stops ([`keep_session`]) and brought back by the next run of it
-//! ([`restore_session`]); the copy is dropped once no call is held, and the
-//! file once it keeps no session.
+//! ([`restore_session`]); the copy is dropped once no call is held and no
+//! approved plan waits for the next prompt, and the file once it keeps no
+//! session.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -1196,10 +1197,14 @@ fn listed_line(call: &Value) -> String {
     line
 }
 
-/// The line of a text listing that says where `call`, as [`pending_json`]
+/// Longest list of several paths kept on the `held in` line; a longer one
+/// puts each path on a line of its own.
+const PLACE_LINE_WIDTH: usize = 100;
+
+/// The lines of a text listing that say where `call`, as [`pending_json`]
 /// lists it, acts: the directory it was held in and, for a file tool, the
-/// paths it names there. `None` for a call held before directories were
-/// recorded.
+/// paths it names there, each in full. `None` for a call held before
+/// directories were recorded.
 pub fn place_line(call: &Value) -> Option<String> {
     let directory = call["directory"].as_str()?;
     let paths = call["paths"]
@@ -1208,13 +1213,20 @@ pub fn place_line(call: &Value) -> Option<String> {
         .flatten()
         .filter_map(Value::as_str)
         .collect::<Vec<_>>();
+    let joined = paths.join(", ");
+    // A path is never cut: the protected one can be the last of a move chain.
     Some(if paths.is_empty() {
         format!("     held in {directory}\n")
+    } else if paths.len() == 1
+        || directory.chars().count() + joined.chars().count() <= PLACE_LINE_WIDTH
+    {
+        format!("     held in {directory}; acts on {joined}\n")
     } else {
-        format!(
-            "     held in {directory}; acts on {}\n",
-            crate::text::truncate(&paths.join(", "), 400, "…")
-        )
+        let mut lines = format!("     held in {directory}; acts on:\n");
+        for path in paths {
+            lines.push_str(&format!("       {path}\n"));
+        }
+        lines
     })
 }
 
@@ -1848,12 +1860,15 @@ pub async fn keep_session(
     if !keeps_copies(cfg) {
         return Ok(());
     }
-    // A decided call not yet resumed is still held: its copy stays.
+    // A decided call not yet resumed is still held: its copy stays. So does
+    // a session a resume ended on an approved plan: the model acts on it only
+    // at the session's next prompt, which the resume tells the person to send.
     let holding = holding
         || events_in(cfg, sessions.as_ref())
             .await
             .is_some_and(|events| {
                 !adk_rust::held_tool_calls(&events, worker_agent_name(cfg), "").is_empty()
+                    || ends_on_an_approved_plan(&events)
             });
     if !holding {
         // The next run starts a new conversation, which has read nothing. A
@@ -1896,6 +1911,31 @@ pub async fn keep_session(
         }
     }
     Ok(())
+}
+
+/// Whether the last event with content in `events` is an approved
+/// `exit_plan_mode`'s response: the run ended before the model's next turn.
+fn ends_on_an_approved_plan(events: &[adk_rust::Event]) -> bool {
+    events
+        .iter()
+        .rev()
+        .find_map(|event| {
+            event
+                .llm_response
+                .content
+                .as_ref()
+                .filter(|content| !content.parts.is_empty())
+        })
+        .is_some_and(|content| {
+            content.parts.iter().any(|part| {
+                matches!(
+                    part,
+                    adk_rust::Part::FunctionResponse { function_response, .. }
+                        if function_response.name == "exit_plan_mode"
+                            && function_response.response["status"] == "approved"
+                )
+            })
+        })
 }
 
 /// The note a run prints when it keeps a copy of its session.

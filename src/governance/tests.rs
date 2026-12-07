@@ -737,6 +737,54 @@ fn a_patch_is_matched_file_by_file_moves_included() {
     )));
 }
 
+/// D37 (2.2.0 release candidate 7): a hard link is the file a rule names
+/// under another name, so a search or read through it is refused, as is one
+/// through a link made after the policy was built; another file is not.
+#[cfg(unix)]
+#[test]
+fn path_rules_answer_a_hard_link_to_the_file_they_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("secrets/deep")).unwrap();
+    std::fs::write(root.join("secrets/deep/key.txt"), "KEY=1\n").unwrap();
+    std::fs::write(root.join(".env"), "KEY=2\n").unwrap();
+    std::fs::write(root.join("plain.txt"), "plain\n").unwrap();
+    let policy = in_workspace(
+        PermissionPolicy::from_rules(&rules(&["read_file:secrets/*", "read_file:.env"], &[]))
+            .unwrap(),
+        &root,
+    );
+    std::fs::hard_link(root.join("secrets/deep/key.txt"), root.join("notes.txt")).unwrap();
+    std::fs::hard_link(root.join(".env"), root.join("env-copy")).unwrap();
+    std::fs::hard_link(root.join("plain.txt"), root.join("plain-copy.txt")).unwrap();
+    for (tool, args) in [
+        ("grep", json!({ "pattern": "KEY", "path": "notes.txt" })),
+        ("read_file", json!({ "path": "notes.txt" })),
+        (
+            "lsp",
+            json!({ "operation": "hover", "filePath": "./env-copy" }),
+        ),
+    ] {
+        assert!(
+            is_deny(&decide(&policy, tool, args.clone())),
+            "{tool} {args}"
+        );
+    }
+    for (tool, args) in [
+        (
+            "grep",
+            json!({ "pattern": "KEY", "path": "plain-copy.txt" }),
+        ),
+        ("read_file", json!({ "path": "plain.txt" })),
+    ] {
+        assert_eq!(
+            decide(&policy, tool, args.clone()),
+            PolicyDecision::Allow,
+            "{tool} {args}"
+        );
+    }
+}
+
 #[test]
 fn read_rules_cover_reads_and_the_directories_searches_read() {
     let dir = tempfile::tempdir().unwrap();

@@ -144,7 +144,7 @@ that the call is passed to you.
   | hides what it deletes | an `rm` operand the shell spells before `--` (`$tmp`, `*.o`, `-[r]f`) |
   | hides its program | a program or `git` subcommand the shell spells (`$x`, `$'rm'`, `$(...)`, backquotes, `${IFS}`, `/bin/r?`) |
   | deletes untracked files | `git clean`, except a dry run (`-n`, `--dry-run`) |
-  | discards changes | `git reset --hard`; `git checkout` or `git restore` of the whole tree (`.`, `./`, `:/`, `*`; `git restore --staged .` only unstages and is reviewed); `git checkout -f`/`--force`; `git switch -f`/`--force`/`--discard-changes`; `git stash clear` and `git stash drop`; `git branch -D`, `-f`/`--force`, `-M` or `-C` (deleting, moving, renaming or copying over a branch); `git worktree remove -f`/`--force` |
+  | discards changes | `git reset --hard`, `--merge` or `--keep`; `git checkout` or `git restore` of the whole tree (`.`, `./`, `:/`, `*`; `git restore --staged .` only unstages and is reviewed); `git checkout -f`/`--force`, or `-B` over a branch; `git switch -f`/`--force`/`--discard-changes`, or `-C`/`--force-create` over a branch; `git stash clear` and `git stash drop`; `git branch -D`, `-f`/`--force`, `-M` or `-C` (deleting, moving, renaming or copying over a branch); `git worktree remove -f`/`--force` |
   | discards history | `git reflog expire` and `delete`; `git gc --prune` (not `--prune=never`); `git update-ref -d`; `git tag -d`/`--delete` |
   | force-pushes or deletes remote history | `git push --force`, `--force-with-lease`, `-f`, `+ref`, `:ref`, `--delete`, `-d`, `--prune`, `--mirror`, except a dry run (`-n`, `--dry-run`) |
   | uses elevated privileges | `sudo`, `doas`, `su` |

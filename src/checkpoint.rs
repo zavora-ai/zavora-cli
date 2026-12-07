@@ -119,8 +119,8 @@ impl CheckpointStore {
 
     /// Save the checkpoint store to disk.
     pub fn save_to_disk(&self, workspace: &Path) -> Result<()> {
-        let dir = workspace.join(".zavora");
-        std::fs::create_dir_all(&dir).context("failed to create .zavora directory")?;
+        let dir =
+            crate::state_dir::create(workspace).context("failed to create .zavora directory")?;
         let path = dir.join("checkpoints.json");
         let json = serde_json::to_string_pretty(self).context("failed to serialize checkpoints")?;
         std::fs::write(&path, json).context("failed to write checkpoints file")?;

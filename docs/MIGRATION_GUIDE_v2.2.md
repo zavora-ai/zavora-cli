@@ -25,7 +25,7 @@ first finding and checks the rest. Rewrite the rule:
 
 | 2.1 | 2.2 | Why |
 |---|---|---|
-| `always_deny = ["fs_read:*.env"]` | Remove it: `read_file` already refuses `.env`, `.env.local`, `.env.development` and `.env.production`. For another file, `always_deny = ["read_file:config/secrets.toml"]` | Suffix globs are not supported; name exact paths |
+| `always_deny = ["fs_read:*.env"]` | Remove it: `read_file` already refuses `.env` and every `.env.*` file except the templates `.env.example`, `.env.sample` and `.env.template`, at any depth, as well as `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*` and `id_ed25519*`. For another file, `always_deny = ["read_file:config/secrets.toml"]` | Suffix globs are not supported; name exact paths |
 | `always_deny = ["fs_write:*/migrations/*"]` | `always_deny = ["write_file:db/migrations/*", "write_file:api/migrations/*"]` | One prefix per directory |
 | `always_ask = ["execute_bash:git * --force"]` | `always_ask = ["bash:git push*"]` | Ask for the whole command family; a shell rule is a command prefix |
 | `always_deny = ["execute_bash:*rm -rf*"]` | `always_deny = ["bash:rm *"]` | Each command of a list or pipeline is matched on its own, so the prefix still refuses `cd x && rm -rf y` |

@@ -168,6 +168,13 @@ extra_write = ["../shared"]
 allow = ["pypi.org:443", "*.pythonhosted.org:443"]
 ```
 
+A directory granted this way is writable as a whole, its configuration names
+(`.zavora/`, `.mcp.json`, `AGENTS.md`, ...) included: the sandbox guards those
+names only at the workspace root. A run that later starts in that directory
+loads nothing a command wrote there until you trust the folder with those files
+in it
+([`FOLDER_TRUST.md`](FOLDER_TRUST.md#what-is-recorded-and-when-zavora-asks-again)).
+
 Hosts are reached through a proxy the sandbox starts for each command. `/sandbox`
 in the Workspace or the classic chat, and `zavora-cli doctor`, show the enforcer,
 what this session got, the network, granted paths, and the protected paths.

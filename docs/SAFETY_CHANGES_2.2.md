@@ -64,7 +64,7 @@ All of these go in Zavora 3.0.
 | Use teams or specialists | Their edits and commands ask in AUTO as well as BUILD |
 | Install with `--features sandbox` | The feature and its `sandbox_exec` tool are gone: every build has the OS sandbox, and `bash` runs commands in it. Drop the feature from the install command, which otherwise fails |
 | Approve commands with `--approve-tool bash:PREFIX*` or `bash:` allow rules | They answer one simple command of plain words: `cargo test && cargo clippy`, a pipe, `2>/dev/null`, a quoted argument or `$VAR` now asks, or is refused where nobody is asked. Approve each command, or name `bash` alone |
-| Relied on `fs_write` refusing `.env` | `read_file` still refuses `.env` files; writing one is an ordinary edit (asks in BUILD, runs in AUTO). Add `always_deny = ["write_file:.env"]` to keep refusing writes to the project's top-level `.env` |
+| Relied on `fs_write` refusing `.env` | `read_file` still refuses `.env` and `.env.*` files, except the templates `.env.example`, `.env.sample` and `.env.template`; writing one is an ordinary edit (asks in BUILD, runs in AUTO). Add `always_deny = ["write_file:.env"]` to keep refusing writes to the project's top-level `.env` |
 
 ## Known limits
 
