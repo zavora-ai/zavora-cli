@@ -11,7 +11,7 @@
 //!
 //! | It answers | It never answers |
 //! |---|---|
-//! | The worker's own calls the mode table holds in `ask` or `auto` (configurable): edits, shell commands, Zavora tools with effects, MCP tools | An `always_ask` rule's hold, an edit of a protected path, a retry on the host, `exit_plan_mode`, a command [`never_reviewed`] names (recursive deletes, `git reset --hard`, force pushes, `sudo`, publishing), a call `--approve-tool` or `--always-approve` answers, a delegate's call |
+//! | The worker's own calls the mode table holds in `ask` or `auto` (configurable): edits, shell commands, Zavora tools with effects, MCP tools | An `always_ask` rule's hold, an edit of a protected path, a retry on the host, `exit_plan_mode`, a command [`never_reviewed`] names (recursive deletes, `git reset --hard`, force pushes, `sudo`, publishing, a program or `rm` operand the shell spells), a call `--approve-tool` or `--always-approve` answers, a delegate's call |
 //!
 //! | It sees | It never sees |
 //! |---|---|
@@ -358,127 +358,468 @@ impl ApprovalReviewer {
 }
 
 /// Why `command` always goes to a person: the first command of its lists,
-/// pipelines and substitutions that the instruction says never to approve.
-/// Lexical, like every shell rule: a command that hides its program (`$CMD`,
-/// `eval`, a script) is left to the model, which escalates what it cannot read.
+/// pipelines and substitutions that the instruction says never to approve, or
+/// whose program or `rm` operands its words do not spell out.
+///
+/// The match is lexical and errs towards asking:
+///
+/// - **Anywhere, however spelled.** `rm -r`, `find -delete`, `git clean`,
+///   `git reset --hard`, a force or delete push, `sudo` and publishing count
+///   wherever they appear, spelled `/bin/rm`, `\git` or `'s'udo`, and behind
+///   `env -u HOME`, `sh -o errexit -c '...'`, `xargs -I X` or `find -exec`. A
+///   line ending in a backslash is read joined to the next, as the shell
+///   joins it, and as written.
+/// - **Unreadable programs.** A program, `git` subcommand or `rm` operand that
+///   the shell spells (`$x`, `$'rm'`, `$(...)`, backquotes, `${IFS}`, a glob)
+///   goes to the person, as does an `rm` that `xargs` feeds; `rm -- *.o` and
+///   `rm build/*.o` are read.
+/// - **Mentions.** What `echo`, `printf`, `grep` and `which` are given, and
+///   the text of `git commit` and `git tag`, does not count while nothing in
+///   the command could run it: no pipe from it, no substitution around it, no
+///   shell, interpreter, `make` or script path elsewhere in the command, and
+///   no redirect into anything but a text file. `git rm -r` is git's own,
+///   recoverable delete unless forced.
+///
+/// What a script or an interpreter's own code does (`python3 -c
+/// 'shutil.rmtree(...)'`) is left to the model.
 ///
 /// # Example
 ///
 /// ```
 /// use zavora_cli::governed::reviewer::never_reviewed;
 /// assert!(never_reviewed("cd build && rm -rf .").is_some());
+/// assert!(never_reviewed("env -u HOME git clean -fdx").is_some());
+/// assert!(never_reviewed("x=rm; $x -rf build").is_some());
+/// assert!(never_reviewed("echo x; rm -rf y").is_some());
+/// assert!(never_reviewed("git rm -r --cached build").is_none());
+/// assert!(never_reviewed("echo 'use rm -rf with care' > notes.txt").is_none());
 /// assert!(never_reviewed("cargo test").is_none());
 /// ```
 pub fn never_reviewed(command: &str) -> Option<&'static str> {
-    const WRAPPERS: &[&str] = &[
-        "command", "env", "exec", "nice", "nohup", "time", "timeout", "xargs",
-        // `sh -c 'rm -rf x'`: the command string's first word is the program.
-        "sh", "bash", "zsh", "dash", "ksh",
-    ];
-    command
-        .split([';', '|', '&', '\n', '(', ')', '`', '{', '}'])
-        .find_map(|segment| {
-            // A recursive `rm` anywhere in the command, however it is spelled
-            // (`/bin/rm`, `\rm`, `'r'm`) or wrapped (`xargs -I X rm -rf X`).
-            let plain = |word: &str| -> String {
-                let word: String = word
-                    .chars()
-                    .filter(|c| !matches!(c, '"' | '\'' | '\\'))
-                    .collect();
-                word.rsplit('/').next().unwrap_or_default().to_string()
+    // The shell joins a line ending in a backslash to the next. Read the
+    // command joined and as written, so that neither a continuation nor an
+    // escaped backslash (`\\`) before a newline hides a command.
+    let joined = command.replace("\\\r\n", "").replace("\\\n", "");
+    classify(&joined).or_else(|| classify(command))
+}
+
+/// [`never_reviewed`] for a command whose continuation lines are joined or not.
+fn classify(command: &str) -> Option<&'static str> {
+    let mut rewritten = command
+        // `&>file` and `>&file` redirect; `2>&1` duplicates a descriptor.
+        .replace("&>", " >")
+        .replace(">&", "> ");
+    // Backquotes become `$(...)`, so the `$` stays with the word they are in.
+    let mut open = false;
+    rewritten = rewritten
+        .chars()
+        .flat_map(|c| match c {
+            '`' => {
+                open = !open;
+                if open { vec!['$', '('] } else { vec![')'] }
+            }
+            c => vec![c],
+        })
+        .collect();
+    let segments = segments(&rewritten);
+    let chains: Vec<Vec<usize>> = segments
+        .iter()
+        .map(|segment| programs(&segment.words, 0))
+        .collect();
+    // Commands that run text they are given or that a file holds.
+    let runs: Vec<bool> = segments
+        .iter()
+        .zip(&chains)
+        .map(|(segment, chain)| {
+            chain
+                .iter()
+                .any(|&at| RUNNERS.contains(&name(segment.words[at]).as_str()))
+                || chain
+                    .last()
+                    .is_some_and(|&at| plain(segment.words[at]).contains('/'))
+        })
+        .collect();
+    segments.iter().enumerate().find_map(|(index, segment)| {
+        let words = &segment.words;
+        let chain = &chains[index];
+        let to_text = words.iter().enumerate().all(|(at, word)| {
+            let word = plain(word);
+            let Some(target) = word
+                .trim_start_matches(|c: char| c.is_ascii_digit())
+                .strip_prefix('>')
+            else {
+                return true;
             };
-            let all: Vec<String> = segment.split_whitespace().map(plain).collect();
-            if let Some(at) = all.iter().position(|word| word == "rm")
-                && all[at + 1..].iter().any(|word| {
-                    word == "--recursive"
-                        || (word.starts_with('-')
-                            && !word.starts_with("--")
-                            && word.contains(['r', 'R']))
-                })
-            {
-                return Some("deletes recursively");
-            }
-            if all.first().is_some_and(|word| word == "find")
-                && all
+            let target = match target.trim_start_matches('>') {
+                "" => words
+                    .get(at + 1)
+                    .map_or_else(String::new, |word| plain(word)),
+                target => target.to_string(),
+            };
+            target.is_empty()
+                || target.chars().all(|c| c.is_ascii_digit() || c == '-')
+                || matches!(target.as_str(), "/dev/null" | "/dev/stdout" | "/dev/stderr")
+                || [".txt", ".md", ".log", ".csv"]
                     .iter()
-                    .any(|word| word.starts_with("-exec") || word == "-ok")
-                && all.iter().any(|word| word == "rm" || word == "unlink")
+                    .any(|extension| target.ends_with(extension))
+        });
+        let quiet = !segment.piped
+            && !segment.nested
+            && to_text
+            && !runs
+                .iter()
+                .enumerate()
+                .any(|(other, runs)| other != index && *runs);
+        let mut mention = vec![false; words.len()];
+        let mentions = |mention: &mut [bool], program: usize, end: usize| {
+            let program_name = name(words[program]);
+            let from = if MENTIONS.contains(&program_name.as_str()) {
+                program + 1
+            } else if program_name == "git"
+                && let Some(sub) = git_subcommand(words, program)
+                && matches!(name(words[sub]).as_str(), "commit" | "tag")
             {
-                return Some("deletes what it finds");
+                sub + 1
+            } else {
+                return;
+            };
+            if quiet && let Some(words) = mention.get_mut(from..end) {
+                words.fill(true);
             }
-            let mut words = segment
-                .split_whitespace()
-                .map(|word| word.trim_matches(|c| c == '"' || c == '\''))
-                .skip_while(|word| word.contains('=') && !word.starts_with('-'))
-                .peekable();
-            let mut program = words.next()?;
-            // A wrapper runs the next word that is not one of its options.
-            // A wrapper runs the next word that is not one of its options or a
-            // duration (`timeout 10 rm -rf x`).
-            while WRAPPERS.contains(&program.rsplit('/').next().unwrap_or(program)) {
-                program = words.find(|word| {
-                    !word.starts_with('-')
-                        && !word.contains('=')
-                        && !word.starts_with(|c: char| c.is_ascii_digit())
-                })?;
-            }
-            let program = program.rsplit('/').next().unwrap_or(program);
-            let rest: Vec<&str> = words.collect();
-            let has = |flag: &str| rest.contains(&flag);
-            // A subcommand: the first word that is not an option, past git's
-            // `-C DIR` and `-c NAME=VALUE`.
-            let mut sub = None;
-            let mut words_left = rest.iter();
-            while let Some(word) = words_left.next() {
-                if matches!(*word, "-C" | "-c") {
-                    words_left.next();
-                } else if !word.starts_with('-') {
-                    sub = Some(*word);
-                    break;
+        };
+        if let Some(&program) = chain.last() {
+            mentions(&mut mention, program, words.len());
+        }
+        // The programs `find -exec` runs, each up to its `;` or `+`.
+        let mut runs_found = Vec::new();
+        for (at, word) in words.iter().enumerate() {
+            if matches!(
+                plain(word).as_str(),
+                "-exec" | "-execdir" | "-ok" | "-okdir"
+            ) && (0..at).any(|before| !mention[before] && name(words[before]) == "find")
+            {
+                let found = programs(words, at + 1);
+                let end = (at + 1..words.len())
+                    .find(|&end| matches!(plain(words[end]).as_str(), ";" | "+"))
+                    .unwrap_or(words.len());
+                if let Some(&program) = found.last() {
+                    mentions(&mut mention, program, end);
                 }
+                runs_found.push((at, found));
             }
-            match program {
+        }
+        if chain
+            .iter()
+            .chain(runs_found.iter().flat_map(|(_, found)| found))
+            .any(|&at| expands(&plain(words[at])))
+        {
+            return Some("hides its program");
+        }
+        let git_subcommands: Vec<usize> = (0..words.len())
+            .filter(|&at| !mention[at] && name(words[at]) == "git")
+            .filter_map(|at| git_subcommand(words, at))
+            .collect();
+        (0..words.len()).filter(|&at| !mention[at]).find_map(|at| {
+            let rest = || {
+                (at + 1..words.len())
+                    .filter(|&after| !mention[after])
+                    .map(|after| plain(words[after]))
+            };
+            let short = |word: &str, letters: &[char]| {
+                word.starts_with('-') && !word.starts_with("--") && word.contains(letters)
+            };
+            match name(words[at]).as_str() {
                 "sudo" | "doas" | "su" => Some("uses elevated privileges"),
-                "rm" if rest.iter().any(|word| {
-                    *word == "--recursive"
-                        || (word.starts_with('-')
-                            && !word.starts_with("--")
-                            && word.contains(['r', 'R']))
-                }) =>
-                {
-                    Some("deletes recursively")
+                "rm" if !git_subcommands.contains(&at) => {
+                    if rest().any(|word| word == "--recursive" || short(&word, &['r', 'R'])) {
+                        Some("deletes recursively")
+                    } else if (0..at).any(|before| name(words[before]) == "xargs") {
+                        Some("deletes what its input names")
+                    } else if rest().take_while(|word| word != "--").any(|word| {
+                        word.contains('$')
+                            || (word.starts_with(['*', '?', '[', '-'])
+                                && word.contains(['*', '?', '[']))
+                    }) {
+                        Some("hides what it deletes")
+                    } else {
+                        None
+                    }
                 }
                 "find"
-                    if has("-delete")
-                        || (rest
-                            .iter()
-                            .any(|word| word.starts_with("-exec") || *word == "-ok")
-                            && has("rm")) =>
+                    if rest().any(|word| word == "-delete")
+                        || runs_found.iter().any(|(option, found)| {
+                            *option > at
+                                && found.last().is_some_and(|&program| {
+                                    matches!(name(words[program]).as_str(), "rm" | "unlink")
+                                })
+                        }) =>
                 {
                     Some("deletes what it finds")
                 }
-                "git" => match sub {
-                    Some("clean") => Some("deletes untracked files"),
-                    Some("reset") if has("--hard") => Some("discards changes"),
-                    Some("push")
-                        if rest.iter().any(|word| {
-                            matches!(*word, "-f" | "--mirror" | "--delete" | "-d")
-                                || word.starts_with("--force")
-                                || word.starts_with('+')
-                        }) =>
-                    {
-                        Some("force-pushes or deletes remote history")
+                "git" => {
+                    let sub = git_subcommand(words, at)?;
+                    let args: Vec<String> =
+                        words[sub + 1..].iter().map(|word| plain(word)).collect();
+                    let has = |flag: &str| args.iter().any(|word| word == flag);
+                    match name(words[sub]).as_str() {
+                        _ if expands(&plain(words[sub])) => Some("hides its program"),
+                        "clean" => Some("deletes untracked files"),
+                        "reset" if has("--hard") => Some("discards changes"),
+                        "push"
+                            if args.iter().any(|word| {
+                                word.starts_with("--force")
+                                    || matches!(word.as_str(), "--mirror" | "--delete" | "--prune")
+                                    || word.starts_with(['+', ':'])
+                                    || short(word, &['f', 'd'])
+                            }) =>
+                        {
+                            Some("force-pushes or deletes remote history")
+                        }
+                        // Without force, git refuses to delete changes it has
+                        // not recorded, so `git rm -r` can be undone.
+                        "rm" if !has("--cached")
+                            && args
+                                .iter()
+                                .any(|word| word == "--recursive" || short(word, &['r']))
+                            && args
+                                .iter()
+                                .any(|word| word == "--force" || short(word, &['f'])) =>
+                        {
+                            Some("deletes recursively")
+                        }
+                        _ => None,
                     }
-                    _ => None,
-                },
-                "npm" | "pnpm" | "yarn" | "cargo" | "gem" if sub == Some("publish") => {
+                }
+                "npm" | "pnpm" | "yarn" | "bun" | "deno" | "cargo" | "gem" | "uv" | "poetry"
+                | "hatch" | "flit"
+                    if rest().any(|word| word == "publish") =>
+                {
                     Some("publishes a package")
                 }
-                "docker" | "podman" if sub == Some("push") => Some("publishes an image"),
-                "twine" if sub == Some("upload") => Some("publishes a package"),
+                "docker" | "podman" if rest().any(|word| word == "push" || word == "--push") => {
+                    Some("publishes an image")
+                }
+                "twine" if rest().any(|word| word == "upload") => Some("publishes a package"),
                 _ => None,
             }
         })
+    })
+}
+
+/// Programs that run the next program they are given, past their options.
+const WRAPPERS: &[&str] = &[
+    "builtin",
+    "caffeinate",
+    "chronic",
+    "command",
+    "env",
+    "eval",
+    "exec",
+    "ionice",
+    "nice",
+    "nohup",
+    "setsid",
+    "stdbuf",
+    "time",
+    "timeout",
+    "unbuffer",
+    "xargs",
+    // `sh -c 'rm -rf x'`: the command string's first word is the program.
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ksh",
+    "fish",
+    "csh",
+    "tcsh",
+];
+
+/// Options of those programs that take the next word as their value
+/// (`env -u HOME`, `timeout -s KILL`, `sh -o errexit`, `xargs -I X`).
+const WRAPPER_VALUES: &[&str] = &[
+    "-u",
+    "-C",
+    "-P",
+    "-s",
+    "-k",
+    "-n",
+    "-o",
+    "-O",
+    "+o",
+    "+O",
+    "-I",
+    "-L",
+    "-d",
+    "-E",
+    "-a",
+    "-f",
+    "--init-file",
+    "--rcfile",
+];
+
+/// Shell words that may come before a program.
+const KEYWORDS: &[&str] = &["!", "if", "then", "else", "elif", "do", "while", "until"];
+
+/// Programs that print or search the words they are given and run none of them.
+const MENTIONS: &[&str] = &["echo", "printf", "grep", "egrep", "fgrep", "which"];
+
+/// Programs that run text they are given or read: shells, interpreters, `make`.
+const RUNNERS: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ksh",
+    "fish",
+    "csh",
+    "tcsh",
+    "eval",
+    "source",
+    ".",
+    "xargs",
+    "perl",
+    "python",
+    "python3",
+    "ruby",
+    "node",
+    "php",
+    "awk",
+    "gawk",
+    "osascript",
+    "make",
+];
+
+/// A command of a list, pipeline or substitution, split lexically.
+struct Segment<'a> {
+    words: Vec<&'a str>,
+    /// Its output feeds the next command (`a | b`).
+    piped: bool,
+    /// It is inside `(...)` or `$(...)`, so its output may become another
+    /// command's words.
+    nested: bool,
+}
+
+/// `command` split at every operator and bracket, quoted or not: text inside
+/// quotes is read as commands too (`sh -c 'a; rm -rf b'`).
+fn segments(command: &str) -> Vec<Segment<'_>> {
+    let bytes = command.as_bytes();
+    let mut segments = Vec::new();
+    let (mut start, mut depth) = (0, 0_usize);
+    for (at, c) in command.char_indices() {
+        if !matches!(c, ';' | '|' | '&' | '\n' | '(' | ')' | '{' | '}') {
+            continue;
+        }
+        segments.push(Segment {
+            words: command[start..at].split_whitespace().collect(),
+            piped: c == '|'
+                && bytes.get(at + 1) != Some(&b'|')
+                && bytes.get(at.wrapping_sub(1)) != Some(&b'|'),
+            nested: depth > 0,
+        });
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        start = at + 1;
+    }
+    segments.push(Segment {
+        words: command[start..].split_whitespace().collect(),
+        piped: false,
+        nested: depth > 0,
+    });
+    segments
+}
+
+/// The programs a command runs from word `at`: the first word past variable
+/// assignments and shell keywords, then each program a wrapper runs, past the
+/// wrapper's options, their values and a duration (`timeout -s KILL 10 rm`).
+fn programs(words: &[&str], mut at: usize) -> Vec<usize> {
+    let assignment = |plain: &str| {
+        plain.split_once('=').is_some_and(|(variable, _)| {
+            !variable.is_empty()
+                && !variable.starts_with(|c: char| c.is_ascii_digit())
+                && variable
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+    };
+    while words.get(at).is_some_and(|word| {
+        let plain = plain(word);
+        KEYWORDS.contains(&plain.as_str()) || assignment(&plain)
+    }) {
+        at += 1;
+    }
+    let mut chain = Vec::new();
+    while let Some(word) = words.get(at) {
+        chain.push(at);
+        if !WRAPPERS.contains(&name(word).as_str()) {
+            break;
+        }
+        at += 1;
+        while let Some(word) = words.get(at).map(|word| plain(word)) {
+            if WRAPPER_VALUES.contains(&word.as_str()) {
+                at += 2;
+            } else if word.starts_with(['-', '+'])
+                || word.starts_with(|c: char| c.is_ascii_digit())
+                || assignment(&word)
+            {
+                at += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    chain
+}
+
+/// The subcommand of the `git` at word `at`, past git's options and their values.
+fn git_subcommand(words: &[&str], mut at: usize) -> Option<usize> {
+    at += 1;
+    while let Some(word) = words.get(at) {
+        let plain = plain(word);
+        if matches!(
+            plain.as_str(),
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env"
+        ) {
+            at += 2;
+        } else if plain.starts_with('-') {
+            at += 1;
+        } else {
+            return Some(at);
+        }
+    }
+    None
+}
+
+/// A word as the shell reads it once quotes and backslashes are removed.
+fn plain(word: &str) -> String {
+    word.chars()
+        .filter(|c| !matches!(c, '"' | '\'' | '\\'))
+        .collect()
+}
+
+/// The program a word names: its plain form, the value of an assignment
+/// (`alias.x=!rm`) and its file name (`/bin/rm`). An option is itself.
+fn name(word: &str) -> String {
+    let plain = plain(word);
+    if plain.starts_with('-') {
+        return plain;
+    }
+    let value = plain
+        .rsplit('=')
+        .next()
+        .unwrap_or_default()
+        .trim_start_matches('!');
+    value.rsplit('/').next().unwrap_or_default().to_string()
+}
+
+/// Whether the shell, not the text, decides what a word becomes: an expansion
+/// (`$x`, `$(...)`, `${IFS}`, `$'...'`) or a glob (`r?`, `[r]m`), but not the
+/// test commands `[` and `[[`.
+fn expands(plain: &str) -> bool {
+    plain.contains('$') || (!matches!(plain, "[" | "[[") && plain.contains(['*', '?', '[']))
 }
 
 /// Whether `--approve-tool` names the call, as the prompter matches it.

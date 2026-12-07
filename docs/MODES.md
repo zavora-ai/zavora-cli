@@ -134,7 +134,8 @@ Zavora tools and MCP tools. It approves a call once, denies it with a reason the
 agent reads, or passes it to you, and the card then says why. It never answers a
 deny rule, an ask rule, an edit of a protected path, a retry on the host,
 `exit_plan_mode`, or a command that deletes recursively, discards or force-pushes
-history, uses `sudo` or publishes; and it adds nothing to the standing rules. See
+history, uses `sudo`, publishes or hides its program from the words (`$x`); and
+it adds nothing to the standing rules. See
 [`APPROVAL_REVIEWER.md`](APPROVAL_REVIEWER.md).
 
 ### Managing them

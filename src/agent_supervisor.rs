@@ -1247,8 +1247,9 @@ async fn decide_run_calls(
         let tool = call["tool"].as_str().unwrap_or("?");
         let (args, _) = crate::guardrail::secrets::redact_json(&call["args"]);
         let mut detail = format!(
-            "Background run {run_id} ({}) is waiting on this call:\n{tool}\n{}",
+            "Background run {run_id} ({}) in {} is waiting on this call:\n{tool}\n{}",
             run.agent,
+            worker.project_root.display(),
             serde_json::to_string_pretty(&args).unwrap_or_else(|_| args.to_string())
         );
         if let Some(note) = call["reviewer"].as_str() {
@@ -1297,10 +1298,17 @@ async fn decide_run_calls(
     ))
 }
 
+/// The project a run's worker holds calls in: the one its workspace (or
+/// worktree) belongs to, as the worker, started there, finds it.
+pub fn run_project(run: &AgentRun) -> PathBuf {
+    crate::governance::trust::project_root(&run.workspace)
+}
+
 /// `cfg` as the run's worker has it: the worker's session in the supervisor's
 /// session database, under the app and user the worker recorded, as its agent.
 pub fn worker_config(cfg: &RuntimeConfig, run: &AgentRun) -> RuntimeConfig {
     let mut worker = cfg.clone();
+    worker.project_root = run_project(run);
     worker.session_backend = crate::cli::SessionBackend::Sqlite;
     worker.session_db_url = default_agent_session_url();
     worker.session_id = run.session_id.clone();
@@ -1446,6 +1454,7 @@ async fn clear_held_calls(store: &AgentRunStore, run: &AgentRun) -> Result<()> {
             app_name,
             user_id,
             &run.session_id,
+            &run_project(run),
             "the agent run was cancelled",
         )
         .await?;

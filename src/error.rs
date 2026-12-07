@@ -54,6 +54,10 @@ impl ErrorCategory {
             return "Check the session: approvals resume continues the --session-id a run held \
                     calls in, and zavora-cli approvals list shows what a session holds.";
         }
+        if self == ErrorCategory::Tooling && message.contains("did not complete when resumed") {
+            return "Nothing was changed for those calls. Check the files they name (a file that \
+                    changed must be read again), then ask again for the change.";
+        }
         self.hint()
     }
 

@@ -150,6 +150,41 @@ fn reporting_commands_write_nothing_and_doctor_reports_a_bad_rule() {
                 .map(|entry| entry.path())
                 .collect::<Vec<_>>())
         );
+        // D8-a: with nothing configured, no deprecated setting is named.
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if args[0] == "doctor" || args == ["profiles", "show"] {
+            assert!(
+                stdout.contains("Mode: BUILD (`ask`), the default starting mode of new sessions")
+                    && !stdout.contains("deprecated"),
+                "{args:?}: {stdout}"
+            );
+        }
+    }
+    // D12-a: the other reporting commands, with the home directory elsewhere.
+    let home = tempfile::tempdir().expect("home");
+    for args in [
+        &["telemetry", "report"][..],
+        &["skills", "list"],
+        &["agents", "list"],
+        &["approvals", "list"],
+        &["mcp", "list"],
+    ] {
+        let output = zavora_mocked_at(
+            home.path(),
+            workspace.path(),
+            "http://127.0.0.1:9",
+            None,
+            args,
+        );
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {output:?}");
+        assert!(
+            !workspace.path().join(".zavora").exists(),
+            "{args:?} wrote {:?}",
+            std::fs::read_dir(workspace.path().join(".zavora")).map(|entries| entries
+                .flatten()
+                .map(|entry| entry.path())
+                .collect::<Vec<_>>())
+        );
     }
 
     let home = tempfile::tempdir().expect("home");
@@ -167,7 +202,7 @@ fn reporting_commands_write_nothing_and_doctor_reports_a_bad_rule() {
             "Configuration: profile 'default' in '~/.zavora/config.toml': invalid permission rule \
              'fs_read:*.env'"
         ) && stdout.contains("'bash:git push*'")
-            && stdout.contains("Mode: BUILD (`ask`), the starting mode of new sessions")
+            && stdout.contains("Mode: BUILD (`ask`), the default starting mode of new sessions")
             && !stdout.contains("McpOnly")
             && !stdout.contains("Disabled"),
         "{stdout}"
@@ -751,12 +786,24 @@ fn zavora_mocked_in(
     mode: Option<&str>,
     args: &[&str],
 ) -> Output {
+    zavora_mocked_at(home, home, url, mode, args)
+}
+
+/// [`zavora_mocked_in`] with the working directory `dir`, for one `HOME`
+/// shared by several projects.
+fn zavora_mocked_at(
+    home: &std::path::Path,
+    dir: &std::path::Path,
+    url: &str,
+    mode: Option<&str>,
+    args: &[&str],
+) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_zavora-cli"));
     command
         .args(["--provider", "anthropic", "--model", "claude-sonnet-5-5"])
         .args(mode.map(|mode| ["--mode", mode]).iter().flatten())
         .args(args)
-        .current_dir(home)
+        .current_dir(dir)
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", home)
@@ -775,6 +822,131 @@ fn assert_exit(output: &Output, code: i32) {
         String::from_utf8_lossy(&output.stdout),
         stderr_of(output)
     );
+}
+
+/// Two projects under one `HOME`, each with its own directory.
+fn two_projects() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    let home = tempfile::tempdir().unwrap();
+    let (a, b) = (home.path().join("project-a"), home.path().join("project-b"));
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    (home, a.canonicalize().unwrap(), b.canonicalize().unwrap())
+}
+
+/// D22 (2.2.0 release candidate 4): with the default session in both, a call
+/// held in project A neither blocks nor is listed in project B, cannot be
+/// approved from B, and is listed, approved and resumed in A, which the
+/// listing names.
+#[test]
+fn a_held_call_waits_only_in_its_own_project() {
+    let (home, a, b) = two_projects();
+    let home = home.path();
+    let mock = MockAnthropic::start();
+    assert_exit(
+        &zavora_mocked_at(home, &a, &mock.url, Some("ask"), &["ask", "write the file"]),
+        20,
+    );
+
+    let in_b = zavora_mocked_at(
+        home,
+        &b,
+        &mock.url,
+        Some("auto"),
+        &["ask", "write the file"],
+    );
+    assert_exit(&in_b, 0);
+    assert_eq!(mock.issued(), 2, "project B's prompt was not sent");
+    assert!(
+        !String::from_utf8_lossy(&in_b.stdout).contains("Held for approval"),
+        "{}",
+        String::from_utf8_lossy(&in_b.stdout)
+    );
+    assert_eq!(
+        std::fs::read_to_string(b.join("held.txt")).unwrap(),
+        "approved"
+    );
+    assert!(!a.join("held.txt").exists());
+
+    let listed_in_b = zavora_mocked_at(home, &b, &mock.url, None, &["approvals", "list"]);
+    assert_exit(&listed_in_b, 0);
+    assert!(
+        String::from_utf8_lossy(&listed_in_b.stdout).contains("No calls are held"),
+        "{}",
+        String::from_utf8_lossy(&listed_in_b.stdout)
+    );
+    assert_exit(
+        &zavora_mocked_at(home, &b, &mock.url, None, &["approvals", "approve", "1"]),
+        42,
+    );
+
+    let listed_in_a = zavora_mocked_at(home, &a, &mock.url, None, &["approvals", "list"]);
+    let listing = String::from_utf8_lossy(&listed_in_a.stdout);
+    assert!(
+        listing.contains(&format!("Held for approval (1) in {}:", a.display()))
+            && listing.contains("held.txt"),
+        "{listing}"
+    );
+    assert_exit(
+        &zavora_mocked_at(home, &a, &mock.url, None, &["approvals", "approve", "1"]),
+        0,
+    );
+    assert_exit(
+        &zavora_mocked_at(home, &a, &mock.url, None, &["approvals", "resume"]),
+        0,
+    );
+    assert_eq!(
+        std::fs::read_to_string(a.join("held.txt")).unwrap(),
+        "approved"
+    );
+}
+
+/// D22: two projects running the same call in one explicit `--session-id`
+/// hold one call each. Approving in B decides B's call only: B's resume runs
+/// it, and A's stays held, in A only.
+#[test]
+fn a_shared_session_id_keeps_each_projects_calls_apart() {
+    let (home, a, b) = two_projects();
+    let home = home.path();
+    let mock = MockAnthropic::start();
+    let session = ["--session-id", "shared"];
+    let run = |dir: &std::path::Path, args: &[&str]| {
+        zavora_mocked_at(
+            home,
+            dir,
+            &mock.url,
+            Some("ask"),
+            &[&session[..], args].concat(),
+        )
+    };
+    assert_exit(&run(&a, &["ask", "write the file"]), 20);
+    assert_exit(&run(&b, &["ask", "write the file"]), 20);
+    assert_eq!(mock.issued(), 2, "project B's prompt was not sent");
+
+    assert_exit(&run(&b, &["approvals", "approve", "1"]), 0);
+    let listed_in_a = run(&a, &["approvals", "list"]);
+    assert!(
+        String::from_utf8_lossy(&listed_in_a.stdout).contains("Held for approval (1)"),
+        "{}",
+        String::from_utf8_lossy(&listed_in_a.stdout)
+    );
+    assert_exit(&run(&b, &["approvals", "resume"]), 0);
+    assert_eq!(
+        std::fs::read_to_string(b.join("held.txt")).unwrap(),
+        "approved"
+    );
+    assert!(!a.join("held.txt").exists(), "B's approval ran A's call");
+
+    // A's call is still undecided: resuming A holds it again.
+    assert_exit(&run(&a, &["approvals", "resume"]), 20);
+    assert!(!a.join("held.txt").exists());
+    // B's kept session went with its last held call; A's is still kept.
+    let kept: Vec<String> = std::fs::read_dir(home.join(".zavora/held-sessions"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".db"))
+        .collect();
+    assert_eq!(kept.len(), 1, "{kept:?}");
 }
 
 /// A new prompt to a session whose calls wait for a decision is not sent: the
@@ -1095,11 +1267,65 @@ fn an_approved_held_edit_of_a_changed_file_fails_the_resume() {
         ),
         "{document}"
     );
+    // D16-a: the hint fits a file that changed, not a tool misconfiguration.
+    assert!(
+        document["error"]["hint"]
+            .as_str()
+            .is_some_and(|hint| hint.contains("read again") && !hint.contains("RUST_LOG")),
+        "{document}"
+    );
     assert_eq!(
         std::fs::read_to_string(home.path().join("notes.txt")).unwrap(),
         "alpha\nbeta\ndelta\n",
         "a changed file was edited"
     );
+}
+
+/// D16-a (2.2.0 release candidate 4): an approved edit whose file was replaced
+/// by a link out of the workspace is refused, and the resume fails with exit
+/// 12 as for any approved call that did not complete. The refusal consumes
+/// the approval, so the same call made later is held again.
+#[cfg(unix)]
+#[test]
+fn an_approved_held_edit_through_a_link_out_fails_the_resume() {
+    let home = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let mock = MockAnthropic::start();
+    let notes = home.path().join("notes.txt");
+    std::fs::write(&notes, "alpha\nbeta\n").unwrap();
+    std::fs::write(outside.path().join("notes.txt"), "alpha\nbeta\n").unwrap();
+
+    assert_exit(
+        &zavora_mocked(home.path(), &mock.url, &["ask", "edit the notes"]),
+        20,
+    );
+    std::fs::remove_file(&notes).unwrap();
+    std::os::unix::fs::symlink(outside.path().join("notes.txt"), &notes).unwrap();
+    assert_exit(
+        &zavora_mocked(home.path(), &mock.url, &["approvals", "approve", "1"]),
+        0,
+    );
+    let resumed = zavora_mocked(home.path(), &mock.url, &["approvals", "resume"]);
+    assert_exit(&resumed, 12);
+    assert!(
+        stderr_of(&resumed).contains("did not complete"),
+        "{}",
+        stderr_of(&resumed)
+    );
+    assert_eq!(
+        std::fs::read_to_string(outside.path().join("notes.txt")).unwrap(),
+        "alpha\nbeta\n",
+        "a file outside the workspace was edited"
+    );
+
+    // The approval was consumed: the same edit, asked for again, is held.
+    std::fs::remove_file(&notes).unwrap();
+    std::fs::write(&notes, "alpha\nbeta\n").unwrap();
+    assert_exit(
+        &zavora_mocked(home.path(), &mock.url, &["ask", "edit the notes"]),
+        20,
+    );
+    assert_eq!(std::fs::read_to_string(&notes).unwrap(), "alpha\nbeta\n");
 }
 
 /// D16: a background agent's approved edit runs when its worker resumes in a
@@ -1670,11 +1896,30 @@ fn the_server_holds_calls_and_resumes_them_after_a_decision() {
         "the resumed run did not continue the stored history: {last}"
     );
 
-    // Finished sessions and sessions the server never ran are not resumed.
+    // Finished sessions and sessions the server never ran are not resumed, and
+    // the answer names no file on the server (2.2.0 release candidate 4).
     for session in ["approve", "never-ran"] {
         let (status, body) = server.authed("POST", &format!("/v1/sessions/{session}/resume"), None);
         assert_eq!(status, 404, "{session}: {body}");
+        let text = body.to_string();
+        assert!(
+            !text.contains("held-sessions")
+                && !text.contains(".db")
+                && !text.contains(&*home.path().to_string_lossy()),
+            "{text}"
+        );
     }
+    // Once no session holds calls, the file that kept them is gone.
+    let kept: Vec<_> = std::fs::read_dir(home.path().join(".zavora/held-sessions"))
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.contains(".db"))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(kept.is_empty(), "{kept:?}");
 }
 
 /// D4 and D16 on the server (2.2.0 release candidate): without a token the

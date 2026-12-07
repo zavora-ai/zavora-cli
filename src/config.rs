@@ -108,6 +108,10 @@ pub struct RuntimeConfig {
     pub compact_overlap: u32,
     pub compaction_threshold: f64,
     pub compaction_target: f64,
+    /// The project the session belongs to: the canonical root of the working
+    /// directory (its git root, or the directory itself). Held calls, the
+    /// sessions that hold them and what they read are kept per project.
+    pub project_root: std::path::PathBuf,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -1834,6 +1838,9 @@ pub fn resolve_runtime_config_with_agents(
         compact_overlap: 2,
         compaction_threshold: profile.compaction_threshold.unwrap_or(0.75),
         compaction_target: profile.compaction_target.unwrap_or(0.10),
+        project_root: crate::governance::trust::project_root(
+            &std::env::current_dir().unwrap_or_default(),
+        ),
     })
 }
 

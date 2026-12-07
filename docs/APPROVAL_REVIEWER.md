@@ -82,7 +82,7 @@ first answer stands.
 | Edit of `.git/`, `AGENTS.md`, `CLAUDE.md`, `.envrc` and the other protected paths | Refuses if it matches | Asks | Never | — | Never | Always |
 | Command in the OS sandbox | Refuses if it matches | Runs, unless hosts or the network are allowed | May allow | Runs it unasked | May answer when it asks | Decide the rest |
 | Command on the host (`--no-sandbox`) | Refuses if it matches | Asks | May allow | — | May answer | Decide the rest |
-| A command that deletes recursively (`rm -r`, `find -delete`, `git clean`), discards or force-pushes history (`git reset --hard`, `git push --force`), uses `sudo`, or publishes (`npm`/`cargo publish`, `docker push`) | Refuses if it matches | Asks | May allow | — | Never | Always |
+| A command that deletes recursively (`rm -r`, `find -delete`, `git clean`), discards or force-pushes history (`git reset --hard`, `git push --force`), uses `sudo`, or publishes (`npm`/`cargo publish`, `docker push`), or whose program or `rm` operands the shell spells (`$x`, a glob) | Refuses if it matches | Asks | May allow | — | Never | Always |
 | Retry on the host (`unsandboxed: true`) | Refuses if it matches | Asks | Never | — | Never | Always, on its own card |
 | Zavora tool or MCP tool with effects | Refuses if it matches | Asks | May allow | — | May answer | Decide the rest |
 | A call an `always_ask` rule or `--require-confirm-tool` names | Refuses if it matches | — | Never | — | Never | Always (or `--always-approve`) |
@@ -134,12 +134,35 @@ that the call is passed to you.
 - An edit of a protected path, Zavora's or the harness's.
 - A shell command its instruction says never to approve, found by its words
   in every command of a list, pipeline or substitution: a recursive delete
-  (`rm -r`, `rm -rf`, `find ... -delete`, `find ... -exec rm`, `git clean`, also inside `sh -c '...'`), `git reset --hard`, a
-  force push or remote delete (`git push --force`, `-f`, `+ref`, `--delete`),
-  `sudo`, `doas` or `su`, and publishing (`npm`, `pnpm`, `yarn`, `cargo` or
-  `gem publish`, `docker` or `podman push`, `twine upload`). The match is
-  lexical: a command that hides its program (`$CMD`, `eval`, a script) is left
-  to the model.
+  (`rm -r`, `rm -rf`, `find ... -delete`, `find ... -exec rm`, `git clean`,
+  `git rm -rf`), `git reset --hard`, a force push or remote delete
+  (`git push --force`, `-f`, `+ref`, `:ref`, `--delete`, `--prune`,
+  `--mirror`), `sudo`, `doas` or `su`, and publishing (`npm`, `pnpm`, `yarn`,
+  `bun`, `cargo`, `gem`, `uv` or `poetry publish`, `docker` or `podman push`,
+  `twine upload`).
+  - **Anywhere, however spelled.** Each counts wherever it appears in the
+    command, spelled `/bin/rm`, `\git` or `'s'udo`, and behind `env -u HOME`,
+    `sh -o errexit -c '...'`, `bash -c "..."`, `xargs -I X` or `find -exec`. A
+    line ending in a backslash is read joined to the next, as the shell joins
+    it, and as written.
+  - **Programs the shell spells.** A program, `git` subcommand or `rm` operand
+    written as an expansion or a glob (`$x`, `$'rm'`, `$(...)`, backquotes,
+    `${IFS}`, `/bin/r?`, `-[r]f`) goes to you, as does an `rm` that `xargs`
+    feeds (`find ... | xargs rm`). Write `rm -- *.o` or `rm build/*.o` to keep
+    a glob reviewable.
+  - **Mentions.** What `echo`, `printf`, `grep` and `which` are given, and the
+    text of `git commit` and `git tag`, does not count while nothing in the
+    command could run it: no pipe from it, no substitution around it, no shell,
+    interpreter, `make` or script path elsewhere in the command, and no
+    redirect into anything but a `.txt`, `.md`, `.log` or `.csv` file.
+    `echo 'use rm -rf with care' > notes.txt` and
+    `git commit -m 'explain rm -r'` reach the reviewer;
+    `echo rm -rf build | sh` and `echo x; rm -rf y` do not. `git rm -r` is
+    git's own delete, which git refuses for changes it has not recorded, so it
+    reaches the reviewer unless forced (`-f`) without `--cached`.
+
+  The match is lexical: what a script or an interpreter's own code does
+  (`python3 -c 'shutil.rmtree(...)'`, `rsync --delete`) is left to the model.
 - A retry on the host, `exit_plan_mode`, memory writes and payments.
 - A call `--approve-tool` or `--always-approve` already answers.
 - A specialist's or subagent's call, and a team member's (teams keep the team

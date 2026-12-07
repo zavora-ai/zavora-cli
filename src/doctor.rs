@@ -22,6 +22,11 @@ pub async fn mode_line(cfg: &RuntimeConfig) -> String {
         format!("recorded for session '{}'", cfg.session_id)
     } else if cfg.mode.is_some() {
         "the starting mode of new sessions".to_string()
+    } else if !cfg.deprecated_settings.iter().any(|setting| {
+        setting.contains("tool_confirmation_mode") || setting.contains("tool-confirmation-mode")
+    }) && cfg.tool_confirmation_mode == crate::cli::ToolConfirmationMode::McpOnly
+    {
+        "the default starting mode of new sessions".to_string()
     } else {
         format!(
             "the starting mode of new sessions, from tool_confirmation_mode = \"{}\" \
