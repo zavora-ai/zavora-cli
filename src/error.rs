@@ -7,6 +7,8 @@ pub enum ErrorCategory {
     Tooling,
     Input,
     Internal,
+    /// The run stopped with calls held for approval (governed core).
+    Held,
 }
 
 impl ErrorCategory {
@@ -17,6 +19,7 @@ impl ErrorCategory {
             ErrorCategory::Tooling => "TOOLING",
             ErrorCategory::Input => "INPUT",
             ErrorCategory::Internal => "INTERNAL",
+            ErrorCategory::Held => "HELD",
         }
     }
 
@@ -35,6 +38,9 @@ impl ErrorCategory {
             ErrorCategory::Internal => {
                 "Retry with RUST_LOG=debug. If it persists, capture logs and open an issue."
             }
+            ErrorCategory::Held => {
+                "Run zavora-cli approvals list, approve or deny each call, then zavora-cli approvals resume."
+            }
         }
     }
 
@@ -45,12 +51,17 @@ impl ErrorCategory {
             ErrorCategory::Tooling => 12,
             ErrorCategory::Input => 42,
             ErrorCategory::Internal => 70,
+            ErrorCategory::Held => 20,
         }
     }
 }
 
 pub fn categorize_error(err: &anyhow::Error) -> ErrorCategory {
     let msg = format!("{err:#}").to_ascii_lowercase();
+
+    if msg.starts_with("held for approval") {
+        return ErrorCategory::Held;
+    }
 
     if msg.contains("api_key")
         || msg.contains("no provider could be auto-detected")

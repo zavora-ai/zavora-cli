@@ -206,4 +206,5 @@ always_deny = ["bash:rm -rf*"]
 | `T` trusts a tool for the session | `T` remembers the call's rule (program and subcommand, folder, or tool) for the session; `A` remembers it in `~/.zavora/rules/` |
 | `/allow` and `/deny` keep session rules in memory | They write session-scoped standing rules; `/permissions` lists and revokes them |
 | `tool_confirmation_mode = "always"` behaves as `mcp-only` | It asks before every call, reads included |
+| A headless `ask` refuses a call that needs approval and carries on | It holds the call, exits with code 20 and lists it; `zavora-cli approvals approve N` and `approvals resume` continue the run. Scripts that treat any non-zero exit as failure should handle 20 |
 

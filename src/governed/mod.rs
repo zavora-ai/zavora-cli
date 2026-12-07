@@ -34,6 +34,7 @@ use crate::governance::rules::{
 use crate::hooks::{HookConfig, HookPoint};
 use crate::tool_policy::{any_pattern_matches, matches_wildcard};
 
+pub mod held;
 pub mod prompter;
 pub mod rules;
 pub mod sandbox;
@@ -577,6 +578,10 @@ fn assemble(
         .tool_timeout(parts.tool_timeout)
         .team_delegates(parts.delegates.clone())
         .add_operator_policy(Arc::new(sandbox::ProtectedPaths::new(&root)))
+        // Held calls and decisions outlive the process (`zavora-cli approvals`).
+        .approval_store(held::store().unwrap_or_else(|| {
+            Arc::new(adk_rust::InMemoryApprovalStore::new()) as Arc<dyn adk_rust::ApprovalStore>
+        }))
         .customize_llm(|builder| {
             builder.tool_execution_strategy(adk_rust::ToolExecutionStrategy::Auto)
         });
@@ -743,7 +748,13 @@ impl Agent for GovernedWorker {
 
     fn configure_run(&self, agent_name: &str, config: &mut adk_rust::RunConfig) {
         self.inner.configure_run(agent_name, config);
-        config.tool_confirmation_handler = Some(self.handler.clone());
+        // A run with nobody to ask holds what needs approval: with no handler
+        // the governed path records the call as pending and the run stops.
+        config.tool_confirmation_handler = if held::holding() {
+            None
+        } else {
+            Some(self.handler.clone())
+        };
     }
 
     async fn close(&self) {

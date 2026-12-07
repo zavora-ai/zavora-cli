@@ -505,6 +505,23 @@ pub enum PluginCommands {
     },
 }
 
+/// `zavora-cli approvals`: the calls a headless run held, for this session.
+#[derive(Debug, Clone, Subcommand)]
+pub enum ApprovalCommands {
+    /// List the held calls of the session (`--session-id` picks another)
+    List,
+    /// Approve held call N (a number from `list`, or its fingerprint)
+    Approve { call: String },
+    /// Deny held call N, with an optional reason the model sees
+    Deny {
+        call: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Continue the session: decided calls run or are refused, then the model goes on
+    Resume,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum TrustCommands {
     #[command(about = "Show whether this folder is trusted and what it would activate")]
@@ -948,6 +965,13 @@ pub enum Commands {
         #[command(subcommand)]
         command: PluginCommands,
     },
+    #[command(
+        about = "List, approve, deny and resume calls a headless run held for approval (governed core)"
+    )]
+    Approvals {
+        #[command(subcommand)]
+        command: ApprovalCommands,
+    },
     /// Runs an agent hook for the governed core, keeping Zavora's hook contract
     /// (internal; started by the harness, never by a person).
     #[command(name = "hook-shim", hide = true)]
@@ -1030,6 +1054,12 @@ pub fn command_label(command: &Commands) -> String {
         Commands::Doctor => "doctor".to_string(),
         Commands::Migrate => "migrate".to_string(),
         Commands::HookShim { .. } => "hook-shim".to_string(),
+        Commands::Approvals { command } => match command {
+            ApprovalCommands::List => "approvals.list".to_string(),
+            ApprovalCommands::Approve { .. } => "approvals.approve".to_string(),
+            ApprovalCommands::Deny { .. } => "approvals.deny".to_string(),
+            ApprovalCommands::Resume => "approvals.resume".to_string(),
+        },
         Commands::Trust { command } => match command {
             TrustCommands::Show { .. } => "trust.show".to_string(),
             TrustCommands::Grant { .. } => "trust.grant".to_string(),

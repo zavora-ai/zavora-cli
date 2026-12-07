@@ -368,3 +368,160 @@ fn an_explicit_config_path_is_used_whole() {
     assert!(stdout.contains("project-planner"), "{stdout}");
     assert!(!stderr.contains("can only tighten safety"), "{stderr}");
 }
+
+/// A local stand-in for the Anthropic Messages API: the first request is
+/// answered with a `write_file` call, any request carrying a tool result with
+/// "done". No request leaves the machine.
+#[cfg(feature = "governed-core")]
+fn mock_anthropic() -> (String, std::thread::JoinHandle<()>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("mock binds");
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let handle = std::thread::spawn(move || {
+        for stream in listener.incoming().take(8) {
+            let Ok(mut stream) = stream else { return };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut length = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; length];
+            let _ = reader.read_exact(&mut body);
+            let body = String::from_utf8_lossy(&body);
+            let event =
+                |name: &str, data: serde_json::Value| format!("event: {name}\ndata: {data}\n\n");
+            let mut sse = event(
+                "message_start",
+                serde_json::json!({ "type": "message_start", "message": { "id": "msg", "type": "message", "role": "assistant", "model": "mock", "content": [], "stop_reason": null, "stop_sequence": null, "usage": { "input_tokens": 1, "output_tokens": 1 } } }),
+            );
+            if body.contains("tool_result") {
+                sse += &event(
+                    "content_block_start",
+                    serde_json::json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "text", "text": "" } }),
+                );
+                sse += &event(
+                    "content_block_delta",
+                    serde_json::json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": "done" } }),
+                );
+                sse += &event(
+                    "content_block_stop",
+                    serde_json::json!({ "type": "content_block_stop", "index": 0 }),
+                );
+                sse += &event(
+                    "message_delta",
+                    serde_json::json!({ "type": "message_delta", "delta": { "stop_reason": "end_turn", "stop_sequence": null }, "usage": { "output_tokens": 1 } }),
+                );
+            } else {
+                sse += &event(
+                    "content_block_start",
+                    serde_json::json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "tool_use", "id": "toolu_held", "name": "write_file", "input": {} } }),
+                );
+                sse += &event(
+                    "content_block_delta",
+                    serde_json::json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "input_json_delta", "partial_json": "{\"path\":\"held.txt\",\"content\":\"approved\"}" } }),
+                );
+                sse += &event(
+                    "content_block_stop",
+                    serde_json::json!({ "type": "content_block_stop", "index": 0 }),
+                );
+                sse += &event(
+                    "message_delta",
+                    serde_json::json!({ "type": "message_delta", "delta": { "stop_reason": "tool_use", "stop_sequence": null }, "usage": { "output_tokens": 1 } }),
+                );
+            }
+            sse += &event(
+                "message_stop",
+                serde_json::json!({ "type": "message_stop" }),
+            );
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                sse.len()
+            );
+        }
+    });
+    (url, handle)
+}
+
+#[cfg(feature = "governed-core")]
+fn zavora_mocked(home: &std::path::Path, url: &str, args: &[&str]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_zavora-cli"));
+    command
+        .args([
+            "--provider",
+            "anthropic",
+            "--model",
+            "claude-sonnet-5-5",
+            "--mode",
+            "ask",
+        ])
+        .args(args)
+        .current_dir(home)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home)
+        .env("ANTHROPIC_API_KEY", "mock-not-a-key")
+        .env("ANTHROPIC_BASE_URL", url)
+        .env("ANTHROPIC_ALLOW_INSECURE_HTTP", "1")
+        .stdin(Stdio::null());
+    command.output().expect("binary runs")
+}
+
+/// A headless run holds the edit it needs approval for and exits with 20; a
+/// second process approves it; a third resumes and the edit runs.
+#[cfg(feature = "governed-core")]
+#[test]
+fn a_held_call_is_approved_from_another_process_and_resumed() {
+    let home = tempfile::tempdir().unwrap();
+    let (url, server) = mock_anthropic();
+
+    let held = zavora_mocked(
+        home.path(),
+        &url,
+        &["--output-format", "json", "ask", "write the file"],
+    );
+    let stdout = String::from_utf8_lossy(&held.stdout);
+    assert_eq!(
+        held.status.code(),
+        Some(20),
+        "stdout: {stdout}\nstderr: {}",
+        stderr_of(&held)
+    );
+    let document: serde_json::Value = serde_json::from_str(stdout.lines().next().unwrap_or("{}"))
+        .unwrap_or_else(|error| panic!("{error}: {stdout}"));
+    assert_eq!(document["success"], false, "{document}");
+    assert_eq!(
+        document["pending_approvals"][0]["tool"], "write_file",
+        "{document}"
+    );
+    assert!(!home.path().join("held.txt").exists(), "a held call ran");
+
+    let listed = zavora_mocked(home.path(), &url, &["approvals", "list"]);
+    assert!(
+        String::from_utf8_lossy(&listed.stdout).contains("write_file"),
+        "{}",
+        stderr_of(&listed)
+    );
+    let approved = zavora_mocked(home.path(), &url, &["approvals", "approve", "1"]);
+    assert_eq!(approved.status.code(), Some(0), "{}", stderr_of(&approved));
+
+    let resumed = zavora_mocked(home.path(), &url, &["approvals", "resume"]);
+    assert_eq!(
+        resumed.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&resumed.stdout),
+        stderr_of(&resumed)
+    );
+    assert_eq!(
+        std::fs::read_to_string(home.path().join("held.txt")).unwrap_or_default(),
+        "approved"
+    );
+    drop(server);
+}

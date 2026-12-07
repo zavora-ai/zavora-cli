@@ -111,6 +111,91 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+async fn run_approvals(
+    command: zavora_cli::cli::ApprovalCommands,
+    cfg: &RuntimeConfig,
+    telemetry: &TelemetrySink,
+    headless_options: &HeadlessOptions,
+) -> Result<()> {
+    #[cfg(feature = "governed-core")]
+    {
+        use zavora_cli::cli::ApprovalCommands;
+        use zavora_cli::governed::held;
+        match command {
+            ApprovalCommands::List => {
+                let pending = held::pending(cfg).await?;
+                if headless_options.output_format == OutputFormat::Text {
+                    if pending.is_empty() {
+                        println!(
+                            "No calls are held for approval in session '{}'.",
+                            cfg.session_id
+                        );
+                    } else {
+                        println!("{}", held::pending_text(&pending));
+                    }
+                } else {
+                    println!(
+                        "{}",
+                        json!({ "session_id": cfg.session_id, "pending_approvals": held::pending_json(&pending) })
+                    );
+                }
+                Ok(())
+            }
+            ApprovalCommands::Approve { call } => {
+                println!("{}", held::decide(cfg, &call, true, None).await?);
+                Ok(())
+            }
+            ApprovalCommands::Deny { call, reason } => {
+                println!(
+                    "{}",
+                    held::decide(cfg, &call, false, reason.as_deref()).await?
+                );
+                Ok(())
+            }
+            ApprovalCommands::Resume => {
+                let (model, provider, model_name) = resolve_model(cfg)?;
+                let runtime_tools = resolve_runtime_tools(cfg).await;
+                approve_runtime_tools(&runtime_tools, headless_options.always_approve);
+                let confirmation = resolve_tool_confirmation_settings(cfg, &runtime_tools);
+                let agent = build_single_agent_with_tools(
+                    model,
+                    runtime_tools.tools(),
+                    confirmation.policy,
+                    Duration::from_secs(cfg.tool_timeout_secs),
+                    Some(cfg),
+                )?;
+                let runner =
+                    build_runner_with_run_config(agent, cfg, Some(confirmation.run_config)).await?;
+                // An empty prompt continues the session without a new message.
+                run_headless(
+                    &runner,
+                    cfg,
+                    "",
+                    &zavora_cli::retrieval::DisabledRetrievalService,
+                    telemetry,
+                    &RunMetadata {
+                        command: "approvals.resume".to_string(),
+                        session_id: cfg.session_id.clone(),
+                        provider: format!("{provider:?}").to_ascii_lowercase(),
+                        model: model_name,
+                    },
+                    headless_options.output_format,
+                )
+                .await?;
+                Ok(())
+            }
+        }
+    }
+    #[cfg(not(feature = "governed-core"))]
+    {
+        let _ = (command, cfg, telemetry, headless_options);
+        anyhow::bail!(
+            "held calls need the governed core (a build with --features governed-core); this \
+             build refuses calls that need approval in headless runs"
+        )
+    }
+}
+
 async fn run_hook_shim(point: &str, command: &str) -> Result<()> {
     #[cfg(feature = "governed-core")]
     {
@@ -280,10 +365,21 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
                 command: TeamCommands::Run { .. }
             })
             | Some(Commands::Ralph { .. })
+            | Some(Commands::Approvals { .. })
     );
     zavora_cli::tools::confirming::set_headless_mode(
         automation_command || serves_remote_callers(cli.command.as_ref()),
     );
+    // `ask` and `approvals resume` hold calls that need approval instead of
+    // refusing them (governed core).
+    #[cfg(feature = "governed-core")]
+    if matches!(
+        cli.command,
+        Some(Commands::Ask { .. }) | Some(Commands::Approvals { .. })
+    ) {
+        zavora_cli::governed::held::init().await?;
+        zavora_cli::governed::held::hold_calls(true);
+    }
     let started_at = Instant::now();
     telemetry.emit(
         "command.started",
@@ -1209,6 +1305,9 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
         },
         // Handled before anything else runs.
         Commands::HookShim { point, command } => run_hook_shim(&point, &command).await,
+        Commands::Approvals { command } => {
+            run_approvals(command, &cfg, &telemetry, &headless_options).await
+        }
         // Handled before any project configuration loads.
         Commands::Trust { command } => {
             zavora_cli::governance::trust::run_trust_command(&command, project_config.as_deref())

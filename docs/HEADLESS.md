@@ -169,6 +169,42 @@ appears in `stream-json` as a `system` event (`mode is now ask`). `bash` runs
 with a minimal environment, so provider keys in the caller's environment are not
 visible to commands the model runs.
 
+
+### Held calls
+
+With the governed core, `ask` does not refuse a call that needs approval: it
+holds it. The run stops after the model's turn, the output lists the held calls,
+and the command exits with code `20`. Nothing waits on a terminal.
+
+| Output | Held calls appear as |
+|---|---|
+| `text` | The answer, then `Held for approval (N):` with one numbered line per call |
+| `json` | `"success": false` and `"pending_approvals": [{"number", "tool", "args", "fingerprint", "requested_at"}]` in the result document |
+| `stream-json` | The same `pending_approvals` list in the `result` event |
+
+Then, from any process with the same `HOME`, profile and session:
+
+```bash
+zavora-cli approvals list
+zavora-cli approvals approve 1
+zavora-cli approvals deny 2 --reason "use the staging database"
+zavora-cli approvals resume
+```
+
+`resume` continues the session without a new message: approved calls run,
+denied ones return the reason to the model, and the model carries on. It exits
+with `20` again if the model's next calls are held. Held calls and decisions are
+kept in `~/.zavora/approvals.db`, keyed by app, user and session. A decision binds
+to the call's fingerprint — the agent, the tool, its publisher and the exact
+arguments — so approving one command never approves another.
+
+`--always-approve` still answers every call (a retry outside the sandbox
+excepted, see [`SANDBOX.md`](SANDBOX.md)), and `--approve-tool PATTERN` answers
+the calls the mode holds, so a run with either holds less. A call held by an
+`always_ask` rule is held even with `--approve-tool`, for an explicit decision.
+Other automation commands (`workflow`, `agents run`, `teams run`, `ralph`) still
+refuse calls that need approval.
+
 ## Logging
 
 `RUST_LOG` (or `--log-filter`) sets the log filter, for example

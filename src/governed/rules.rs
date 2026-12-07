@@ -205,6 +205,20 @@ pub fn config_rules(cfg: &RuntimeConfig) -> Vec<StandingRule> {
     };
     let owner = SubjectRef::human(CONFIG_OWNER);
     let mut rules = Vec::new();
+    // `--approve-tool` and profile `approve_tool` answer the mode for the run,
+    // so a run that holds calls does not hold the ones they name.
+    for (index, pattern) in cfg.approve_tool.iter().enumerate() {
+        match rules_for_pattern(
+            pattern,
+            &StandingDecision::Allow,
+            &scope,
+            &SubjectRef::human("approve_tool"),
+            &format!("{CONFIG_RULE_PREFIX}approve-{index}-"),
+        ) {
+            Ok(mut translated) => rules.append(&mut translated),
+            Err(error) => tracing::warn!(%error, "approve_tool pattern skipped"),
+        }
+    }
     for (index, pattern) in cfg.permission_rules.always_allow.iter().enumerate() {
         match rules_for_pattern(
             &pattern.0,
