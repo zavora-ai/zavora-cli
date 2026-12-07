@@ -133,7 +133,10 @@ The content after `tool:` is the `command` for `bash` and the `path` for
 `read_file`, `write_file` and `edit_file`. No other tool has content to match:
 name the tool alone to cover all of its calls. A patch names its files in its
 body, so a rule on writes or edits also covers `apply_patch`: a tool-level rule
-the same way, and a path rule for every patch.
+the same way, and a path rule for every patch. Protected paths are judged on
+the files the patch parser reads from the patch, as `apply_patch` itself reads
+them, and a patch it cannot read is refused
+([`SANDBOX.md`](SANDBOX.md)).
 
 Zavora's tool names from 2.1 still work in every pattern, with one note per
 process, and stop working in 3.0:

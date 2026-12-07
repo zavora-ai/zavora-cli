@@ -692,6 +692,8 @@ fn assemble(
         .tool_timeout(parts.tool_timeout)
         .team_delegates(parts.delegates.clone())
         .add_operator_policy(Arc::new(sandbox::ProtectedPaths::new(&root)))
+        // A held call's decision answers it in every mode.
+        .add_operator_policy(Arc::new(held::DecidedCalls::new(&project)))
         // Held calls and decisions outlive the process (`zavora-cli approvals`).
         .approval_store(held::store_for(&project, &directory).unwrap_or_else(|| {
             Arc::new(adk_rust::InMemoryApprovalStore::new()) as Arc<dyn adk_rust::ApprovalStore>

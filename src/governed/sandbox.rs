@@ -330,9 +330,21 @@ impl ProtectedPaths {
     ///
     /// Names compare without case, because `.Agents` is `.agents` on a
     /// case-insensitive volume, and a path is also judged by where its
-    /// symlinks lead.
+    /// symlinks lead. A path starting `~/` is judged both as the file tools
+    /// resolve it, inside the workspace (they do not expand `~`), and as the
+    /// home directory's: `~/../.mcp.json` is the workspace's `.mcp.json` to a
+    /// file tool.
     pub fn decide_path(&self, path: &str) -> PolicyDecision {
-        let lexical = normalize(&absolute(&self.root, path));
+        let as_written = self.decide_target(path, normalize(&self.root.join(path)));
+        if path.starts_with("~/") {
+            return as_written
+                .stricter(self.decide_target(path, normalize(&absolute(&self.root, path))));
+        }
+        as_written
+    }
+
+    /// The decision for an edit of `path`, which names `lexical`.
+    fn decide_target(&self, path: &str, lexical: PathBuf) -> PolicyDecision {
         let targets = [fold(&resolve(&lexical)), fold(&lexical)];
         let roots = [fold(&resolve(&self.root)), fold(&self.root)];
         let under = |bases: &[PathBuf], name: &Path| {
@@ -425,7 +437,13 @@ fn resolve(path: &Path) -> PathBuf {
     }
 }
 
-/// The paths an edit call writes.
+/// The paths an edit call writes, read from its arguments as the tool reads
+/// them: `path` for `write_file` and `edit_file`, and for `apply_patch` every
+/// path adk-devtools' patch parser, the one the tool runs, reads from the
+/// patch, a move's source and destination included. A header indented by any
+/// whitespace is a header to that parser, so it is one here. Empty for a patch
+/// that does not parse, which the tool refuses and [`ProtectedPaths`] refuses
+/// first ([`unreadable_patch`]).
 pub fn edit_paths(tool: &str, args: &Value) -> Vec<String> {
     match tool {
         "write_file" | "edit_file" => args
@@ -437,30 +455,52 @@ pub fn edit_paths(tool: &str, args: &Value) -> Vec<String> {
         "apply_patch" => args
             .get("patch")
             .and_then(Value::as_str)
-            .map(|patch| {
-                patch
-                    .lines()
-                    .filter_map(|line| {
-                        [
-                            "*** Add File: ",
-                            "*** Update File: ",
-                            "*** Delete File: ",
-                            "*** Move to: ",
-                        ]
-                        .iter()
-                        .find_map(|marker| line.strip_prefix(marker))
-                    })
-                    .map(|path| path.trim().to_string())
-                    .collect()
-            })
+            .and_then(|patch| adk_devtools::patch::parse_patch(patch).ok())
+            .map(|patch| patch.paths().into_iter().map(str::to_string).collect())
             .unwrap_or_default(),
         _ => Vec::new(),
+    }
+}
+
+/// Why the files an `apply_patch` call changes cannot be read from it: it has
+/// no patch, or adk-devtools' parser refuses the patch. `None` for a readable
+/// patch and for every other tool.
+pub fn unreadable_patch(tool: &str, args: &Value) -> Option<String> {
+    if tool != "apply_patch" {
+        return None;
+    }
+    match args.get("patch").and_then(Value::as_str) {
+        Some(patch) => adk_devtools::patch::parse_patch(patch)
+            .err()
+            .map(|error| error.0),
+        None => Some("the call has no patch".to_string()),
+    }
+}
+
+/// Where `path`, as a file tool's argument, lands from `directory`: the
+/// lexical path, and where its symlinks lead when that differs.
+pub fn acted_on(directory: &Path, path: &str) -> String {
+    let lexical = normalize(&directory.join(path));
+    let real = resolve(&lexical);
+    if real == lexical {
+        lexical.display().to_string()
+    } else {
+        format!("{} (a link to {})", lexical.display(), real.display())
     }
 }
 
 #[adk_rust::async_trait]
 impl adk_rust::ToolPolicy for ProtectedPaths {
     async fn evaluate(&self, request: &ToolPolicyRequest) -> PolicyDecision {
+        // The tool parses the patch with the same parser and refuses what it
+        // cannot parse, so nothing is lost by refusing it here, and no path of
+        // it goes unjudged.
+        if let Some(error) = unreadable_patch(&request.tool_name, &request.args) {
+            return PolicyDecision::deny(format!(
+                "the patch does not parse ({error}), so the files it changes cannot be read; \
+                 nothing was applied. Correct the patch and call apply_patch again"
+            ));
+        }
         edit_paths(&request.tool_name, &request.args)
             .iter()
             .map(|path| self.decide_path(path))

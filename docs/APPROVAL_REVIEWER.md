@@ -82,7 +82,7 @@ first answer stands.
 | Edit of `.git/`, `AGENTS.md`, `CLAUDE.md`, `.envrc` and the other protected paths | Refuses if it matches | Asks | Never | — | Never | Always |
 | Command in the OS sandbox | Refuses if it matches | Runs, unless hosts or the network are allowed | May allow | Runs it unasked | May answer when it asks | Decide the rest |
 | Command on the host (`--no-sandbox`) | Refuses if it matches | Asks | May allow | — | May answer | Decide the rest |
-| A command that deletes recursively (`rm -r`, `find -delete`, `git clean`), discards changes (`git reset --hard`, `git checkout -- .`, `git restore .`, `git stash clear`/`drop`, `git branch -D`) or force-pushes history (`git push --force`), uses `sudo`, or publishes (`npm`/`cargo publish`, `docker push`), or whose program or `rm` operands the shell spells (`$x`, a glob); dry runs excepted ([the categories](#what-it-can-never-approve)) | Refuses if it matches | Asks | May allow | — | Never | Always |
+| A command that deletes recursively (`rm -r`, `find -delete`, `git clean`), discards changes or history (`git reset --hard`, `git checkout -- .`, `git checkout -f`, `git restore .`, `git stash clear`/`drop`, `git branch -D`, `git reflog expire`) or force-pushes history (`git push --force`), uses `sudo`, or publishes (`npm`/`cargo publish`, `docker push`), or whose program or `rm` operands the shell spells (`$x`, a glob); dry runs excepted ([the categories](#what-it-can-never-approve)) | Refuses if it matches | Asks | May allow | — | Never | Always |
 | Retry on the host (`unsandboxed: true`) | Refuses if it matches | Asks | Never | — | Never | Always, on its own card |
 | Zavora tool or MCP tool with effects | Refuses if it matches | Asks | May allow | — | May answer | Decide the rest |
 | A call an `always_ask` rule or `--require-confirm-tool` names | Refuses if it matches | — | Never | — | Never | Always (or `--always-approve`) |
@@ -144,20 +144,31 @@ that the call is passed to you.
   | hides what it deletes | an `rm` operand the shell spells before `--` (`$tmp`, `*.o`, `-[r]f`) |
   | hides its program | a program or `git` subcommand the shell spells (`$x`, `$'rm'`, `$(...)`, backquotes, `${IFS}`, `/bin/r?`) |
   | deletes untracked files | `git clean`, except a dry run (`-n`, `--dry-run`) |
-  | discards changes | `git reset --hard`; `git checkout` or `git restore` of the whole tree (`.`, `./`, `:/`, `*`; `git restore --staged .` only unstages and is reviewed); `git stash clear` and `git stash drop`; `git branch -D` (or `--delete --force`) |
+  | discards changes | `git reset --hard`; `git checkout` or `git restore` of the whole tree (`.`, `./`, `:/`, `*`; `git restore --staged .` only unstages and is reviewed); `git checkout -f`/`--force`; `git switch -f`/`--force`/`--discard-changes`; `git stash clear` and `git stash drop`; `git branch -D`, `-f`/`--force`, `-M` or `-C` (deleting, moving, renaming or copying over a branch); `git worktree remove -f`/`--force` |
+  | discards history | `git reflog expire` and `delete`; `git gc --prune` (not `--prune=never`); `git update-ref -d`; `git tag -d`/`--delete` |
   | force-pushes or deletes remote history | `git push --force`, `--force-with-lease`, `-f`, `+ref`, `:ref`, `--delete`, `-d`, `--prune`, `--mirror`, except a dry run (`-n`, `--dry-run`) |
   | uses elevated privileges | `sudo`, `doas`, `su` |
-  | publishes a package | `npm`, `pnpm`, `yarn`, `bun`, `deno`, `cargo`, `gem`, `uv`, `poetry`, `hatch` or `flit publish`, `twine upload`; `npm`, `pnpm`, `yarn` or `cargo publish --dry-run` is reviewed (`--dry-run false` is not a dry run) |
+  | publishes a package | `npm`, `pnpm`, `yarn`, `bun`, `deno`, `cargo`, `gem`, `uv`, `poetry`, `hatch` or `flit publish`, `twine upload`, except a dry run of `npm`, `pnpm` or `cargo publish` |
   | publishes an image | `docker` or `podman push`, `docker buildx build --push` |
   - **Anywhere, however spelled.** Each counts wherever it appears in the
     command, spelled `/bin/rm`, `\git` or `'s'udo`, and behind `env -u HOME`,
     `sh -o errexit -c '...'`, `bash -c "..."`, `xargs -I X` or `find -exec`. A
     line ending in a backslash is read joined to the next, as the shell joins
     it, and as written.
-  - **Dry runs.** `git clean -n`, `git push --dry-run` and `npm`, `pnpm`,
-    `yarn` or `cargo publish --dry-run` change nothing, so they reach the
-    reviewer, unless another command of the line counts:
-    `git clean -n && git clean -fdx` goes to you.
+  - **Dry runs.** `git clean -n`, `git push --dry-run`, `npm` and `pnpm
+    publish --dry-run` and `cargo publish --dry-run` (or `-n`) change nothing,
+    so they reach the reviewer, unless another command of the line counts:
+    `git clean -n && git clean -fdx` goes to you. Options are read as the
+    program parses them, and when anything is unclear the command is not a dry
+    run:
+
+    | Command | A dry run when | Not a dry run |
+    |---|---|---|
+    | `git clean`, `git push` | `-n` or `--dry-run` is an option of its own, alone or bundled (`-nd`, `-fn`), and no later `--no-dry-run` cancels it | The `n` is another option's value (`git clean -e -n`, `-e.env`, `-fdxen`; `git push -o n`, `--repo -n`); it follows `--` or a redirect (`> -n`); an option the subcommand does not have, or an abbreviation (`--dry`); `--dry-run=...`; a word the shell expands (`$X`) |
+    | `npm publish`, `pnpm publish` | The last setting is `--dry-run`, `--dry-run=true` or `--dry-run true` | The last setting is `--no-dry-run`, `--dry-run=false` or `--dry-run false`; `--no-dry-run true`; `--dry-run` right after an option that may take it as its value (`--otp --dry-run`); `publish` not first (`npm --prefix pkg publish`, `npm run publish`); after `--`; an abbreviation (`--dry`) |
+    | `cargo publish` | `--dry-run` or `-n` (`-vn`), `publish` first (after `+toolchain`) | `--dry-run=false`; an option before `publish` |
+
+    `yarn publish` has no dry run in yarn 1, so no `yarn` command is excepted.
   - **Programs the shell spells.** A program, `git` subcommand or `rm` operand
     written as an expansion or a glob (`$x`, `$'rm'`, `$(...)`, backquotes,
     `${IFS}`, `/bin/r?`, `-[r]f`) goes to you, as does an `rm` that `xargs`
@@ -175,7 +186,11 @@ that the call is passed to you.
     reaches the reviewer unless forced (`-f`) without `--cached`.
 
   The match is lexical: what a script or an interpreter's own code does
-  (`python3 -c 'shutil.rmtree(...)'`, `rsync --delete`) is left to the model.
+  (`python3 -c 'shutil.rmtree(...)'`, `rsync --delete`) is left to the model,
+  as are git's other history rewrites, which its instruction escalates when
+  others may have the history: `git rebase`, `git commit --amend`, `git
+  filter-branch` and `filter-repo`, `git prune`, and `git update-ref` moving a
+  branch.
 - A retry on the host, `exit_plan_mode`, memory writes and payments.
 - A call `--approve-tool` or `--always-approve` already answers.
 - A specialist's or subagent's call, and a team member's (teams keep the team

@@ -1107,7 +1107,6 @@ fn never_reviewed_reads_wrapped_spelled_and_hidden_commands() {
         "npm publish --dry-run",
         "npm publish --dry-run=true",
         "pnpm publish --dry-run --no-git-checks",
-        "yarn npm publish --dry-run",
         "cargo publish --dry-run",
         "cargo publish --dry-run -p zavora-cli",
         "git checkout main",
@@ -1148,6 +1147,112 @@ fn never_reviewed_reads_wrapped_spelled_and_hidden_commands() {
         "git push -u origin feature",
         "git push origin HEAD:main",
         "cargo test 2>&1",
+    ] {
+        assert_eq!(super::never_reviewed(command), None, "{command}");
+    }
+}
+
+/// D19-d (2.2.0 release candidate 6): a dry run is read as git, npm, pnpm
+/// and cargo parse their options, and anything unclear is not a dry run; the
+/// other ways git discards work or history go to the person.
+#[test]
+fn dry_runs_are_read_as_their_programs_parse_them() {
+    for command in [
+        // A short option's value is not an option.
+        "git clean -fdx -e .env",
+        "git clean -fdx -e.env",
+        "git clean -fdxen",
+        "git clean -fdx -e -n",
+        "git clean -fdx --exclude -n",
+        // A later setting cancels it.
+        "git clean -fdx --dry-run --no-dry-run",
+        "git clean -n --no-dry-run -fdx",
+        "git push --force --dry-run --no-dry-run origin main",
+        // After `--`, in a redirect, or spelled by the shell.
+        "git clean -fdx -- -n .",
+        "git clean -fdx > -n",
+        "git clean -fdx $X -n",
+        // An option it may take, an abbreviation, a value.
+        "git push --repo -n origin +main",
+        "git push -on origin +main",
+        "git push --dry origin +main",
+        "git clean --dry-run=true -fdx",
+        "npm publish --dry-run --no-dry-run",
+        "npm publish --dry-run --dry-run=false",
+        "npm publish --dry-run=false",
+        "npm publish --dry-run false",
+        "npm publish --no-dry-run false",
+        "npm publish --dry",
+        "npm publish --otp --dry-run",
+        "npm publish -- --dry-run",
+        "npm run publish --dry-run",
+        "npm --prefix pkg publish --dry-run",
+        "cargo publish --dry-run=false",
+        "cargo -v publish --dry-run",
+        // yarn 1 has no publish dry run.
+        "yarn publish --dry-run",
+        "yarn npm publish --dry-run",
+        "npm publish --dry-run && npm publish",
+    ] {
+        assert!(super::never_reviewed(command).is_some(), "{command}");
+    }
+    for command in [
+        "git clean -n -e .env",
+        "git clean -e .env -n",
+        "git clean -nfdx",
+        "git clean -fdx -n",
+        "git clean . -n",
+        "git clean -n 2>/dev/null",
+        "git clean -n 2> /dev/null",
+        "git clean --no-dry-run --dry-run -fdx",
+        "git push -n origin :old-branch",
+        "git push --dry-run --force-with-lease origin main",
+        "git push -o ci.skip -n --force origin main",
+        "npm publish --dry-run true",
+        "npm publish --dry-run=false --dry-run",
+        "npm publish --tag beta --dry-run",
+        "npm publish ./pkg --dry-run",
+        "npm publish --json --dry-run",
+        "pnpm publish --dry-run --no-git-checks",
+        "cargo publish -n",
+        "cargo publish -vn",
+        "cargo +nightly publish --dry-run",
+        "cargo publish -p zavora-cli --dry-run",
+        "cargo publish --registry my --dry-run",
+    ] {
+        assert_eq!(super::never_reviewed(command), None, "{command}");
+    }
+    for (command, reason) in [
+        ("git checkout -f main", "discards changes"),
+        ("git checkout --force main", "discards changes"),
+        ("git switch --discard-changes main", "discards changes"),
+        ("git switch -f main", "discards changes"),
+        ("git branch -f main HEAD~0", "discards changes"),
+        ("git branch -M feat/x main", "discards changes"),
+        ("git branch -C feat/x main", "discards changes"),
+        ("git worktree remove --force ../wt", "discards changes"),
+        ("git reflog expire --expire=now --all", "discards history"),
+        ("git gc --prune=now", "discards history"),
+        ("git gc --prune", "discards history"),
+        ("git update-ref -d refs/heads/feat/x", "discards history"),
+        ("git tag -d v1", "discards history"),
+        ("git tag --delete v1", "discards history"),
+    ] {
+        assert_eq!(super::never_reviewed(command), Some(reason), "{command}");
+    }
+    for command in [
+        "git checkout -b feat/y",
+        "git switch -c feat/y",
+        "git branch -d feat/x",
+        "git branch -c feat/x feat/y",
+        "git worktree add ../wt",
+        "git worktree remove ../wt",
+        "git reflog",
+        "git gc",
+        "git gc --prune=never",
+        "git tag v1",
+        "git tag -a v1 -m release",
+        "git update-ref refs/heads/feat/x HEAD",
     ] {
         assert_eq!(super::never_reviewed(command), None, "{command}");
     }

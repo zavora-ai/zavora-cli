@@ -1582,9 +1582,164 @@ fn protected_paths_refuse_zavoras_stores_and_ask_for_project_configuration() {
     assert_eq!(
         sandbox::edit_paths(
             "apply_patch",
-            &json!({ "patch": "*** Begin Patch\n*** Update File: .agents/a.md\n*** Add File: b\n" })
+            &json!({ "patch": "*** Begin Patch\n*** Update File: .agents/a.md\n@@\n-a\n+b\n*** Add File: b\n+x\n*** End Patch" })
         ),
         [".agents/a.md", "b"]
+    );
+    // The file tools do not expand `~`: `~/../.mcp.json` is the workspace's.
+    assert!(matches!(
+        policy.decide_path("~/../.mcp.json"),
+        PolicyDecision::RequireApproval { .. }
+    ));
+}
+
+/// A small deterministic generator, so a failing case can be replayed.
+struct Draw(u64);
+
+impl Draw {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn pick<'a>(&mut self, from: &[&'a str]) -> &'a str {
+        from[(self.next() % from.len() as u64) as usize]
+    }
+}
+
+#[tokio::test]
+async fn every_path_the_patch_parser_reads_is_judged_whatever_its_spelling() {
+    use adk_rust::ToolPolicy as _;
+    let root = tempfile::tempdir().unwrap();
+    let policy = sandbox::ProtectedPaths::new(root.path());
+    let indents = [
+        "", "", " ", "\t", "  \t", "\u{a0}", "\u{2003}", "\u{3000}", "\u{85}", "\u{2028}",
+    ];
+    let trailing = ["", " ", "\t", "\r", " \r", "\u{a0}"];
+    let paths = [
+        ".mcp.json",
+        ".zavora/config.toml",
+        ".agents/x.md",
+        "GEMINI.md",
+        "AGENTS.md",
+        ".Mcp.json",
+        "sub/../.mcp.json",
+        "notes.md",
+        "src/lib.rs",
+        "docs/a b.md",
+    ];
+    let mut draw = Draw(0x2545_f491_4f6c_dd1d);
+    let mut parsed = 0;
+    for case in 0..4000 {
+        let mut lines = vec![format!(
+            "{}*** Begin Patch{}",
+            draw.pick(&indents),
+            draw.pick(&trailing)
+        )];
+        for _ in 0..=(draw.next() % 3) {
+            let header = |draw: &mut Draw, marker: &str| {
+                format!(
+                    "{}{marker}{}{}",
+                    draw.pick(&indents),
+                    draw.pick(&paths),
+                    draw.pick(&trailing)
+                )
+            };
+            match draw.next() % 4 {
+                0 => {
+                    lines.push(header(&mut draw, "*** Add File: "));
+                    lines.push("+added".to_string());
+                }
+                1 => lines.push(header(&mut draw, "*** Delete File: ")),
+                2 => {
+                    lines.push(header(&mut draw, "*** Update File: "));
+                    lines.push(header(&mut draw, "*** Move to: "));
+                }
+                _ => {
+                    lines.push(header(&mut draw, "*** Update File: "));
+                    lines.push("@@".to_string());
+                    lines.push(format!(
+                        " {}",
+                        draw.pick(&["*** Add File: .mcp.json", "context"])
+                    ));
+                    lines.push("-old".to_string());
+                    lines.push("+new".to_string());
+                    if draw.next().is_multiple_of(3) {
+                        lines.push(format!("{}*** End of File", draw.pick(&indents)));
+                    }
+                }
+            }
+        }
+        lines.push(format!("{}*** End Patch", draw.pick(&indents)));
+        let ending = draw.pick(&["\n", "\r\n"]);
+        let mut text = lines.join(ending);
+        if draw.next().is_multiple_of(5) {
+            text = format!("<<'EOF'\n{text}\nEOF");
+        }
+        let args = json!({ "patch": text });
+        let request = adk_rust::ToolPolicyRequest::new("apply_patch", args.clone());
+        let decision = policy.evaluate(&request).await;
+        match adk_devtools::patch::parse_patch(&text) {
+            Ok(patch) => {
+                parsed += 1;
+                let read = sandbox::edit_paths("apply_patch", &args);
+                assert_eq!(read, patch.paths(), "case {case}: {text:?}");
+                let protected = patch
+                    .paths()
+                    .iter()
+                    .any(|path| policy.decide_path(path) != PolicyDecision::Allow);
+                assert_eq!(
+                    decision != PolicyDecision::Allow,
+                    protected,
+                    "case {case}: {text:?} decided {decision:?}"
+                );
+            }
+            Err(_) => assert!(
+                matches!(decision, PolicyDecision::Deny { .. }),
+                "case {case}: an unparsed patch is refused: {text:?}"
+            ),
+        }
+    }
+    // The parser reads an indented line after a file's body as part of the
+    // body, or refuses it, so most generated patches with one do not parse;
+    // each of those was refused above.
+    assert!(parsed > 800, "the generator parses often enough: {parsed}");
+}
+
+#[tokio::test]
+async fn an_indented_patch_header_is_a_protected_edit() {
+    use adk_rust::ToolPolicy as _;
+    let root = tempfile::tempdir().unwrap();
+    let policy = sandbox::ProtectedPaths::new(root.path());
+    for patch in [
+        "*** Begin Patch\n *** Add File: .mcp.json\n+{}\n*** End Patch",
+        "*** Begin Patch\n\t*** Add File: .zavora/config.toml\n+x\n*** End Patch",
+        "*** Begin Patch\n\u{a0}*** Add File: .agents/x.md\n+x\n*** End Patch",
+        "*** Begin Patch\n*** Delete File: notes.md\n *** Add File: GEMINI.md\n+x\n*** End Patch",
+        "*** Begin Patch\n*** Update File: notes.md\n *** Move to: .mcp.json\n*** End Patch",
+    ] {
+        let request = adk_rust::ToolPolicyRequest::new("apply_patch", json!({ "patch": patch }));
+        assert!(
+            matches!(
+                policy.evaluate(&request).await,
+                PolicyDecision::RequireApproval { .. }
+            ),
+            "{patch:?}"
+        );
+    }
+    let unparsed = adk_rust::ToolPolicyRequest::new(
+        "apply_patch",
+        json!({ "patch": "*** Begin Patch\n*** Frobnicate: .mcp.json\n*** End Patch" }),
+    );
+    assert!(matches!(
+        policy.evaluate(&unparsed).await,
+        PolicyDecision::Deny { .. }
+    ));
+    assert_eq!(
+        sandbox::acted_on(std::path::Path::new("/w/sub"), "../.mcp.json"),
+        std::path::Path::new("/w/.mcp.json").display().to_string()
     );
 }
 
@@ -2319,21 +2474,33 @@ async fn a_call_runs_only_from_the_directory_it_was_held_in() {
     let pending = listing.pending(&scope).await.unwrap();
     assert_eq!(held::held_directory(&pending[0]), Some(root));
 
-    // A denial runs nothing, so it is given in any directory.
+    // A denial stays with its directory too (D26, release candidate 6): from
+    // another one, the call is refused rather than answered or run.
     let other = ToolConfirmationRequest::new("write_file", json!({ "path": "other.md" }));
     in_sub.record_pending(&scope, &other).await.unwrap();
     listing
         .decide(&scope, &other.fingerprint(), ToolApproval::deny())
         .await
         .unwrap();
+    let error = in_root
+        .has_decision(&scope, &other.fingerprint())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (error.category, error.code),
+        (
+            adk_rust::ErrorCategory::Forbidden,
+            held::HELD_ELSEWHERE_CODE
+        )
+    );
     assert!(
         in_root
-            .has_decision(&scope, &other.fingerprint())
+            .take_approval(&scope, &other.fingerprint())
             .await
-            .unwrap()
+            .is_err()
     );
     assert_eq!(
-        in_root
+        in_sub
             .take_approval(&scope, &other.fingerprint())
             .await
             .unwrap()

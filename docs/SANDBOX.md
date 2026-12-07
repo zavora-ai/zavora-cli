@@ -37,6 +37,15 @@ Zavora's protected paths above asks every time, and an edit inside
 the model reads it only through `rag_search`) is refused. No standing rule, mode or project configuration lifts
 either.
 
+The files an edit acts on are the files the tool would write: a path is judged
+as written, normalised against the working directory and through symlinks, and,
+for a path starting with `~/`, also as your home directory (the tools write the
+first, a shell the second; the stricter answer counts). `apply_patch`'s files
+are read by the patch parser the tool itself uses, so every header it accepts
+counts, however it is indented (spaces, tabs, a no-break space) or spelled
+(`*** Move to:`, CRLF, a heredoc wrapper). A patch the parser cannot read is
+refused before anything runs, since the files it would change cannot be known.
+
 **Known limits, as ADK-Rust 3.0 documents them:** git runs code from a writable
 `core.hooksPath`; `.env` files inside the workspace stay readable to commands;
 `cargo` fails if `~/.cargo/config.toml` holds a token; on Windows, MSYS2

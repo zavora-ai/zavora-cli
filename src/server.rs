@@ -683,24 +683,26 @@ mod held_calls {
         Err(conflict(state, cfg, answer, &pending))
     }
 
-    /// Before a new prompt: a session with calls waiting for a decision answers
-    /// `409` without a model call, so nothing is billed or stored after the
-    /// held turn.
+    /// Before a new prompt or a resume, without a model call, so nothing is
+    /// billed or stored after the held turn: `400` when a call of the session,
+    /// decided or not, was held in another directory (the session continues
+    /// only there, and nothing here changes), else `409` while a call waits
+    /// for a decision.
     pub(super) async fn refuse_while_held(
         state: &ServerState,
         cfg: &RuntimeConfig,
     ) -> std::result::Result<(), ApiError> {
+        held::runs_here(cfg, state.session_service.as_ref())
+            .await
+            .map_err(|error| match crate::error::categorize_error(&error) {
+                crate::error::ErrorCategory::Input => {
+                    api_error(StatusCode::BAD_REQUEST, error.to_string())
+                }
+                _ => internal(error),
+            })?;
         let pending = held::pending(cfg).await.map_err(internal)?;
         if pending.is_empty() {
-            // An approved call held in another directory would run here.
-            return held::runs_here(cfg, state.session_service.as_ref())
-                .await
-                .map_err(|error| match crate::error::categorize_error(&error) {
-                    crate::error::ErrorCategory::Input => {
-                        api_error(StatusCode::BAD_REQUEST, error.to_string())
-                    }
-                    _ => internal(error),
-                });
+            return Ok(());
         }
         Err(conflict(state, cfg, "", &pending))
     }
@@ -861,6 +863,8 @@ mod held_calls {
                 _ => api_error(StatusCode::NOT_FOUND, error.to_string()),
             });
         }
+        // A held call runs only on its own decision: decide each first.
+        refuse_while_held(&state, &cfg).await?;
         let resumed = held::held_call_ids(&cfg, state.session_service.as_ref()).await;
         let response = complete_run(&state, cfg.clone(), None, started_at).await?;
         // An approved call that did not complete is not a successful resume.

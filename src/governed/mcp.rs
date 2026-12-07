@@ -271,6 +271,9 @@ impl GovernedMcpServer {
     ///
     /// Returns an error when the harness refuses the configuration.
     pub fn new(cfg: &RuntimeConfig, always_approve: bool) -> Result<Self> {
+        // The process serves one client: a call a person denied stays refused
+        // for as long as it runs.
+        super::held::denials_last_for_the_process();
         let mut cfg = cfg.clone();
         cfg.session_id = session_id(&cfg);
         let mut server = Self::new_in(&cfg, std::env::current_dir()?, always_approve)?;

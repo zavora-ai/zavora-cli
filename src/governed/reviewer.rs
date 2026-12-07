@@ -368,15 +368,20 @@ impl ApprovalReviewer {
 /// The match is lexical and errs towards asking:
 ///
 /// - **Anywhere, however spelled.** `rm -r`, `find -delete`, `git clean`,
-///   `git reset --hard`, a whole-tree `git checkout` or `git restore`, `git
-///   stash clear` or `drop`, `git branch -D`, a force or delete push, `sudo`
+///   `git reset --hard`, a whole-tree or forced `git checkout`, `git restore`
+///   of the whole tree, a forced `git switch`, `git stash clear` or `drop`, a
+///   deleted, forced, moved or copied-over branch, `git worktree remove
+///   --force`, `git reflog expire`, `git gc --prune`, `git update-ref -d`, `git
+///   tag -d`, a force or delete push, `sudo`
 ///   and publishing count wherever they appear, spelled `/bin/rm`, `\git` or
 ///   `'s'udo`, and behind `env -u HOME`, `sh -o errexit -c '...'`, `xargs -I
 ///   X` or `find -exec`. A line ending in a backslash is read joined to the
 ///   next, as the shell joins it, and as written.
-/// - **Dry runs.** `git clean -n`, `git push --dry-run` and `npm`, `pnpm`,
-///   `yarn` or `cargo publish --dry-run` change nothing, so they are reviewed
-///   unless another part of the command counts.
+/// - **Dry runs.** `git clean -n`, `git push --dry-run`, `npm` or `pnpm
+///   publish --dry-run` and `cargo publish --dry-run` change nothing, so they
+///   are reviewed unless another part of the command counts. Their options are
+///   read as the program parses them (`git_dry_run`, `publish_dry_run`),
+///   and when anything is unclear the command is not a dry run.
 /// - **Unreadable programs.** A program, `git` subcommand or `rm` operand that
 ///   the shell spells (`$x`, `$'rm'`, `$(...)`, backquotes, `${IFS}`, a glob)
 ///   goes to the person, as does an `rm` that `xargs` feeds; `rm -- *.o` and
@@ -571,16 +576,15 @@ fn classify(command: &str) -> Option<&'static str> {
                     let args: Vec<String> =
                         words[sub + 1..].iter().map(|word| plain(word)).collect();
                     let has = |flag: &str| args.iter().any(|word| word == flag);
-                    // `-n` and `--dry-run` show what `git clean` and `git push`
-                    // would do and change nothing.
-                    let dry_run = args
-                        .iter()
-                        .any(|word| word == "--dry-run" || short(word, &['n']));
+                    let subcommand = name(words[sub]);
+                    let dry_run = git_dry_run(&subcommand, &args);
+                    // The first word that is not an option: `worktree remove`.
+                    let action = args.iter().find(|word| !word.starts_with('-'));
                     // A pathspec that names the whole working tree.
                     let whole_tree = args
                         .iter()
                         .any(|word| matches!(word.as_str(), "." | "./" | ":/" | ":/." | "*"));
-                    match name(words[sub]).as_str() {
+                    match subcommand.as_str() {
                         _ if expands(&plain(words[sub])) => Some("hides its program"),
                         "clean" if !dry_run => Some("deletes untracked files"),
                         "reset" if has("--hard") => Some("discards changes"),
@@ -598,8 +602,32 @@ fn classify(command: &str) -> Option<&'static str> {
                         {
                             Some("force-pushes or deletes remote history")
                         }
-                        // Overwrites every uncommitted change in the tree.
-                        "checkout" if whole_tree => Some("discards changes"),
+                        // Overwrites every uncommitted change in the tree, or
+                        // switches branch over them.
+                        "checkout"
+                            if whole_tree
+                                || args
+                                    .iter()
+                                    .any(|word| word == "--force" || short(word, &['f'])) =>
+                        {
+                            Some("discards changes")
+                        }
+                        "switch"
+                            if args.iter().any(|word| {
+                                matches!(word.as_str(), "--force" | "--discard-changes")
+                                    || short(word, &['f'])
+                            }) =>
+                        {
+                            Some("discards changes")
+                        }
+                        "worktree"
+                            if action.is_some_and(|action| action == "remove")
+                                && args
+                                    .iter()
+                                    .any(|word| word == "--force" || short(word, &['f'])) =>
+                        {
+                            Some("discards changes")
+                        }
                         // `--staged` alone unstages and leaves the files.
                         "restore"
                             if whole_tree
@@ -619,17 +647,38 @@ fn classify(command: &str) -> Option<&'static str> {
                         {
                             Some("discards changes")
                         }
-                        // Deletes a branch whether or not it was merged.
+                        // Deletes a branch whether or not it was merged, or
+                        // moves, renames or copies one over another.
                         "branch"
-                            if args.iter().any(|word| short(word, &['D']))
-                                || (args
-                                    .iter()
-                                    .any(|word| word == "--delete" || short(word, &['d']))
-                                    && args
-                                        .iter()
-                                        .any(|word| word == "--force" || short(word, &['f']))) =>
+                            if args.iter().any(|word| {
+                                word == "--force" || short(word, &['D', 'M', 'C', 'f'])
+                            }) =>
                         {
                             Some("discards changes")
+                        }
+                        // Drop what the reflog and unreachable objects keep, the
+                        // only way back to discarded work.
+                        "reflog"
+                            if action.is_some_and(|action| {
+                                matches!(action.as_str(), "expire" | "delete")
+                            }) =>
+                        {
+                            Some("discards history")
+                        }
+                        "gc" if args.iter().any(|word| {
+                            word == "--prune"
+                                || word
+                                    .strip_prefix("--prune=")
+                                    .is_some_and(|when| when != "never")
+                        }) =>
+                        {
+                            Some("discards history")
+                        }
+                        "update-ref" if args.iter().any(|word| short(word, &['d'])) => {
+                            Some("discards history")
+                        }
+                        "tag" if has("--delete") || args.iter().any(|word| short(word, &['d'])) => {
+                            Some("discards history")
                         }
                         // Without force, git refuses to delete changes it has
                         // not recorded, so `git rm -r` can be undone.
@@ -646,17 +695,9 @@ fn classify(command: &str) -> Option<&'static str> {
                         _ => None,
                     }
                 }
-                // `--dry-run` packs and checks without uploading; `--dry-run
-                // false` is npm's way of saying no.
-                "npm" | "pnpm" | "yarn" | "cargo"
-                    if rest().any(|word| word == "publish")
-                        && rest().zip(rest().skip(1).map(Some).chain([None])).any(
-                            |(word, next)| {
-                                word == "--dry-run=true"
-                                    || (word == "--dry-run"
-                                        && next.is_none_or(|next| next != "false"))
-                            },
-                        ) =>
+                // A dry run packs and checks without uploading.
+                program @ ("npm" | "pnpm" | "cargo")
+                    if publish_dry_run(program, &rest().collect::<Vec<_>>()) =>
                 {
                     None
                 }
@@ -674,6 +715,278 @@ fn classify(command: &str) -> Option<&'static str> {
             }
         })
     })
+}
+
+/// Whether `word`, read as a plain word, redirects: `Some(true)` when its
+/// target is the next word (`>`, `2>`, `<<`), `Some(false)` when it is attached
+/// (`>out.txt`, `2>/dev/null`).
+fn redirect(word: &str) -> Option<bool> {
+    let operator = word.trim_start_matches(|c: char| c.is_ascii_digit());
+    operator
+        .starts_with(['<', '>'])
+        .then(|| operator.trim_start_matches(['<', '>']).is_empty())
+}
+
+/// Whether `git clean` or `git push`, given the plain words after the
+/// subcommand, is a dry run as git parses them: `-n` or `--dry-run` as an
+/// option of its own, bundled or not (`-nd`), and not cancelled by a later
+/// `--no-dry-run`. A short option's value (`-e -n`, `-e.env`, `-fdxen`), a
+/// word after `--` and a redirect's target are not options.
+///
+/// When unsure it is not a dry run: an option the subcommand does not list
+/// (it may take the next word, or abbreviate `--dry-run`), `--dry-run=...`,
+/// or a word the shell expands.
+fn git_dry_run(subcommand: &str, args: &[String]) -> bool {
+    // Short options without and with a value, then long options without a
+    // value (each also as `--no-...`) and with one.
+    let (flags, valued, long_flags, long_valued): (&str, &str, &[&str], &[&str]) = match subcommand
+    {
+        "clean" => (
+            "dfiqxX",
+            "e",
+            &["force", "interactive", "quiet"],
+            &["exclude"],
+        ),
+        "push" => (
+            "vqdfu46",
+            "o",
+            &[
+                "verbose",
+                "quiet",
+                "all",
+                "branches",
+                "mirror",
+                "delete",
+                "tags",
+                "porcelain",
+                "force",
+                "force-with-lease",
+                "force-if-includes",
+                "thin",
+                "set-upstream",
+                "progress",
+                "prune",
+                "verify",
+                "follow-tags",
+                "signed",
+                "atomic",
+                "ipv4",
+                "ipv6",
+            ],
+            &[
+                "repo",
+                "recurse-submodules",
+                "receive-pack",
+                "exec",
+                "push-option",
+            ],
+        ),
+        _ => return false,
+    };
+    let mut dry_run = false;
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        if word == "--" {
+            break;
+        }
+        if expands(word) {
+            return false;
+        }
+        if let Some(target_follows) = redirect(word) {
+            if target_follows {
+                words.next();
+            }
+            continue;
+        }
+        if let Some(long) = word.strip_prefix("--") {
+            let (option, value) = long
+                .split_once('=')
+                .map_or((long, None), |(option, value)| (option, Some(value)));
+            let negated = option.strip_prefix("no-");
+            let bare = negated.unwrap_or(option);
+            if bare == "dry-run" && value.is_none() {
+                dry_run = negated.is_none();
+            } else if long_valued.contains(&bare) {
+                if value.is_none() && negated.is_none() {
+                    words.next();
+                }
+            } else if !long_flags.contains(&bare) {
+                return false;
+            }
+        } else if let Some(letters) = word.strip_prefix('-').filter(|letters| !letters.is_empty()) {
+            for (index, letter) in letters.char_indices() {
+                if valued.contains(letter) {
+                    // The rest of the word is its value, or else the next word.
+                    if index + letter.len_utf8() == letters.len() {
+                        words.next();
+                    }
+                    break;
+                }
+                if letter == 'n' {
+                    dry_run = true;
+                } else if !flags.contains(letter) {
+                    return false;
+                }
+            }
+        }
+    }
+    dry_run
+}
+
+/// Whether `program` (`npm`, `pnpm` or `cargo`), given the plain words after
+/// it, publishes as a dry run, as it parses them. `publish` comes first
+/// (after cargo's `+toolchain`); the last setting wins:
+///
+/// - `npm` and `pnpm`: `--dry-run`, `--dry-run=true` and `--dry-run true` set
+///   it; `--no-dry-run`, `--dry-run=false` and `--dry-run false` clear it.
+/// - `cargo`: `--dry-run` or `-n`, bundled or not.
+///
+/// When unsure it is not a dry run: an option before `publish`, a setting
+/// right after an option that may take the next word as its value (a clearing
+/// one still counts), an abbreviation or other spelling of `--dry-run`, a
+/// word after `--`, or a word the shell expands.
+fn publish_dry_run(program: &str, words: &[String]) -> bool {
+    let cargo = program == "cargo";
+    // Options known to take no value, and, for cargo, those that take one.
+    let (long_flags, long_valued, short_flags, short_valued): (&[&str], &[&str], &str, &str) =
+        if cargo {
+            (
+                &[
+                    "--no-verify",
+                    "--allow-dirty",
+                    "--all-features",
+                    "--no-default-features",
+                    "--keep-going",
+                    "--locked",
+                    "--offline",
+                    "--frozen",
+                    "--verbose",
+                    "--quiet",
+                    "--workspace",
+                ],
+                &[
+                    "--index",
+                    "--registry",
+                    "--token",
+                    "--package",
+                    "--exclude",
+                    "--features",
+                    "--target",
+                    "--target-dir",
+                    "--manifest-path",
+                    "--lockfile-path",
+                    "--jobs",
+                    "--config",
+                    "--color",
+                ],
+                "vq",
+                "pFjZ",
+            )
+        } else {
+            (
+                &[
+                    "--json",
+                    "--provenance",
+                    "--ignore-scripts",
+                    "--foreground-scripts",
+                    "--workspaces",
+                    "--include-workspace-root",
+                    "--force",
+                    "--recursive",
+                    "--no-git-checks",
+                    "--report-summary",
+                ],
+                &[],
+                "r",
+                "",
+            )
+        };
+    let mut words = words.iter().peekable();
+    if cargo {
+        words.next_if(|word| word.starts_with('+'));
+    }
+    if words.next().is_none_or(|word| word != "publish") {
+        return false;
+    }
+    let mut dry_run = false;
+    // The word before was an option that may take this one as its value.
+    let mut maybe_value = false;
+    while let Some(word) = words.next() {
+        if word == "--" {
+            break;
+        }
+        if expands(word) {
+            return false;
+        }
+        if let Some(target_follows) = redirect(word) {
+            if target_follows {
+                words.next();
+            }
+            maybe_value = false;
+            continue;
+        }
+        let after_option = std::mem::replace(&mut maybe_value, false);
+        let setting = match word.as_str() {
+            "--dry-run" if cargo => Some(true),
+            "--dry-run" => Some(
+                words
+                    .next_if(|next| matches!(next.as_str(), "true" | "false"))
+                    .is_none_or(|next| next == "true"),
+            ),
+            "--dry-run=true" if !cargo => Some(true),
+            "--dry-run=false" if !cargo => Some(false),
+            // `--no-dry-run false` sets it.
+            "--no-dry-run" if !cargo => {
+                if words
+                    .peek()
+                    .is_some_and(|next| matches!(next.as_str(), "true" | "false"))
+                {
+                    return false;
+                }
+                Some(false)
+            }
+            _ => None,
+        };
+        match setting {
+            Some(true) if after_option => {}
+            Some(setting) => dry_run = setting,
+            None if word.starts_with("--") => {
+                let option = word.split('=').next().unwrap_or_default();
+                let bare = option.trim_start_matches("--");
+                let bare = bare.strip_prefix("no-").unwrap_or(bare);
+                if bare.contains("dry") || (!bare.is_empty() && "dry-run".starts_with(bare)) {
+                    return false;
+                }
+                if long_valued.contains(&option) {
+                    if !word.contains('=') {
+                        words.next();
+                    }
+                } else {
+                    maybe_value = !long_flags.contains(&option) && !word.contains('=');
+                }
+            }
+            None if word.len() > 1 && word.starts_with('-') => {
+                for (index, letter) in word.char_indices().skip(1) {
+                    if short_valued.contains(letter) {
+                        if index + letter.len_utf8() == word.len() {
+                            words.next();
+                        }
+                        break;
+                    }
+                    if cargo && letter == 'n' {
+                        dry_run |= !after_option;
+                    } else if !short_flags.contains(letter) {
+                        // An option it does not know takes the rest of the
+                        // word, or else maybe the next word, as its value.
+                        maybe_value = index + letter.len_utf8() == word.len();
+                        break;
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    dry_run
 }
 
 /// Programs that run the next program they are given, past their options.

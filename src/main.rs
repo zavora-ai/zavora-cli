@@ -113,6 +113,19 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Opens the project's memory database, under `.zavora/` in the working
+/// directory.
+async fn init_memory() {
+    let memory_result = if let Some(project_id) = zavora_cli::agents::memory::detect_project_id() {
+        zavora_cli::agents::memory::init_with_project(&project_id).await
+    } else {
+        zavora_cli::agents::memory::init().await
+    };
+    if let Err(e) = memory_result {
+        tracing::warn!("Memory init failed: {e}");
+    }
+}
+
 async fn run_approvals(
     command: zavora_cli::cli::ApprovalCommands,
     cfg: &RuntimeConfig,
@@ -148,20 +161,32 @@ async fn run_approvals(
                 );
             }
             let missing = held::held_in_missing_directories(cfg).await;
-            if !missing.is_empty() {
-                let mut places = missing
+            let places = |calls: &[(String, std::path::PathBuf)]| {
+                let mut places = calls
                     .iter()
                     .map(|(session, directory)| {
                         format!("session '{session}' in {}", directory.display())
                     })
                     .collect::<Vec<_>>();
                 places.dedup();
-                let places = places.join(", ");
+                places.join(", ")
+            };
+            if !missing.here.is_empty() {
                 eprintln!(
-                    "note: {} held call(s) were held in a directory that no longer exists, so no \
-                     project lists them: {places}. If the project was moved or renamed, move it \
-                     back to decide and resume them there.",
-                    missing.len()
+                    "note: {} held call(s) of this project were held in a directory that no \
+                     longer exists: {}. They resume only from that directory, so recreate it, or \
+                     rename it back, to resume them.",
+                    missing.here.len(),
+                    places(&missing.here)
+                );
+            }
+            if !missing.moved.is_empty() {
+                eprintln!(
+                    "note: {} held call(s) were held while this project was at another path, so \
+                     no listing shows them: {}. Move the project back to decide and resume them \
+                     there.",
+                    missing.moved.len(),
+                    places(&missing.moved)
                 );
             }
             if headless_options.output_format == OutputFormat::Text {
@@ -201,6 +226,11 @@ async fn run_approvals(
             // Resuming continues the session's history, where the held calls
             // are; a session without it would start an empty conversation.
             held::resumable(cfg, &build_session_service(cfg).await?).await?;
+            // Only a session to resume opens the working directory's state.
+            init_memory().await;
+            let mut telemetry = telemetry.clone();
+            telemetry.enabled = cfg.telemetry_enabled;
+            let telemetry = &telemetry;
             // And its mode: without a mode recorded for the session or a
             // `--mode` here, the run continues in the mode it held calls in.
             let mut resumed_cfg = cfg.clone();
@@ -399,8 +429,10 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
     zavora_cli::governance::trust::install(project_trust);
     let mut profiles = load_run_profiles(&cli.config_path)?;
 
-    // Commands that only report leave the working directory as they found
-    // it: no memory database, no telemetry file.
+    // Commands that only report, or decide held calls (kept in ~/.zavora),
+    // leave the working directory as they found it: no memory database, no
+    // telemetry file. `approvals resume` creates them only once it has a
+    // session to resume ([`run_approvals`]).
     let reports_only = matches!(
         cli.command,
         Some(
@@ -418,6 +450,9 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
                 }
                 | Commands::Approvals {
                     command: ApprovalCommands::List { .. }
+                        | ApprovalCommands::Approve { .. }
+                        | ApprovalCommands::Deny { .. }
+                        | ApprovalCommands::Resume
                 }
                 | Commands::Mcp {
                     command: McpCommands::List
@@ -428,15 +463,7 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
     // Initialize SQLite memory (eager, before any tool use)
     // Use ADK-Rust v2 project-scoped memory to isolate workspaces.
     if !reports_only {
-        let memory_result =
-            if let Some(project_id) = zavora_cli::agents::memory::detect_project_id() {
-                zavora_cli::agents::memory::init_with_project(&project_id).await
-            } else {
-                zavora_cli::agents::memory::init().await
-            };
-        if let Err(e) = memory_result {
-            tracing::warn!("Memory init failed: {e}");
-        }
+        init_memory().await;
     }
 
     // Auto-setup: trigger onboarding wizard for commands that need a provider

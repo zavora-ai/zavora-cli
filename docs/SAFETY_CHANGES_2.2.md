@@ -19,7 +19,7 @@ has every setting with before and after examples, and
 | Ask rules | `always_allow` beat `always_ask`; `--approve-tool` answered them | `always_ask` beats every standing approval and `--approve-tool`; a person or `--always-approve` answers it |
 | Approvals | `Y`, `T` (trust a tool for the session), `N` | `Y`, `T` (this session), `A` (every session, in `~/.zavora/rules/`), `E` (edit the arguments), `N`; an approval binds to the exact call |
 | `--always-approve` | Trusted every tool for the process | Answers every call that needs approval; deny rules, PLAN and READ-ONLY still refuse, the sandbox stays on, a retry on the host also needs `--allow-unsandboxed` |
-| Headless `ask` that needs an approval | Refused the call, carried on, exit 0 | Holds the call and exits with code 20; `zavora-cli approvals`, run in the same project, decides, `approvals resume` from the directory the call was held in continues ([`HEADLESS.md`](HEADLESS.md#held-calls)) |
+| Headless `ask` that needs an approval | Refused the call, carried on, exit 0 | Holds the call and exits with code 20; `zavora-cli approvals`, run in the same project, decides, `approvals resume` from the directory the call was held in continues ([`HEADLESS.md`](HEADLESS.md#held-calls)). A decision answers its call whatever mode or flags the session continues with: a denied call never runs, and a waiting one runs only on its decision |
 | `server serve` | Refused the call | Holds it: `409`, approval endpoints, resume ([`SERVER_MODE.md`](SERVER_MODE.md#held-calls)) |
 | Background agents | Refused the call | The run waits as `awaiting_approval` until you decide ([`SUBAGENTS.md`](SUBAGENTS.md#runs-waiting-for-approval)) |
 | `mcp serve` | Built-in tools, approved only by the server's flags | A harness worker per session; a call that needs approval is asked through MCP elicitation or held |
@@ -55,7 +55,7 @@ All of these go in Zavora 3.0.
 
 | If you | Check |
 |---|---|
-| Run Zavora in CI or scripts | Exit code 20 means "held for a person", not a failure of the run; pass `--trust` for the checkout, and approval flags for the calls you expect ([`HEADLESS.md`](HEADLESS.md)) |
+| Run Zavora in CI or scripts | Exit code 20 means "held for a person", not a failure of the run; pass `--trust` for the checkout, and approval flags for the calls you expect ([`HEADLESS.md`](HEADLESS.md)). Approval flags answer new calls only: a call already held waits for `approvals approve` or `deny` |
 | Call the server's `/v1/ask` | Handle `409 Conflict` with `pending_approvals` |
 | Build or test projects that download dependencies | Commands have no network: allow hosts (`--allow-host`, `[sandbox] allow`), approve a retry on the host, or use `--no-sandbox` |
 | Kept settings in a project's `.zavora/config.toml` | Approvals and looser modes there are ignored even in a trusted folder; move them to `~/.zavora/config.toml` |

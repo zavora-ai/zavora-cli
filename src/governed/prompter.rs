@@ -187,6 +187,10 @@ impl ZavoraPrompter {
         ) {
             return Some("matches an ask rule");
         }
+        // A patch whose files cannot be read could touch any of them.
+        if super::sandbox::unreadable_patch(tool, args).is_some() {
+            return Some("edits files its patch does not let Zavora read");
+        }
         let protected = self.protected.as_ref()?;
         super::sandbox::edit_paths(tool, args)
             .iter()
