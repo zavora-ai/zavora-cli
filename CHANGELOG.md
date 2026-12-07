@@ -87,11 +87,15 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
   20. `zavora-cli approvals list|approve|deny|resume` decides and continues the
   run from any process, and the commands the run prints name its
   `--session-id` when it is not the default; held calls and decisions persist
-  in `~/.zavora/approvals.db`. The files a session read are kept in
-  `~/.zavora/read-records.db`, so an approved `edit_file` runs in the process
-  that resumes it; an approved call that does not complete when resumed (a file
-  changed since it was read) fails the resume with exit code 12, naming the
-  call. `approvals resume` without `--mode` continues in the mode the run held
+  in `~/.zavora/approvals.db`, kept per project (the git root of the working
+  directory, or the directory): a call is listed, decided and resumed only from
+  its project and never stops a run in another project with the same session
+  id, `default-session` included, and listings name the project. The files a
+  session read are kept in `~/.zavora/read-records.db`, so an approved
+  `edit_file` runs in the process that resumes it; an approved call that does
+  not complete when resumed (a file changed since it was read, or its path
+  became a link out of the workspace) fails the resume with exit code 12,
+  naming the call, and uses up its approval. `approvals resume` without `--mode` continues in the mode the run held
   its calls in, so an approved `exit_plan_mode` from a `--mode plan` run
   leaves PLAN and says which mode the session is in.
 - Held calls on `server serve`: a run that holds calls answers
@@ -100,7 +104,7 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
   `GET /v1/approvals`, `POST /v1/approvals/{id}/approve` and `/deny`, and
   `POST /v1/sessions/{id}/resume` list, decide and continue the run, deciding
   through the same store as `zavora-cli approvals`. Decisions are scoped to the
-  session they name; the decision endpoints need `ZAVORA_SERVER_AUTH_TOKEN`,
+  session they name and the server's project; the decision endpoints need `ZAVORA_SERVER_AUTH_TOKEN`,
   and without it the `409` names the `zavora-cli --session-id S approvals`
   command instead. A resumed approved call that does not complete answers
   `422`.
@@ -115,7 +119,9 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
   approval card, one call at a time); `agents resume RUN` continues the same
   session, agent, worktree, mode and model routes, and the Workspace resumes
   the run once every call is decided; an approved call that does not complete
-  when resumed marks the run `failed`. No tool decides or resumes a held call;
+  when resumed marks the run `failed`. A run's calls are held under its
+  project, which listings and the approval card name. No tool decides or
+  resumes a held call;
   `agents cancel` clears a waiting run's held calls. `agents retry` still
   starts a run over.
 - `mcp serve` on the governed path: each MCP session gets a
@@ -127,13 +133,13 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
   uses its own session unless `--session-id` names one.
 - A session that holds calls survives the process: with the
   default `memory` session backend it is copied to
-  `~/.zavora/held-sessions/<project>.db` when a run stops with held calls and
-  removed once none is left, so `approvals resume`, the next `ask` of the
+  `~/.zavora/held-sessions/<project>.db` when a run stops with held calls; the
+  session is removed once none is left, and the file once it keeps none, so `approvals resume`, the next `ask` of the
   session and a restarted `server serve` continue the stored history instead
   of an empty conversation. With `--session-backend sqlite` the configured
   database keeps it. `approvals resume` and `POST /v1/sessions/{id}/resume`
-  refuse a session with nothing to resume (exit code 11, HTTP `404`) before any
-  model call. CI runs the process-level tests on Linux with bubblewrap
+  refuse a session with nothing to resume (exit code 11, HTTP `404`, naming no
+  file on the server) before any model call. CI runs the process-level tests on Linux with bubblewrap
   (`integration`).
 - Each run decides whether it holds calls (a mark on its run configuration)
   instead of a process-wide switch, so one process serves runs that hold beside
@@ -164,8 +170,11 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
   secrets redacted and the user's last three messages, never the agent's text or
   tool results. It never answers deny rules, `always_ask` rules, protected
   paths, retries on the host, `exit_plan_mode`, or a command that deletes
-  recursively, discards or force-pushes history, uses `sudo` or publishes
-  (matched by its words, so no model verdict can approve one). A timeout, a provider error or
+  recursively, discards or force-pushes history, uses `sudo` or publishes, or
+  hides its program or `rm` operands behind an expansion or glob (matched by
+  its words wherever they appear, so no model verdict can approve one; a
+  mention in `echo` text or a commit message that nothing runs is not a call,
+  and `git rm -r` is not a recursive `rm`). A timeout, a provider error or
   an answer that is not a verdict passes the call on; a run that holds calls
   holds it. It stops for the session after `max_consecutive_denials` (3) or
   `max_denials` (10). `scope.modes`, `scope.calls` and `timeout_secs` narrow it;
@@ -221,7 +230,10 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
   audit records could not bind to the server that published it.
 - The approval reviewer and `--approve-tool` cannot loosen what a person
   decides: the reviewer never receives a recursive delete, `git reset --hard`,
-  a force push, `sudo` or a publish command, and `--approve-tool` never
+  a force push, `sudo` or a publish command, wherever in the command and
+  however it is spelled or wrapped (`env -u HOME git clean`, `\git`,
+  `sh -o errexit -c '...'`), nor a command whose program or `rm` operands the
+  shell spells (`$x`, `$(...)`, `${IFS}`, a glob), and `--approve-tool` never
   answers an `always_ask` rule or an edit of a protected path.
 - A trusted project's `[sandbox] extra_read` may name only paths inside the
   project; a path outside it (`~/`, absolute, `..`, or a link that leads out)
@@ -377,12 +389,14 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
 - A new prompt to a session whose calls wait for a decision is not sent to the
   model: `ask` lists the waiting calls and exits with 20, and `/v1/ask`
   answers `409` with an empty `answer`.
-- `doctor`, `models` and `profiles` no longer create `.zavora/memory.db` or a
-  telemetry file in the working directory.
+- `doctor`, `models`, `profiles`, `telemetry report`, `skills list`,
+  `agents list`, `approvals list` and `mcp list` no longer create
+  `.zavora/memory.db` or a telemetry file in the working directory.
 - `doctor` reports a permission rule other commands refuse as its first
   finding and checks the rest, instead of failing with exit code 42; it and
   `profiles show` print the effective mode (`Mode: BUILD (`ask`), ...`) instead
-  of the deprecated `tool_confirmation_mode`, and values as configuration
+  of the deprecated `tool_confirmation_mode`, which they name only when it is
+  set, and values as configuration
   spells them (`mcp-only`, `redact`, `memory`). Classic `/status` shows the
   mode.
 - Mistakes in a command are input errors (exit 42) instead of internal ones:
@@ -393,7 +407,8 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
   line, which is printed once the address is bound.
 - Error hints fit the error: a missing key names no other provider's key, an
   input error points at the flag, prompt or setting, and "nothing to resume"
-  points at the session id. Provider names read `OpenAI` and `DeepSeek`.
+  points at the session id; an approved call that did not complete when resumed
+  says to read a changed file again and ask again. Provider names read `OpenAI` and `DeepSeek`.
   Configuration errors name `~/.zavora/config.toml` (and the trusted
   project's file) instead of always `.zavora/config.toml`, and rule errors give
   2.2 tool names as examples.

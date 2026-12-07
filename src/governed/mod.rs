@@ -647,6 +647,12 @@ fn assemble(
     role: Role,
 ) -> Result<adk_harness::HarnessAgentBuilder> {
     let root = parts.workspace.clone();
+    // Held calls and read records are kept per project, the one the surface
+    // lists and decides them in.
+    let project = cfg.map_or_else(
+        || crate::governance::trust::project_root(&root),
+        |cfg| cfg.project_root.clone(),
+    );
     // Zavora loads the project's instruction files itself, under folder trust;
     // the harness reads only `.adk/harness.toml`.
     let instructions = InstructionsConfig {
@@ -684,7 +690,7 @@ fn assemble(
         .team_delegates(parts.delegates.clone())
         .add_operator_policy(Arc::new(sandbox::ProtectedPaths::new(&root)))
         // Held calls and decisions outlive the process (`zavora-cli approvals`).
-        .approval_store(held::store().unwrap_or_else(|| {
+        .approval_store(held::store_for(&project).unwrap_or_else(|| {
             Arc::new(adk_rust::InMemoryApprovalStore::new()) as Arc<dyn adk_rust::ApprovalStore>
         }))
         // The harness keeps one customisation, so everything Zavora changes on
@@ -733,7 +739,7 @@ fn assemble(
     }
     // So does what each session read: an approved edit resumed in another
     // process runs on the read it was held after.
-    if let Some(records) = held::read_records() {
+    if let Some(records) = held::read_records(&project) {
         builder = builder.read_records(records);
     }
     if let Some(turns) = parts.max_turns {

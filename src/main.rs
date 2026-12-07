@@ -137,11 +137,21 @@ async fn run_approvals(
     match command {
         ApprovalCommands::List { .. } => {
             let pending = held::pending(cfg).await?;
+            let unscoped = held::unscoped_pending(cfg).await;
+            if unscoped > 0 {
+                eprintln!(
+                    "note: session '{}' has {unscoped} call(s) held by an earlier 2.2.0 build, \
+                     before held calls were kept per project; they are not listed and cannot be \
+                     decided. Resume the run that held them from its project to hold them again.",
+                    cfg.session_id
+                );
+            }
             if headless_options.output_format == OutputFormat::Text {
                 if pending.is_empty() {
                     println!(
-                        "No calls are held for approval in session '{}'.",
-                        cfg.session_id
+                        "No calls are held for approval in session '{}' in {}.",
+                        cfg.session_id,
+                        cfg.project_root.display()
                     );
                 } else {
                     println!("{}", held::pending_text(cfg, &pending));
@@ -149,7 +159,11 @@ async fn run_approvals(
             } else {
                 println!(
                     "{}",
-                    json!({ "session_id": cfg.session_id, "pending_approvals": held::pending_json(&pending) })
+                    json!({
+                        "session_id": cfg.session_id,
+                        "project": cfg.project_root,
+                        "pending_approvals": held::pending_json(&pending),
+                    })
                 );
             }
             Ok(())
@@ -271,6 +285,7 @@ async fn run_approvals_for_run(
                 "run_id": run.id,
                 "status": run.status.label(),
                 "session_id": run.session_id,
+                "project": worker.project_root,
                 "pending_approvals": pending,
             })
         );
@@ -287,12 +302,13 @@ async fn run_approvals_for_run(
         );
     } else {
         println!(
-            "Run '{id}' ({agent}) waits for approval ({count}):\n{lines}Decide with `zavora-cli \
-             approvals approve N --run {id}` or `zavora-cli approvals deny N --run {id}`; when \
-             every call is decided, continue with `zavora-cli agents resume {id}`.",
+            "Run '{id}' ({agent}) waits for approval ({count}) in {project}:\n{lines}Decide with \
+             `zavora-cli approvals approve N --run {id}` or `zavora-cli approvals deny N --run \
+             {id}`; when every call is decided, continue with `zavora-cli agents resume {id}`.",
             id = run.id,
             agent = run.agent,
             count = pending.len(),
+            project = worker.project_root.display(),
             lines = pending_lines(&pending),
         );
     }
@@ -369,7 +385,26 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
     // it: no memory database, no telemetry file.
     let reports_only = matches!(
         cli.command,
-        Some(Commands::Doctor | Commands::Models | Commands::Profiles { .. })
+        Some(
+            Commands::Doctor
+                | Commands::Models
+                | Commands::Profiles { .. }
+                | Commands::Telemetry {
+                    command: TelemetryCommands::Report { .. }
+                }
+                | Commands::Skills {
+                    command: SkillCommands::List { .. }
+                }
+                | Commands::Agents {
+                    command: AgentCommands::List { .. }
+                }
+                | Commands::Approvals {
+                    command: ApprovalCommands::List { .. }
+                }
+                | Commands::Mcp {
+                    command: McpCommands::List
+                }
+        )
     );
 
     // Initialize SQLite memory (eager, before any tool use)
@@ -1946,6 +1981,7 @@ async fn settle_turn(
                     &cfg.app_name,
                     &cfg.user_id,
                     &cfg.session_id,
+                    &cfg.project_root,
                     "the agent run was cancelled",
                 )
                 .await?;

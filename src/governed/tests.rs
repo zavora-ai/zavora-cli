@@ -2178,3 +2178,64 @@ async fn the_capability_enable_card_names_what_would_be_installed() {
     assert!(plan.contains("productivity.office"), "{plan}");
     assert!(detail.contains(&plan), "{detail}");
 }
+
+/// D22 (2.2.0 release candidate 4): held calls and decisions are kept per
+/// project. Two projects using one session id see only their own calls, a
+/// decision in one never answers the other's call, and a call kept under the
+/// key used before projects were part of it is never listed or taken.
+#[tokio::test]
+async fn held_calls_and_decisions_are_kept_per_project() {
+    use adk_rust::{ApprovalScope, ApprovalStore, InMemoryApprovalStore, ToolApproval};
+    let inner: Arc<dyn ApprovalStore> = Arc::new(InMemoryApprovalStore::new());
+    let a = held::ProjectApprovals::new(inner.clone(), std::path::Path::new("/work/a"));
+    let b = held::ProjectApprovals::new(inner.clone(), std::path::Path::new("/work/b"));
+    let scope = ApprovalScope::new("zavora-cli", "user", "default-session");
+    let request = ToolConfirmationRequest::new(
+        "write_file",
+        json!({ "path": "held.txt", "content": "approved" }),
+    );
+    let fingerprint = request.fingerprint();
+
+    a.record_pending(&scope, &request).await.unwrap();
+    assert_eq!(a.pending(&scope).await.unwrap().len(), 1);
+    assert!(b.pending(&scope).await.unwrap().is_empty());
+    assert!(inner.pending(&scope).await.unwrap().is_empty());
+
+    // B approving the same call in the same session decides nothing of A's.
+    b.decide(&scope, &fingerprint, ToolApproval::approve())
+        .await
+        .unwrap();
+    assert_eq!(a.take_approval(&scope, &fingerprint).await.unwrap(), None);
+    assert_eq!(a.pending(&scope).await.unwrap().len(), 1);
+    assert!(
+        b.take_approval(&scope, &fingerprint)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    a.decide(&scope, &fingerprint, ToolApproval::approve())
+        .await
+        .unwrap();
+    assert_eq!(
+        a.take_approval(&scope, &fingerprint)
+            .await
+            .unwrap()
+            .map(|approval| approval.decision),
+        Some(adk_rust::ToolConfirmationDecision::Approve)
+    );
+
+    // A call and a decision kept before the project was part of the key.
+    inner.record_pending(&scope, &request).await.unwrap();
+    inner
+        .decide(&scope, &fingerprint, ToolApproval::approve())
+        .await
+        .unwrap();
+    inner.record_pending(&scope, &request).await.unwrap();
+    for project in [&a, &b] {
+        assert!(project.pending(&scope).await.unwrap().is_empty());
+        assert_eq!(
+            project.take_approval(&scope, &fingerprint).await.unwrap(),
+            None
+        );
+    }
+}

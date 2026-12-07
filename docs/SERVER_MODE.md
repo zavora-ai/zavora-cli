@@ -103,8 +103,12 @@ endpoints decide them with that `session_id`, and `zavora-cli agents resume RUN`
 continues the run; `/v1/sessions/{id}/resume` does not start workers.
 
 Held calls and decisions are kept in `~/.zavora/approvals.db` of the server's
-user, keyed by app, user and session, so `zavora-cli approvals` sees and decides
-the same calls ([`HEADLESS.md`](HEADLESS.md#held-calls)). A decision binds to
+user, keyed by app, user, session and project — the root of the git repository
+the server runs in, or its directory — so `zavora-cli approvals`, run in that
+project, sees and decides the same calls
+([`HEADLESS.md`](HEADLESS.md#held-calls)), and a call held in another project
+with the same session id neither appears here nor answers a request with
+`409`. A decision binds to
 the call's fingerprint — the agent, the tool, its publisher and the exact
 arguments — and to the session it was held in.
 
@@ -114,7 +118,7 @@ the server:
 | Session backend | Across a restart |
 |---|---|
 | `--session-backend sqlite` | Every session is in the configured database |
-| `memory` (the default) | A session that holds calls is copied to `~/.zavora/held-sessions/<project>.db` when its request answers `409`, and comes back on the next request or resume; the copy is removed once no call is held. Other sessions end with the process, as before |
+| `memory` (the default) | A session that holds calls is copied to `~/.zavora/held-sessions/<project>.db` when its request answers `409`, and comes back on the next request or resume; the session is removed from it once no call is held, and the file once it keeps no session. Other sessions end with the process, as before |
 
 ### Who may decide
 
@@ -193,10 +197,12 @@ An approval is refused while the kill switch is on; a denial is recorded.
 Continues session `{id}`; the optional body names the user (`{"user_id": "…"}`).
 Response: the `/v1/ask` response, or `409` when calls are held again. A session
 with nothing to resume answers `404` without a model call: one the server has
-neither in its sessions nor in a kept copy, or one with no held call left. An
-approved call that does not complete when resumed — an `edit_file` whose file
-changed after the session read it, for example — answers `422` with an `error`
-naming the call and why; nothing was done for it.
+neither in its sessions nor in a kept copy, or one with no held call left; its
+`error` names no file on the server. An approved call that does not complete
+when resumed — an `edit_file` whose file changed after the session read it, or
+whose path has become a link out of the workspace, for example — answers `422`
+with an `error` naming the call and why; nothing was done for it and its
+approval is used up.
 
 ### Status codes
 

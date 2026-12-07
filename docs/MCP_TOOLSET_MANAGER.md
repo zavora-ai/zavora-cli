@@ -163,13 +163,14 @@ tool again with the same arguments. Arguments you send never approve a call.
 
 ```bash
 zavora-cli --mode ask --session-id mcp-ci mcp serve
-# in another shell, as the same user:
+# in another shell, as the same user, in the same project:
 zavora-cli --session-id mcp-ci approvals list
 zavora-cli --session-id mcp-ci approvals approve 1
 ```
 
-The approval is bound to the exact call (agent, tool, publisher, arguments) and
-to the session, and is spent by the call it approves. No session history is
+The approval is bound to the exact call (agent, tool, publisher, arguments), to
+the session and to the project `mcp serve` runs in (its git root, or its
+directory), which the tool error names; it is spent by the call it approves. No session history is
 involved: the client's repeated call takes the decision from
 `~/.zavora/approvals.db`. A session made for the process (`mcp-<time>-<pid>`)
 ends with it, and the tool error says so; start `mcp serve` with `--session-id`

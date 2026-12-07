@@ -547,11 +547,13 @@ impl GovernedMcpServer {
             ""
         };
         format!(
-            "{reason}. {why}, so the call is held as number {number} in session '{session}'. \
-             Approve it with `zavora-cli {flags} approvals approve {number}` (or refuse it with \
-             `zavora-cli {flags} approvals deny {number}`), then call the tool again with the \
-             same arguments. Arguments you send never approve a call.{lasts}",
+            "{reason}. {why}, so the call is held as number {number} in session '{session}' of \
+             {project}. Approve it from that directory with `zavora-cli {flags} approvals approve \
+             {number}` (or refuse it with `zavora-cli {flags} approvals deny {number}`), then call \
+             the tool again with the same arguments. Arguments you send never approve a \
+             call.{lasts}",
             session = self.cfg.session_id,
+            project = self.cfg.project_root.display(),
         )
     }
 

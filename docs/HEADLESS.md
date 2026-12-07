@@ -183,7 +183,7 @@ and the command exits with code `20`. Nothing waits on a terminal.
 
 Then, from any process with the same `HOME`, project, profile and session. The
 commands the run prints name its `--session-id` when it is not the default one;
-pass it to every `approvals` command:
+pass it to every `approvals` command, from the project's directory:
 
 ```bash
 zavora-cli approvals list
@@ -191,6 +191,14 @@ zavora-cli approvals approve 1
 zavora-cli approvals deny 2 --reason "use the staging database"
 zavora-cli approvals resume
 ```
+
+Held calls belong to the project they were held in: the root of its git
+repository, or the directory itself. `approvals` commands run in another
+project neither list nor decide them, and a call held in one project never
+stops a run in another, even in the same session (`default-session` included).
+The listing names the project (`Held for approval (N) in /path/to/project:`),
+`--output-format json` adds `"project"`, and naming a call that is not held in
+this project exits with `42`.
 
 Listings show `args` and `fingerprint` with secrets replaced by
 `[REDACTED:<kind>]` ([`GUARDRAIL_POLICY.md`](GUARDRAIL_POLICY.md#outside-the-model));
@@ -202,12 +210,17 @@ fingerprint. `resume` continues the session without a new message: approved call
 denied ones return the reason to the model, and the model carries on. It exits
 with `20` again if the model's next calls are held. An approved call that does
 not complete when resumed — an `edit_file` whose file changed after the run read
-it, for example — fails the resume with exit code `12`, naming the call and why;
-nothing was done for it, so check the workspace and ask again. Without `--mode`,
+it, or whose path has become a link out of the workspace, for example — fails
+the resume with exit code `12`, naming the call and why. Nothing was done for
+it and its approval is used up, so an identical later call is held again: check
+the files it names (read a changed file again) and ask again. Without `--mode`,
 `resume` continues in the mode the run held its calls in, so an approved
 `exit_plan_mode` from a `--mode plan` run leaves PLAN
 ([`MODES.md`](MODES.md#leaving-plan)). Held calls and decisions are
-kept in `~/.zavora/approvals.db`, keyed by app, user and session. A decision binds
+kept in `~/.zavora/approvals.db`, keyed by app, user, session and project. A
+call an earlier 2.2.0 build held, before the project was part of the key, is
+neither listed nor decided; `approvals list` says how many there are, and
+resuming the run that held it, from its project, holds it again. A decision binds
 to the call's fingerprint — the agent, the tool, its publisher and the exact
 arguments — so approving one command never approves another.
 
@@ -219,7 +232,7 @@ recorded in `~/.zavora/read-records.db`, so an `edit_file` held after a
 | Session backend | Where the held session is kept |
 |---|---|
 | `--session-backend sqlite` | The configured database (`--session-db-url`), as every session |
-| `memory` (the default) | A copy in `~/.zavora/held-sessions/<project>.db` (one file per project, named by the SHA-256 of the project root), written when the run stops with held calls and removed once none is left, together with the session's read records. The run says so on stderr |
+| `memory` (the default) | A copy in `~/.zavora/held-sessions/<project>.db` (one file per project, named by the SHA-256 of the project root), written when the run stops with held calls; the session and its read records are removed once none of its calls is left, and the file once it keeps no session. The run says so on stderr |
 
 `resume`, and the next `ask` of the session, continue from the kept copy. A new
 `ask` while a call of the session waits for a decision is not sent: it lists the
@@ -242,7 +255,8 @@ reads, and a call it passes on is held as above, with its reason under
 passes the call on, so the run holds exactly what it would hold without one.
 It never answers an `always_ask` rule's call, a protected path, a retry outside
 the sandbox, `exit_plan_mode`, or a command that deletes recursively, discards or
-force-pushes history, uses `sudo` or publishes.
+force-pushes history, uses `sudo`, publishes or hides its program from the
+words (`$x`).
 
 ```bash
 zavora-cli --reviewer --mode auto --output-format json ask "Run the tests and fix what fails"

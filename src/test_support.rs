@@ -75,6 +75,7 @@ pub(crate) fn base_cfg() -> RuntimeConfig {
         compact_overlap: 2,
         compaction_threshold: 0.75,
         compaction_target: 0.10,
+        project_root: std::path::PathBuf::from("/test-project"),
     }
 }
 

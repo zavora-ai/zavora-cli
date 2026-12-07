@@ -951,6 +951,8 @@ async fn destructive_commands_always_go_to_the_person() {
         "\\rm -rf build",
         "'r'm -rf build",
         "timeout -s KILL 10 rm -rf build",
+        "env -u HOME git clean -fdx",
+        "x=rm; $x -rf build",
     ] {
         let review = review_of(
             &cfg,
@@ -974,6 +976,8 @@ async fn destructive_commands_always_go_to_the_person() {
         "npm run build",
         "sh build.sh",
         "find . -name '*.rs' -exec wc -l {} +",
+        "git rm -r --cached build",
+        "echo rm -rf build",
     ] {
         let review = review_of(
             &cfg,
@@ -983,6 +987,102 @@ async fn destructive_commands_always_go_to_the_person() {
             adk_rust::STATIC_TOOL_ORIGIN,
         );
         assert!(reviewer.decides(&review).await.is_ok(), "{command}");
+    }
+}
+
+/// D19-b and D19-c (2.2.0 release candidate 4): every never-approve category
+/// is found however it is wrapped or spelled, a program the shell spells goes
+/// to the person, and a mere mention of `rm -r` is not a delete unless
+/// something in the command could run it.
+#[test]
+fn never_reviewed_reads_wrapped_spelled_and_hidden_commands() {
+    for command in [
+        // Other categories behind wrappers and quoting (D19-b).
+        "sh -o errexit -c 'git clean -fdx'",
+        "env -u HOME git clean -fdx",
+        "\\git clean -fdx",
+        "'g'it clean -fdx",
+        "echo . | xargs -I X git clean -fdx X",
+        "env -u HOME git push --force origin main",
+        "git push -uf origin main",
+        "git push origin :main",
+        "git push --prune origin",
+        "bash --init-file /dev/null -c 'git reset --hard'",
+        "git -c 'alias.c=!git clean -fdx' c",
+        "env -u HOME sudo make install",
+        "\\sudo make install",
+        "'s'udo make install",
+        "sh -c 'doas reboot'",
+        "env -u HOME cargo publish",
+        "cargo +nightly publish",
+        "npm --prefix pkg publish",
+        "yarn npm publish",
+        "docker buildx build --push -t app .",
+        "env -u HOME find . -delete",
+        "command find build -exec /bin/rm {} +",
+        "git rm -rf build",
+        // Spelled by the shell (D19-c).
+        "$'rm' -rf build",
+        "x=rm; $x -rf build",
+        "R=-rf; rm $R build",
+        "\"$(printf rm)\" -rf build",
+        "`echo rm` -rf build",
+        "/bin/r? -rf build",
+        "/bin/[r]m -rf build",
+        "rm \\\n -rf build",
+        "echo \\\\\nrm -rf build",
+        "rm${IFS}-rf${IFS}build",
+        "rm -f -[r]f build",
+        "git $(echo clean) -fdx",
+        "find . -exec $X {} +",
+        "find . -name '*.o' | xargs rm",
+        // A mention something could run is not a mention.
+        "echo x; rm -rf y",
+        "echo $(rm -rf y)",
+        "echo `rm -rf y`",
+        "echo rm -rf y | sh",
+        "printf 'rm -rf y' | bash -s",
+        "echo rm -rf y > clean.sh && sh clean.sh",
+        "echo rm -rf y > clean.sh; chmod +x clean.sh; ./clean.sh",
+        "echo rm -rf y >> ~/.bashrc",
+        "sh -c 'echo x; rm -rf y'",
+        "eval \"$(echo rm -rf y)\"",
+        "bash <(echo rm -rf y)",
+        "git commit -m x && rm -rf y",
+        "git commit -m \"$(rm -rf y)\"",
+        "git -c core.editor='rm -rf y' commit",
+        "grep -q x notes.txt && rm -rf y",
+    ] {
+        assert!(super::never_reviewed(command).is_some(), "{command}");
+    }
+    for command in [
+        "git rm -r --cached build",
+        "git rm -r build",
+        "echo rm -rf build",
+        "echo 'use rm -rf with care' > notes.txt",
+        "sh -c 'echo rm -rf is dangerous'",
+        "git commit -m 'docs: explain rm -r usage'",
+        "git commit -am 'stop running git clean -fdx and sudo'",
+        "grep rm -r build",
+        "grep -rn 'rm -rf' src 2>/dev/null",
+        "cd docs && echo 'never git push --force' >> NOTES.md",
+        "find . -exec grep -l rm {} +",
+        "find . -exec grep -l unlink {} +",
+        "which sudo",
+        "rm -- *.o",
+        "rm -f build/*.o",
+        "rm -f file",
+        "cp -r build out/rm",
+        "cargo rm serde --dev",
+        "bash -c 'ls build'",
+        "bash ./build.sh",
+        "[ -d build ] && ls build",
+        "x=`date`; echo $x",
+        "git push -u origin feature",
+        "git push origin HEAD:main",
+        "cargo test 2>&1",
+    ] {
+        assert_eq!(super::never_reviewed(command), None, "{command}");
     }
 }
 
