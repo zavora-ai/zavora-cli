@@ -25,8 +25,24 @@
 //! scope it is given to the project, for Zavora's listings and decisions and
 //! for the governed tool path alike, and nothing reaches a call through another
 //! project's key. A call held before the project was part of the key is never
-//! listed or decided; resuming its run in its project holds the call again.
-//! What a session read ([`read_records`]) is kept per project the same way.
+//! listed or decided; resuming its run in its project holds the call again
+//! under the project's key ([`resumable`]), and the resume stops there so the
+//! call is listed and decided as any other.
+//!
+//! The file tools resolve a relative path against the working directory, which
+//! may be a subdirectory of the project. Each held call records the canonical
+//! directory it was held in ([`RuntimeConfig::work_dir`]), and only a run in
+//! that directory acts on it: `approvals resume` and the server refuse a resume
+//! from another directory and name the one to run from ([`resumable`]), and
+//! the store refuses to hand the call's decision to a process working anywhere
+//! else, which covers an `mcp serve` client calling again. Refusing is safer
+//! than moving the resumed run into the recorded directory: the worker's
+//! instructions, sandbox, protected paths and `bash` all derive from the
+//! process's directory, so only a process started there resolves the call as
+//! it was held. Listings name the directory and, for the file tools, the paths
+//! the call acts on. What a session read ([`read_records`]) is kept per
+//! project the same way, by the file's path in the project, so a read of
+//! `sub/notes.md` never licenses an edit of the root's `notes.md`.
 //!
 //! Listings show a call's arguments and fingerprint with secrets redacted
 //! (`[REDACTED:<kind>]`) and name the kinds under `redacted`; the decision
@@ -42,8 +58,9 @@
 //! ([`restore_session`]); the copy is dropped once no call is held, and the
 //! file once it keeps no session.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use adk_rust::{ApprovalScope, ApprovalStore, PendingApproval, RunConfig, ToolApproval};
 use adk_session::SessionService;
@@ -66,7 +83,32 @@ pub const HELD_MESSAGE: &str = "held for approval";
 /// nobody can answer, so losing the mark never runs a call.
 pub const HOLD_KEY: &str = "zavora.hold_calls";
 
-static STORE: OnceLock<Arc<dyn ApprovalStore>> = OnceLock::new();
+/// The persistent approval store and its database, where the directory each
+/// call was held in is kept beside it.
+static STORE: OnceLock<(Arc<dyn ApprovalStore>, sqlx::SqlitePool)> = OnceLock::new();
+
+/// The directory each held call was held in, by project application name,
+/// user, session and fingerprint. A row outlives its call only until the
+/// call's decision is taken.
+const DIRECTORIES_TABLE: &str = "\
+CREATE TABLE IF NOT EXISTS zavora_held_directories (\
+    app_name TEXT NOT NULL, \
+    user_id TEXT NOT NULL, \
+    session_id TEXT NOT NULL, \
+    fingerprint TEXT NOT NULL, \
+    directory TEXT NOT NULL, \
+    PRIMARY KEY (app_name, user_id, session_id, fingerprint)\
+)";
+
+/// A directory row whose call is still pending or decided; one whose call is
+/// gone is stale and ignored.
+const LIVE_DIRECTORY: &str = "\
+SELECT directory FROM zavora_held_directories d \
+WHERE d.app_name = ? AND d.user_id = ? AND d.session_id = ? AND d.fingerprint = ? \
+AND (EXISTS (SELECT 1 FROM adk_approval_pending p WHERE p.app_name = d.app_name \
+    AND p.user_id = d.user_id AND p.session_id = d.session_id AND p.fingerprint = d.fingerprint) \
+  OR EXISTS (SELECT 1 FROM adk_approval_decisions a WHERE a.app_name = d.app_name \
+    AND a.user_id = d.user_id AND a.session_id = d.session_id AND a.fingerprint = d.fingerprint))";
 
 /// `~/.zavora`, where held calls and the sessions that hold them are kept.
 fn zavora_home() -> std::path::PathBuf {
@@ -90,8 +132,13 @@ fn database_url() -> String {
 ///
 /// Returns an error when the database cannot be opened or migrated.
 pub async fn init() -> Result<Arc<dyn ApprovalStore>> {
-    if let Some(store) = STORE.get() {
-        return Ok(store.clone());
+    Ok(opened().await?.0)
+}
+
+/// The persistent store and its database, opened once per process.
+async fn opened() -> Result<(Arc<dyn ApprovalStore>, sqlx::SqlitePool)> {
+    if let Some(opened) = STORE.get() {
+        return Ok(opened.clone());
     }
     let store = adk_session::SqliteApprovalStore::new(&database_url())
         .await
@@ -100,21 +147,44 @@ pub async fn init() -> Result<Arc<dyn ApprovalStore>> {
         .migrate()
         .await
         .map_err(|error| anyhow!("failed to prepare the approval store: {error}"))?;
+    let pool = store.pool().clone();
+    prepare_directories(&pool).await?;
     let store: Arc<dyn ApprovalStore> = Arc::new(store);
-    Ok(STORE.get_or_init(|| store).clone())
+    Ok(STORE.get_or_init(|| (store, pool)).clone())
 }
 
-/// The persistent store as `project_root`'s project sees it, when this
-/// process opened it.
-pub fn store_for(project_root: &Path) -> Option<Arc<dyn ApprovalStore>> {
-    STORE.get().map(|inner| {
-        Arc::new(ProjectApprovals::new(inner.clone(), project_root)) as Arc<dyn ApprovalStore>
+/// Creates the table of the directories calls were held in, in the approval
+/// store's database.
+pub(crate) async fn prepare_directories(pool: &sqlx::SqlitePool) -> Result<()> {
+    sqlx::query(DIRECTORIES_TABLE)
+        .execute(pool)
+        .await
+        .map_err(|error| anyhow!("failed to prepare the approval store: {error}"))?;
+    Ok(())
+}
+
+/// The persistent store as `project_root`'s project sees it from `directory`,
+/// the canonical directory the file tools resolve paths against, when this
+/// process opened it. A call held through it records `directory`, and only a
+/// process working there takes its decision.
+pub fn store_for(project_root: &Path, directory: &Path) -> Option<Arc<dyn ApprovalStore>> {
+    STORE.get().map(|(inner, pool)| {
+        Arc::new(
+            ProjectApprovals::new(inner.clone(), project_root).held_in(pool.clone(), directory),
+        ) as Arc<dyn ApprovalStore>
     })
 }
 
-/// The persistent store as `cfg`'s project sees it, opened when needed.
+/// The persistent store as `cfg`'s project sees it, opened when needed: it
+/// lists and decides calls from any directory of the project.
 async fn scoped_store(cfg: &RuntimeConfig) -> Result<ProjectApprovals> {
-    Ok(ProjectApprovals::new(init().await?, &cfg.project_root))
+    project_store(&cfg.project_root).await
+}
+
+/// [`scoped_store`] for `project_root`'s project.
+async fn project_store(project_root: &Path) -> Result<ProjectApprovals> {
+    let (inner, pool) = opened().await?;
+    Ok(ProjectApprovals::new(inner, project_root).with_directories(pool))
 }
 
 /// The key a project's held calls and read records are kept under: the
@@ -146,10 +216,18 @@ fn project_app(app: &str, project_root: &Path) -> String {
 /// becomes [`project_app`]'s, so a call held in one project is never listed,
 /// decided or taken in another, whatever the session id. Requests and
 /// delegations, which no held call uses, pass through unchanged.
+///
+/// With a directory ([`Self::held_in`]) it also records where each call is
+/// held and refuses to hand a call's decision to a process working in another
+/// directory, where the call's relative paths would name other files.
 #[derive(Debug)]
 pub struct ProjectApprovals {
     inner: Arc<dyn ApprovalStore>,
     project_root: PathBuf,
+    /// Where the directories calls were held in are kept.
+    directories: Option<sqlx::SqlitePool>,
+    /// The canonical directory this process's tools work in.
+    here: Option<PathBuf>,
 }
 
 impl ProjectApprovals {
@@ -158,7 +236,26 @@ impl ProjectApprovals {
         Self {
             inner,
             project_root: project_root.to_path_buf(),
+            directories: None,
+            here: None,
         }
+    }
+
+    /// `self`, reading the directories calls were held in from `pool`, which
+    /// [`prepare_directories`] prepared, and dropping a call's row when its
+    /// decision is taken.
+    pub(crate) fn with_directories(mut self, pool: sqlx::SqlitePool) -> Self {
+        self.directories = Some(pool);
+        self
+    }
+
+    /// `self`, as a process whose tools work in `directory` sees it: a call it
+    /// holds records `directory`, and a call held in another directory is
+    /// refused rather than given its decision.
+    pub(crate) fn held_in(mut self, pool: sqlx::SqlitePool, directory: &Path) -> Self {
+        self.directories = Some(pool);
+        self.here = Some(directory.to_path_buf());
+        self
     }
 
     fn narrow(&self, scope: &ApprovalScope) -> ApprovalScope {
@@ -168,6 +265,160 @@ impl ProjectApprovals {
             scope.session_id.clone(),
         )
     }
+
+    /// The directory the call `fingerprint` of `scope` (narrowed) was held in,
+    /// while it is pending or decided.
+    async fn directory_of(
+        &self,
+        scope: &ApprovalScope,
+        fingerprint: &str,
+    ) -> adk_rust::Result<Option<PathBuf>> {
+        let Some(pool) = &self.directories else {
+            return Ok(None);
+        };
+        let directory: Option<String> = sqlx::query_scalar(LIVE_DIRECTORY)
+            .bind(&scope.app_name)
+            .bind(&scope.user_id)
+            .bind(&scope.session_id)
+            .bind(fingerprint)
+            .fetch_optional(pool)
+            .await
+            .map_err(|error| {
+                adk_rust::AdkError::tool(format!("approval store read failed: {error}"))
+            })?;
+        Ok(directory.map(PathBuf::from))
+    }
+
+    /// Whether the call `fingerprint` of `scope` (narrowed) was denied: a
+    /// denial runs nothing, so it is given in any directory.
+    async fn denied(&self, scope: &ApprovalScope, fingerprint: &str) -> adk_rust::Result<bool> {
+        let Some(pool) = &self.directories else {
+            return Ok(false);
+        };
+        let approval: Option<String> = sqlx::query_scalar(
+            "SELECT approval FROM adk_approval_decisions \
+             WHERE app_name = ? AND user_id = ? AND session_id = ? AND fingerprint = ?",
+        )
+        .bind(&scope.app_name)
+        .bind(&scope.user_id)
+        .bind(&scope.session_id)
+        .bind(fingerprint)
+        .fetch_optional(pool)
+        .await
+        .map_err(|error| {
+            adk_rust::AdkError::tool(format!("approval store read failed: {error}"))
+        })?;
+        Ok(approval
+            .and_then(|approval| serde_json::from_str::<ToolApproval>(&approval).ok())
+            .is_some_and(|approval| approval.decision == adk_rust::ToolConfirmationDecision::Deny))
+    }
+
+    /// Refuses the call `fingerprint` of `scope` (narrowed) when it was held in
+    /// a directory other than this process's and not denied.
+    async fn check_directory(
+        &self,
+        scope: &ApprovalScope,
+        fingerprint: &str,
+    ) -> adk_rust::Result<()> {
+        let Some(here) = &self.here else {
+            return Ok(());
+        };
+        match self.directory_of(scope, fingerprint).await? {
+            Some(held) if held != *here && !self.denied(scope, fingerprint).await? => {
+                Err(adk_rust::AdkError::tool(format!(
+                    "this call was held in {}, and its relative paths name files there, so it \
+                     runs only from that directory; this process works in {}. Resume it from {}",
+                    held.display(),
+                    here.display(),
+                    held.display()
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Records that the call `fingerprint` of `scope` (narrowed) is held here,
+    /// before it is recorded as pending. An identical call already held in
+    /// another directory of the session is refused: one decision would answer
+    /// both, in one directory.
+    async fn record_directory(
+        &self,
+        scope: &ApprovalScope,
+        fingerprint: &str,
+    ) -> adk_rust::Result<()> {
+        let (Some(pool), Some(here)) = (&self.directories, &self.here) else {
+            return Ok(());
+        };
+        if let Some(held) = self.directory_of(scope, fingerprint).await?
+            && held != *here
+        {
+            return Err(adk_rust::AdkError::tool(format!(
+                "an identical call is already held in {} of this session, where its paths name \
+                 other files; decide and resume that one from {} first",
+                held.display(),
+                held.display()
+            )));
+        }
+        sqlx::query(
+            "INSERT INTO zavora_held_directories \
+             (app_name, user_id, session_id, fingerprint, directory) VALUES (?, ?, ?, ?, ?) \
+             ON CONFLICT (app_name, user_id, session_id, fingerprint) \
+             DO UPDATE SET directory = excluded.directory",
+        )
+        .bind(&scope.app_name)
+        .bind(&scope.user_id)
+        .bind(&scope.session_id)
+        .bind(fingerprint)
+        .bind(here.to_string_lossy().into_owned())
+        .execute(pool)
+        .await
+        .map_err(|error| {
+            adk_rust::AdkError::tool(format!("approval store write failed: {error}"))
+        })?;
+        Ok(())
+    }
+
+    /// Drops the directory of the call `fingerprint` of `scope` (narrowed),
+    /// whose decision was taken.
+    async fn forget_directory(&self, scope: &ApprovalScope, fingerprint: &str) {
+        let Some(pool) = &self.directories else {
+            return;
+        };
+        if let Err(error) = sqlx::query(
+            "DELETE FROM zavora_held_directories \
+             WHERE app_name = ? AND user_id = ? AND session_id = ? AND fingerprint = ?",
+        )
+        .bind(&scope.app_name)
+        .bind(&scope.user_id)
+        .bind(&scope.session_id)
+        .bind(fingerprint)
+        .execute(pool)
+        .await
+        {
+            tracing::warn!(%error, "the directory of a decided held call was not removed");
+        }
+    }
+}
+
+/// The directory each listed call was held in, by fingerprint and the time it
+/// was held: a listing reads it after [`pending`] returns the calls.
+static HELD_IN: OnceLock<Mutex<HashMap<(String, i64), PathBuf>>> = OnceLock::new();
+
+fn held_in_map() -> std::sync::MutexGuard<'static, HashMap<(String, i64), PathBuf>> {
+    HELD_IN
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The directory `call` was held in, when the store recorded one.
+pub fn held_directory(call: &PendingApproval) -> Option<PathBuf> {
+    held_in_map()
+        .get(&(
+            call.fingerprint.clone(),
+            call.requested_at.timestamp_micros(),
+        ))
+        .cloned()
 }
 
 #[async_trait::async_trait]
@@ -177,13 +428,27 @@ impl ApprovalStore for ProjectApprovals {
         scope: &ApprovalScope,
         request: &adk_rust::ToolConfirmationRequest,
     ) -> adk_rust::Result<()> {
-        self.inner
-            .record_pending(&self.narrow(scope), request)
-            .await
+        let scope = self.narrow(scope);
+        self.record_directory(&scope, &request.fingerprint())
+            .await?;
+        self.inner.record_pending(&scope, request).await
     }
 
     async fn pending(&self, scope: &ApprovalScope) -> adk_rust::Result<Vec<PendingApproval>> {
-        self.inner.pending(&self.narrow(scope)).await
+        let scope = self.narrow(scope);
+        let pending = self.inner.pending(&scope).await?;
+        for call in &pending {
+            if let Some(directory) = self.directory_of(&scope, &call.fingerprint).await? {
+                held_in_map().insert(
+                    (
+                        call.fingerprint.clone(),
+                        call.requested_at.timestamp_micros(),
+                    ),
+                    directory,
+                );
+            }
+        }
+        Ok(pending)
     }
 
     async fn decide(
@@ -202,9 +467,10 @@ impl ApprovalStore for ProjectApprovals {
         scope: &ApprovalScope,
         fingerprint: &str,
     ) -> adk_rust::Result<Option<adk_rust::ToolConfirmationDecision>> {
-        self.inner
-            .take_decision(&self.narrow(scope), fingerprint)
-            .await
+        Ok(self
+            .take_approval(scope, fingerprint)
+            .await?
+            .map(|approval| approval.decision))
     }
 
     async fn has_decision(
@@ -212,9 +478,12 @@ impl ApprovalStore for ProjectApprovals {
         scope: &ApprovalScope,
         fingerprint: &str,
     ) -> adk_rust::Result<bool> {
-        self.inner
-            .has_decision(&self.narrow(scope), fingerprint)
-            .await
+        let scope = self.narrow(scope);
+        let decided = self.inner.has_decision(&scope, fingerprint).await?;
+        if decided {
+            self.check_directory(&scope, fingerprint).await?;
+        }
+        Ok(decided)
     }
 
     async fn record_pending_keyed(
@@ -223,8 +492,10 @@ impl ApprovalStore for ProjectApprovals {
         fingerprint: &str,
         request: &adk_rust::ToolConfirmationRequest,
     ) -> adk_rust::Result<()> {
+        let scope = self.narrow(scope);
+        self.record_directory(&scope, fingerprint).await?;
         self.inner
-            .record_pending_keyed(&self.narrow(scope), fingerprint, request)
+            .record_pending_keyed(&scope, fingerprint, request)
             .await
     }
 
@@ -233,9 +504,13 @@ impl ApprovalStore for ProjectApprovals {
         scope: &ApprovalScope,
         fingerprint: &str,
     ) -> adk_rust::Result<Option<ToolApproval>> {
-        self.inner
-            .take_approval(&self.narrow(scope), fingerprint)
-            .await
+        let scope = self.narrow(scope);
+        self.check_directory(&scope, fingerprint).await?;
+        let approval = self.inner.take_approval(&scope, fingerprint).await?;
+        if approval.is_some() {
+            self.forget_directory(&scope, fingerprint).await;
+        }
+        Ok(approval)
     }
 
     async fn create_request(
@@ -296,14 +571,46 @@ pub async fn unscoped_pending(cfg: &RuntimeConfig) -> usize {
 }
 
 /// A read ledger narrowed to one project, as [`ProjectApprovals`] narrows the
-/// approval store: files are recorded by their path in the workspace, so a
-/// read in one project must not license an edit of the same path in another.
-struct ProjectReads {
-    inner: Arc<adk_harness::SqliteReadRecords>,
+/// approval store, so a read in one project never licenses an edit of the
+/// same path in another.
+///
+/// The file tools record a file by its path in their workspace, the working
+/// directory, which may be a subdirectory of the project. Each path is kept
+/// by its place in the project instead: `notes.md` read in `sub` is
+/// `sub/notes.md`, so it never licenses an edit of the root's `notes.md` by a
+/// run in the root.
+pub(crate) struct ProjectReads {
+    inner: Arc<dyn adk_devtools::ReadLedger>,
     project_root: PathBuf,
+    /// The workspace's place in the project, `/`-separated; empty at its
+    /// root, and the whole path for a workspace outside it.
+    prefix: String,
 }
 
 impl ProjectReads {
+    /// `inner`, as the file tools of `workspace` in `project_root`'s project
+    /// see it.
+    pub(crate) fn new(
+        inner: Arc<dyn adk_devtools::ReadLedger>,
+        project_root: &Path,
+        workspace: &Path,
+    ) -> Self {
+        let prefix = match workspace.strip_prefix(project_root) {
+            Ok(place) => place
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/"),
+            // Absolute, so no place in the project spells it.
+            Err(_) => workspace.to_string_lossy().into_owned(),
+        };
+        Self {
+            inner,
+            project_root: project_root.to_path_buf(),
+            prefix,
+        }
+    }
+
     fn narrow(&self, scope: &adk_devtools::ReadScope) -> adk_devtools::ReadScope {
         adk_devtools::ReadScope::new(
             project_app(&scope.app, &self.project_root),
@@ -311,6 +618,15 @@ impl ProjectReads {
             scope.session.clone(),
             scope.agent.clone(),
         )
+    }
+
+    /// `path`, a path in the workspace, as a path in the project.
+    fn in_project(&self, path: &str) -> String {
+        if self.prefix.is_empty() {
+            path.to_string()
+        } else {
+            format!("{}/{path}", self.prefix)
+        }
     }
 }
 
@@ -322,7 +638,9 @@ impl adk_devtools::ReadLedger for ProjectReads {
         path: &str,
         sha256: &str,
     ) -> adk_rust::Result<()> {
-        self.inner.record(&self.narrow(scope), path, sha256).await
+        self.inner
+            .record(&self.narrow(scope), &self.in_project(path), sha256)
+            .await
     }
 
     async fn digest(
@@ -330,11 +648,15 @@ impl adk_devtools::ReadLedger for ProjectReads {
         scope: &adk_devtools::ReadScope,
         path: &str,
     ) -> adk_rust::Result<Option<String>> {
-        self.inner.digest(&self.narrow(scope), path).await
+        self.inner
+            .digest(&self.narrow(scope), &self.in_project(path))
+            .await
     }
 
     async fn forget(&self, scope: &adk_devtools::ReadScope, path: &str) -> adk_rust::Result<()> {
-        self.inner.forget(&self.narrow(scope), path).await
+        self.inner
+            .forget(&self.narrow(scope), &self.in_project(path))
+            .await
     }
 }
 
@@ -371,14 +693,18 @@ pub async fn init_read_records() -> Result<()> {
     Ok(())
 }
 
-/// The durable read records of `project_root`'s project, when this process
-/// holds or resumes calls.
-pub fn read_records(project_root: &Path) -> Option<Arc<dyn adk_devtools::ReadLedger>> {
+/// The durable read records of `project_root`'s project, as the file tools of
+/// `workspace` see them, when this process holds or resumes calls.
+pub fn read_records(
+    project_root: &Path,
+    workspace: &Path,
+) -> Option<Arc<dyn adk_devtools::ReadLedger>> {
     READS.get().map(|(records, _)| {
-        Arc::new(ProjectReads {
-            inner: records.clone(),
-            project_root: project_root.to_path_buf(),
-        }) as Arc<dyn adk_devtools::ReadLedger>
+        Arc::new(ProjectReads::new(
+            records.clone() as Arc<dyn adk_devtools::ReadLedger>,
+            project_root,
+            workspace,
+        )) as Arc<dyn adk_devtools::ReadLedger>
     })
 }
 
@@ -501,6 +827,18 @@ pub fn pending_json(pending: &[PendingApproval]) -> Vec<Value> {
                         .collect::<Vec<_>>()
                 );
             }
+            // Where the call acts: it resumes only from the directory it was
+            // held in, and a file tool's relative paths name files there.
+            if let Some(directory) = held_directory(call) {
+                let paths = super::sandbox::edit_paths(&call.request.tool_name, &entry["args"])
+                    .iter()
+                    .map(|path| directory.join(path).display().to_string())
+                    .collect::<Vec<_>>();
+                entry["directory"] = json!(directory.display().to_string());
+                if !paths.is_empty() {
+                    entry["paths"] = json!(paths);
+                }
+            }
             // Why the approval reviewer passed the call on, when it did in this process.
             if let Some(note) = super::reviewer::peek_note(&call.fingerprint) {
                 entry["reviewer"] = json!(note);
@@ -510,18 +848,26 @@ pub fn pending_json(pending: &[PendingApproval]) -> Vec<Value> {
         .collect()
 }
 
-/// One line of a text listing: the arguments redacted before they are cut, so
-/// a cut never leaves part of a secret.
-fn listed_line(
-    number: &Value,
-    tool: &str,
-    args: &Value,
-    kinds: &[SecretKind],
-    reviewer: Option<&str>,
-) -> String {
-    let (args, more) = secrets::redact_json(args);
+/// One entry of a text listing, from its JSON form: the arguments redacted
+/// before they are cut, so a cut never leaves part of a secret, then where
+/// the call acts and why the reviewer passed it on.
+fn listed_line(call: &Value) -> String {
+    let kinds = call["redacted"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(|name| {
+            SecretKind::ALL
+                .into_iter()
+                .find(|kind| kind.as_str() == name)
+        })
+        .collect::<Vec<_>>();
+    let (args, more) = secrets::redact_json(&call["args"]);
     let mut line = format!(
-        "  {number}. {tool} {}",
+        "  {}. {} {}",
+        call["number"],
+        call["tool"].as_str().unwrap_or("?"),
         crate::text::truncate(&args.to_string(), 200, "…")
     );
     let kinds = kinds.iter().chain(&more).copied().collect::<Vec<_>>();
@@ -532,13 +878,38 @@ fn listed_line(
         ));
     }
     line.push('\n');
-    if let Some(note) = reviewer {
+    if let Some(place) = place_line(call) {
+        line.push_str(&place);
+    }
+    if let Some(note) = call["reviewer"].as_str() {
         line.push_str(&format!(
             "     the approval reviewer passed it to you: {}\n",
             crate::text::truncate(note, 200, "…")
         ));
     }
     line
+}
+
+/// The line of a text listing that says where `call`, as [`pending_json`]
+/// lists it, acts: the directory it was held in and, for a file tool, the
+/// paths it names there. `None` for a call held before directories were
+/// recorded.
+pub fn place_line(call: &Value) -> Option<String> {
+    let directory = call["directory"].as_str()?;
+    let paths = call["paths"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    Some(if paths.is_empty() {
+        format!("     held in {directory}\n")
+    } else {
+        format!(
+            "     held in {directory}; acts on {}\n",
+            crate::text::truncate(&paths.join(", "), 400, "…")
+        )
+    })
 }
 
 /// The heading of a listing of `count` calls held in `cfg`'s project.
@@ -549,47 +920,23 @@ fn held_heading(cfg: &RuntimeConfig, count: usize) -> String {
     )
 }
 
-/// The held calls as text, with the project they were held in and the
-/// commands that continue `cfg`'s run there.
+/// The held calls as text, with the project and directory they were held in
+/// and the commands that continue `cfg`'s run there.
 pub fn pending_text(cfg: &RuntimeConfig, pending: &[PendingApproval]) -> String {
-    let mut out = held_heading(cfg, pending.len());
-    for (index, call) in pending.iter().enumerate() {
-        out.push_str(&listed_line(
-            &json!(index + 1),
-            &call.request.tool_name,
-            &call.request.args,
-            &[],
-            super::reviewer::peek_note(&call.fingerprint).as_deref(),
-        ));
-    }
-    out.push_str(&decide_hint(cfg));
-    out
+    pending_text_from_json(cfg, &pending_json(pending))
 }
 
 /// [`pending_text`] from the output's JSON list.
 pub fn pending_text_from_json(cfg: &RuntimeConfig, pending: &[Value]) -> String {
     let mut out = held_heading(cfg, pending.len());
     for call in pending {
-        let kinds = call["redacted"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .filter_map(|name| {
-                SecretKind::ALL
-                    .into_iter()
-                    .find(|kind| kind.as_str() == name)
-            })
-            .collect::<Vec<_>>();
-        out.push_str(&listed_line(
-            &call["number"],
-            call["tool"].as_str().unwrap_or("?"),
-            &call["args"],
-            &kinds,
-            call["reviewer"].as_str(),
-        ));
+        out.push_str(&listed_line(call));
     }
-    out.push_str(&decide_hint(cfg));
+    let directories = pending
+        .iter()
+        .filter_map(|call| call["directory"].as_str())
+        .collect::<Vec<_>>();
+    out.push_str(&decide_hint(cfg, &directories));
     out
 }
 
@@ -605,12 +952,29 @@ pub fn approvals_command(cfg: &RuntimeConfig) -> String {
     }
 }
 
-/// How to decide and continue `cfg`'s held calls.
-fn decide_hint(cfg: &RuntimeConfig) -> String {
+/// How to decide and continue `cfg`'s held calls, held in `directories`: a
+/// call is decided anywhere in its project and resumed only from the
+/// directory it was held in.
+fn decide_hint(cfg: &RuntimeConfig, directories: &[&str]) -> String {
     let command = approvals_command(cfg);
+    let mut elsewhere = directories
+        .iter()
+        .copied()
+        .filter(|directory| Path::new(directory) != cfg.work_dir)
+        .collect::<Vec<_>>();
+    elsewhere.sort_unstable();
+    elsewhere.dedup();
+    let from = if elsewhere.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " from the directory the calls were held in ({})",
+            elsewhere.join(", ")
+        )
+    };
     format!(
-        "Decide from that directory with `{command} approve N` or `{command} deny N`, then \
-         continue with `{command} resume`."
+        "Decide in that project with `{command} approve N` or `{command} deny N`, then continue \
+         with `{command} resume`{from}."
     )
 }
 
@@ -681,8 +1045,17 @@ pub async fn decide(
             call.request.tool_name
         ));
     }
+    let from = held_directory(&call)
+        .filter(|directory| *directory != cfg.work_dir)
+        .map(|directory| {
+            format!(
+                " from {}, the directory it was held in",
+                directory.display()
+            )
+        })
+        .unwrap_or_default();
     Ok(format!(
-        "{decided} {}. Continue the run with `{} resume`.",
+        "{decided} {}. Continue the run with `{} resume`{from}.",
         call.request.tool_name,
         approvals_command(cfg)
     ))
@@ -738,7 +1111,7 @@ pub async fn clear(
     project_root: &Path,
     reason: &str,
 ) -> Result<usize> {
-    let store = ProjectApprovals::new(init().await?, project_root);
+    let store = project_store(project_root).await?;
     let scope = ApprovalScope::new(app_name, user_id, session_id);
     let pending = store
         .pending(&scope)
@@ -1215,15 +1588,24 @@ async fn kept_events(cfg: &RuntimeConfig) -> Result<Option<Vec<adk_rust::Event>>
     Ok(events)
 }
 
-/// Checks that `cfg`'s session can be resumed: its history, in `sessions` or
-/// in the kept copy, has a call held for approval.
+/// Checks that `cfg`'s session can be resumed from `cfg`'s working directory:
+/// its history, in `sessions` or in the kept copy, has a call held for
+/// approval, and no call that would run was held in another directory.
+///
+/// A held call the store keeps only under the key used before the project was
+/// part of it (an earlier 2.2.0 build) is held again under the project's key,
+/// recording this directory, and the resume stops so it is listed and decided
+/// first. Its earlier entry, and any decision it had, is closed.
 ///
 /// The errors name no file or database, as the server answers with them.
 ///
 /// # Errors
 ///
 /// Returns an error naming why not: no history in the backend the session was
-/// held in, or no held call left in it.
+/// held in, or no held call left in it; an [`input
+/// error`](crate::error::input_error) naming the directory to resume from
+/// when an approved or undecided call was held in another; or the
+/// [`HELD_MESSAGE`] error when calls were held again under the project.
 pub async fn resumable(cfg: &RuntimeConfig, sessions: &Arc<dyn SessionService>) -> Result<()> {
     let events = match events_in(cfg, sessions.as_ref()).await {
         Some(events) => Some(events),
@@ -1247,12 +1629,183 @@ pub async fn resumable(cfg: &RuntimeConfig, sessions: &Arc<dyn SessionService>) 
             )
         });
     };
-    if adk_rust::held_tool_calls(&events, worker_agent_name(cfg), "").is_empty() {
+    let held = adk_rust::held_tool_calls(&events, worker_agent_name(cfg), "");
+    if held.is_empty() {
         return Err(anyhow!(
             "session '{}' has no held call left to resume; `zavora-cli approvals list` shows \
              what is waiting for a decision",
             cfg.session_id
         ));
     }
+    let adopted = hold_again(cfg, &held).await?;
+    if adopted > 0 {
+        return Err(anyhow!(
+            "{HELD_MESSAGE}: {adopted} call(s) of session '{}' were held by an earlier 2.2.0 \
+             build and are held again in {}; list and decide them (`{} list`), then resume",
+            cfg.session_id,
+            cfg.project_root.display(),
+            approvals_command(cfg)
+        ));
+    }
+    resumes_here(cfg, &held).await
+}
+
+/// Refuses a run of `cfg`'s session from its working directory when the
+/// session's history holds an approved or undecided call that was held in
+/// another directory: the run would resume it here, where its relative paths
+/// name other files. A no-op in a process that keeps no held calls.
+///
+/// # Errors
+///
+/// Returns an [`input error`](crate::error::input_error) naming the directory
+/// to run from, or an error when the store cannot be read.
+pub async fn runs_here(cfg: &RuntimeConfig, sessions: &dyn SessionService) -> Result<()> {
+    if STORE.get().is_none() {
+        return Ok(());
+    }
+    let Some(events) = events_in(cfg, sessions).await else {
+        return Ok(());
+    };
+    let held = adk_rust::held_tool_calls(&events, worker_agent_name(cfg), "");
+    if held.is_empty() {
+        return Ok(());
+    }
+    resumes_here(cfg, &held).await
+}
+
+/// Holds again under `cfg`'s project the calls of `held` that the store keeps
+/// only under the key used before the project was part of it, recording
+/// `cfg`'s working directory, and closes their earlier entries. A decision
+/// made under the earlier key is not carried over: it was made without the
+/// project or the directory, so the call is decided again. Returns how many
+/// calls it held again.
+async fn hold_again(cfg: &RuntimeConfig, held: &[adk_rust::HeldToolCall]) -> Result<usize> {
+    let (inner, pool) = opened().await?;
+    let earlier = scope(cfg);
+    let store =
+        ProjectApprovals::new(inner.clone(), &cfg.project_root).held_in(pool, &cfg.work_dir);
+    let project = store.narrow(&earlier);
+    let failed = |error: adk_rust::AdkError| anyhow!("failed to read held calls: {error}");
+    let waiting_earlier = inner.pending(&earlier).await.map_err(failed)?;
+    let waiting_here = inner.pending(&project).await.map_err(failed)?;
+    let mut adopted = 0;
+    for call in held {
+        let fingerprint = call.request.fingerprint();
+        let kept_earlier = waiting_earlier
+            .iter()
+            .any(|waiting| waiting.fingerprint == fingerprint)
+            || inner
+                .has_decision(&earlier, &fingerprint)
+                .await
+                .map_err(failed)?;
+        let kept_here = waiting_here
+            .iter()
+            .any(|waiting| waiting.fingerprint == fingerprint)
+            || inner
+                .has_decision(&project, &fingerprint)
+                .await
+                .map_err(failed)?;
+        if !kept_earlier || kept_here {
+            continue;
+        }
+        let moved = |error: adk_rust::AdkError| anyhow!("failed to hold a call again: {error}");
+        store
+            .record_pending(&earlier, &call.request)
+            .await
+            .map_err(moved)?;
+        inner
+            .decide(
+                &earlier,
+                &fingerprint,
+                ToolApproval::deny().with_message("held again under its project"),
+            )
+            .await
+            .map_err(moved)?;
+        inner
+            .take_approval(&earlier, &fingerprint)
+            .await
+            .map_err(moved)?;
+        adopted += 1;
+    }
+    Ok(adopted)
+}
+
+/// Refuses to resume `cfg`'s session from its working directory when a call
+/// of `held` that would run, approved or undecided, was held in another: its
+/// relative paths name files in the directory it was held in. A denied call
+/// runs nothing, so it resumes anywhere.
+async fn resumes_here(cfg: &RuntimeConfig, held: &[adk_rust::HeldToolCall]) -> Result<()> {
+    let (inner, pool) = opened().await?;
+    let store = ProjectApprovals::new(inner, &cfg.project_root).with_directories(pool);
+    let project = store.narrow(&scope(cfg));
+    let failed = |error: anyhow::Error| anyhow!("failed to read held calls: {error}");
+    for call in held {
+        let fingerprint = call.request.fingerprint();
+        let Some(directory) = store
+            .directory_of(&project, &fingerprint)
+            .await
+            .map_err(|error| failed(error.into()))?
+        else {
+            continue;
+        };
+        if directory == cfg.work_dir
+            || store
+                .denied(&project, &fingerprint)
+                .await
+                .map_err(|error| failed(error.into()))?
+        {
+            continue;
+        }
+        let tool = &call.request.tool_name;
+        let paths = super::sandbox::edit_paths(tool, &call.request.args)
+            .iter()
+            .map(|path| directory.join(path).display().to_string())
+            .collect::<Vec<_>>();
+        let acts = if paths.is_empty() {
+            String::new()
+        } else {
+            format!(" on {}", paths.join(", "))
+        };
+        return Err(crate::error::input_error(format!(
+            "session '{}' holds a {tool} call{acts} that was held in {}, and its relative paths \
+             name files in that directory, so it resumes only from there (this is {}). Resume \
+             it from {}",
+            cfg.session_id,
+            directory.display(),
+            cfg.work_dir.display(),
+            directory.display()
+        )));
+    }
     Ok(())
+}
+
+/// Calls held in directories that no longer exist, one `(session,
+/// directory)` per call, for `cfg`'s application and user: a project moved or
+/// renamed while it held calls lists none of them, in its old place or its
+/// new one, until it is moved back.
+pub async fn held_in_missing_directories(cfg: &RuntimeConfig) -> Vec<(String, PathBuf)> {
+    let Ok((_, pool)) = opened().await else {
+        return Vec::new();
+    };
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT d.app_name, d.session_id, d.directory FROM zavora_held_directories d \
+         WHERE d.user_id = ? \
+         AND (EXISTS (SELECT 1 FROM adk_approval_pending p WHERE p.app_name = d.app_name \
+             AND p.user_id = d.user_id AND p.session_id = d.session_id \
+             AND p.fingerprint = d.fingerprint) \
+           OR EXISTS (SELECT 1 FROM adk_approval_decisions a WHERE a.app_name = d.app_name \
+             AND a.user_id = d.user_id AND a.session_id = d.session_id \
+             AND a.fingerprint = d.fingerprint)) \
+         ORDER BY d.directory, d.session_id",
+    )
+    .bind(&cfg.user_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap_or_default();
+    let app = format!("{}#project:", cfg.app_name);
+    rows.into_iter()
+        .filter(|(app_name, _, _)| app_name.starts_with(&app))
+        .map(|(_, session, directory)| (session, PathBuf::from(directory)))
+        .filter(|(_, directory)| !directory.exists())
+        .collect()
 }

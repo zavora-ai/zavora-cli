@@ -692,7 +692,15 @@ mod held_calls {
     ) -> std::result::Result<(), ApiError> {
         let pending = held::pending(cfg).await.map_err(internal)?;
         if pending.is_empty() {
-            return Ok(());
+            // An approved call held in another directory would run here.
+            return held::runs_here(cfg, state.session_service.as_ref())
+                .await
+                .map_err(|error| match crate::error::categorize_error(&error) {
+                    crate::error::ErrorCategory::Input => {
+                        api_error(StatusCode::BAD_REQUEST, error.to_string())
+                    }
+                    _ => internal(error),
+                });
         }
         Err(conflict(state, cfg, "", &pending))
     }
@@ -839,9 +847,20 @@ mod held_calls {
         // Resuming never creates a session: an empty message would start an
         // empty conversation. The session's history, in memory, in the
         // configured store or in its kept copy, must hold a call.
-        held::resumable(&cfg, &state.session_service)
-            .await
-            .map_err(|error| api_error(StatusCode::NOT_FOUND, error.to_string()))?;
+        if let Err(error) = held::resumable(&cfg, &state.session_service).await {
+            return Err(match crate::error::categorize_error(&error) {
+                // A call of an earlier build, held again here: decide it first.
+                crate::error::ErrorCategory::Held => match refuse_while_held(&state, &cfg).await {
+                    Err(conflict) => conflict,
+                    Ok(()) => api_error(StatusCode::CONFLICT, error.to_string()),
+                },
+                // A call held in another directory resumes only from there.
+                crate::error::ErrorCategory::Input => {
+                    api_error(StatusCode::BAD_REQUEST, error.to_string())
+                }
+                _ => api_error(StatusCode::NOT_FOUND, error.to_string()),
+            });
+        }
         let resumed = held::held_call_ids(&cfg, state.session_service.as_ref()).await;
         let response = complete_run(&state, cfg.clone(), None, started_at).await?;
         // An approved call that did not complete is not a successful resume.

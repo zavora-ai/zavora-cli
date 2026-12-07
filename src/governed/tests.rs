@@ -2239,3 +2239,143 @@ async fn held_calls_and_decisions_are_kept_per_project() {
         );
     }
 }
+
+/// D23 (2.2.0 release candidate 5): a held call records the directory it was
+/// held in, whose files its relative paths name. A process working in another
+/// directory of the project neither holds an identical call nor gets the
+/// call's decision; the decision stays for the directory it was held in, and
+/// listings name that directory.
+#[tokio::test]
+async fn a_call_runs_only_from_the_directory_it_was_held_in() {
+    use adk_rust::{ApprovalScope, ApprovalStore, ToolApproval};
+    let dir = tempfile::tempdir().unwrap();
+    let store = adk_session::SqliteApprovalStore::new(&format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("approvals.db").display()
+    ))
+    .await
+    .unwrap();
+    store.migrate().await.unwrap();
+    let pool = store.pool().clone();
+    held::prepare_directories(&pool).await.unwrap();
+    let inner: Arc<dyn ApprovalStore> = Arc::new(store);
+    let project = std::path::Path::new("/work/r");
+    let (sub, root) = (project.join("sub"), project.to_path_buf());
+    let in_sub = held::ProjectApprovals::new(inner.clone(), project).held_in(pool.clone(), &sub);
+    let in_root = held::ProjectApprovals::new(inner.clone(), project).held_in(pool.clone(), &root);
+    let listing = held::ProjectApprovals::new(inner.clone(), project).with_directories(pool);
+    let scope = ApprovalScope::new("zavora-cli", "user", "default-session");
+    let request = ToolConfirmationRequest::new(
+        "write_file",
+        json!({ "path": "notes.md", "content": "rewritten" }),
+    );
+    let fingerprint = request.fingerprint();
+
+    in_sub.record_pending(&scope, &request).await.unwrap();
+    let pending = listing.pending(&scope).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(held::held_directory(&pending[0]), Some(sub.clone()));
+    let listed = held::pending_json(&pending);
+    assert_eq!(listed[0]["directory"], json!(sub.display().to_string()));
+    assert_eq!(
+        listed[0]["paths"],
+        json!([sub.join("notes.md").display().to_string()])
+    );
+    // One decision would answer both calls, in one directory.
+    let error = in_root.record_pending(&scope, &request).await.unwrap_err();
+    assert!(error.to_string().contains("/work/r/sub"), "{error}");
+
+    listing
+        .decide(&scope, &fingerprint, ToolApproval::approve())
+        .await
+        .unwrap();
+    for refused in [
+        in_root.has_decision(&scope, &fingerprint).await.map(|_| ()),
+        in_root
+            .take_approval(&scope, &fingerprint)
+            .await
+            .map(|_| ()),
+    ] {
+        let error = refused.unwrap_err().to_string();
+        assert!(
+            error.contains("held in /work/r/sub") && error.contains("Resume it from /work/r/sub"),
+            "{error}"
+        );
+    }
+    assert!(in_sub.has_decision(&scope, &fingerprint).await.unwrap());
+    assert_eq!(
+        in_sub
+            .take_approval(&scope, &fingerprint)
+            .await
+            .unwrap()
+            .map(|approval| approval.decision),
+        Some(adk_rust::ToolConfirmationDecision::Approve)
+    );
+
+    // Once its decision is taken, the call's directory is gone with it.
+    in_root.record_pending(&scope, &request).await.unwrap();
+    let pending = listing.pending(&scope).await.unwrap();
+    assert_eq!(held::held_directory(&pending[0]), Some(root));
+
+    // A denial runs nothing, so it is given in any directory.
+    let other = ToolConfirmationRequest::new("write_file", json!({ "path": "other.md" }));
+    in_sub.record_pending(&scope, &other).await.unwrap();
+    listing
+        .decide(&scope, &other.fingerprint(), ToolApproval::deny())
+        .await
+        .unwrap();
+    assert!(
+        in_root
+            .has_decision(&scope, &other.fingerprint())
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        in_root
+            .take_approval(&scope, &other.fingerprint())
+            .await
+            .unwrap()
+            .map(|approval| approval.decision),
+        Some(adk_rust::ToolConfirmationDecision::Deny)
+    );
+}
+
+/// D23: the file tools record a read by its path in their workspace; the
+/// project's read records key it by its path in the project, so a read of
+/// `notes.md` in `sub` licenses an edit of `sub/notes.md` from the root and
+/// never one of the root's `notes.md`.
+#[tokio::test]
+async fn a_read_in_a_subdirectory_never_licenses_an_edit_at_the_root() {
+    use adk_devtools::{InMemoryReadLedger, ReadLedger, ReadScope};
+    let inner: Arc<dyn ReadLedger> = Arc::new(InMemoryReadLedger::new());
+    let project = std::path::Path::new("/work/r");
+    let in_sub = held::ProjectReads::new(inner.clone(), project, &project.join("sub"));
+    let in_root = held::ProjectReads::new(inner.clone(), project, project);
+    let elsewhere = held::ProjectReads::new(
+        inner.clone(),
+        std::path::Path::new("/work/other"),
+        std::path::Path::new("/work/other"),
+    );
+    let scope = ReadScope::new("zavora-cli", "user", "default-session", "assistant");
+
+    in_sub.record(&scope, "notes.md", "digest").await.unwrap();
+    assert_eq!(
+        in_sub.digest(&scope, "notes.md").await.unwrap().as_deref(),
+        Some("digest")
+    );
+    assert_eq!(in_root.digest(&scope, "notes.md").await.unwrap(), None);
+    assert_eq!(
+        in_root
+            .digest(&scope, "sub/notes.md")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("digest")
+    );
+    assert_eq!(
+        elsewhere.digest(&scope, "sub/notes.md").await.unwrap(),
+        None
+    );
+    in_root.forget(&scope, "sub/notes.md").await.unwrap();
+    assert_eq!(in_sub.digest(&scope, "notes.md").await.unwrap(), None);
+}

@@ -112,6 +112,14 @@ with the same session id neither appears here nor answers a request with
 the call's fingerprint — the agent, the tool, its publisher and the exact
 arguments — and to the session it was held in.
 
+A held call also records the server's working directory, against which its
+relative paths resolve, and only a server (or `zavora-cli approvals resume`)
+working in that directory resumes it: a server started in another directory of
+the project answers `400` naming the directory, for a resume or for a new
+prompt that would resume the call, before any model call. Each listed call
+carries `directory` and, for a file tool, `paths`
+([`HEADLESS.md`](HEADLESS.md#held-calls)).
+
 Resuming continues the session's history, so held calls survive a restart of
 the server:
 
@@ -154,7 +162,9 @@ outside the sandbox; without a token, any local process could give it.
       "tool": "write_file",
       "args": { "path": "release-notes.md", "content": "…" },
       "fingerprint": "…",
-      "requested_at": "2026-12-07T09:30:00+00:00"
+      "requested_at": "2026-12-07T09:30:00+00:00",
+      "directory": "/srv/app",
+      "paths": ["/srv/app/release-notes.md"]
     }
   ]
 }
@@ -195,7 +205,10 @@ An approval is refused while the kill switch is on; a denial is recorded.
 ### `POST /v1/sessions/{id}/resume`
 
 Continues session `{id}`; the optional body names the user (`{"user_id": "…"}`).
-Response: the `/v1/ask` response, or `409` when calls are held again. A session
+Response: the `/v1/ask` response, or `409` when calls are held again, including
+a call an earlier 2.2.0 build held, which the resume holds again under the
+project. A server working in another directory than the one an approved or
+undecided call was held in answers `400`, naming that directory. A session
 with nothing to resume answers `404` without a model call: one the server has
 neither in its sessions nor in a kept copy, or one with no held call left; its
 `error` names no file on the server. An approved call that does not complete
@@ -209,7 +222,7 @@ approval is used up.
 | Code | When |
 |---:|---|
 | `200` | The run finished; a decision was recorded; the list was read |
-| `400` | Empty prompt, prompt over the limit, an input guardrail refusal, or an invalid body (not JSON, or not the fields the endpoint takes), always as `{"error": "..."}` |
+| `400` | Empty prompt, prompt over the limit, an input guardrail refusal, or an invalid body (not JSON, or not the fields the endpoint takes); a resume, or a prompt that would resume a call, from another directory than the one the call was held in; always as `{"error": "..."}` |
 | `401` | A token is configured and the request does not present it |
 | `403` | A decision on a server without `ZAVORA_SERVER_AUTH_TOKEN`; an output guardrail refusal |
 | `404` | No such held call in the named session; resuming a session with nothing to resume |

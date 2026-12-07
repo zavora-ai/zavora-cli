@@ -1620,6 +1620,16 @@ impl ServerUnderTest {
 
     /// The server with `token` as its `ZAVORA_SERVER_AUTH_TOKEN`, or none.
     fn start_with(home: &std::path::Path, url: &str, token: Option<&str>) -> Self {
+        Self::start_in(home, home, url, token)
+    }
+
+    /// [`Self::start_with`], working in `dir`.
+    fn start_in(
+        home: &std::path::Path,
+        dir: &std::path::Path,
+        url: &str,
+        token: Option<&str>,
+    ) -> Self {
         // An ephemeral port, released for the server to bind.
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .and_then(|listener| listener.local_addr())
@@ -1640,7 +1650,7 @@ impl ServerUnderTest {
                 "--port",
                 &port.to_string(),
             ])
-            .current_dir(home)
+            .current_dir(dir)
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", home)
@@ -2024,11 +2034,16 @@ impl McpClient {
     /// Starts `zavora-cli ARGS` in `home` as an MCP server, its stderr kept in
     /// `home/NAME.stderr`.
     fn launch(home: &std::path::Path, args: &[&str], name: &str) -> Self {
+        Self::launch_in(home, home, args, name)
+    }
+
+    /// [`Self::launch`], working in `dir`.
+    fn launch_in(home: &std::path::Path, dir: &std::path::Path, args: &[&str], name: &str) -> Self {
         use std::io::BufRead;
         let stderr = home.join(format!("{name}.stderr"));
         let mut child = Command::new(env!("CARGO_BIN_EXE_zavora-cli"))
             .args(args)
-            .current_dir(home)
+            .current_dir(dir)
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", home)
@@ -2423,9 +2438,26 @@ fn wait_for_run(
     run_id: &str,
     wanted: &str,
 ) -> serde_json::Value {
+    wait_for_run_at(home, home, url, run_id, wanted)
+}
+
+/// [`wait_for_run`] from the directory `dir`, where the run was spawned.
+fn wait_for_run_at(
+    home: &std::path::Path,
+    dir: &std::path::Path,
+    url: &str,
+    run_id: &str,
+    wanted: &str,
+) -> serde_json::Value {
     let started = Instant::now();
     loop {
-        let status = zavora_mocked(home, url, &["agents", "status", run_id, "--json"]);
+        let status = zavora_mocked_at(
+            home,
+            dir,
+            url,
+            Some("ask"),
+            &["agents", "status", run_id, "--json"],
+        );
         assert_exit(&status, 0);
         let run = stdout_json(&status)["run"].clone();
         if run["status"] == wanted {
@@ -2787,4 +2819,589 @@ fn the_chat_decides_a_waiting_run_on_the_approval_card_and_resumes_it() {
         1,
         "the stand-in was asked for the call again"
     );
+}
+
+/// A git project whose root is a fresh `HOME`, with a `sub` directory; the
+/// root and `sub` each have a `notes.txt` the stand-in edits. Returns the
+/// canonical root and `sub`.
+fn project_with_subdirectory() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    std::fs::create_dir(root.join("sub")).unwrap();
+    std::fs::write(root.join("notes.txt"), "root\nbeta\n").unwrap();
+    std::fs::write(root.join("sub/notes.txt"), "sub\nbeta\n").unwrap();
+    let sub = root.join("sub");
+    (home, root, sub)
+}
+
+/// Runs `statements` on `home`'s approval store.
+fn on_approval_store(home: &std::path::Path, statements: &[&'static str]) {
+    let url = format!(
+        "sqlite://{}",
+        home.join(".zavora").join("approvals.db").display()
+    );
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+            for statement in statements {
+                sqlx::query(*statement).execute(&pool).await.unwrap();
+            }
+            pool.close().await;
+        });
+}
+
+/// D23 (2.2.0 release candidate 5): a held edit's relative path names a file
+/// in the directory it was held in. From a subdirectory to the root and back,
+/// the call is listed (with its directory and the file it acts on) and decided
+/// anywhere in the project; a resume, or a new prompt that would resume it,
+/// from another directory is refused with exit 42 naming the directory
+/// without calling the model; and the resume from the directory it was held
+/// in edits the file the model read.
+#[test]
+fn a_held_call_resumes_only_from_the_directory_it_was_held_in() {
+    for held_in_sub in [true, false] {
+        let (home, root, sub) = project_with_subdirectory();
+        let (held_in, other) = if held_in_sub {
+            (sub.clone(), root.clone())
+        } else {
+            (root.clone(), sub.clone())
+        };
+        let mock = MockAnthropic::start();
+        let held = zavora_mocked_at(
+            home.path(),
+            &held_in,
+            &mock.url,
+            Some("ask"),
+            &["ask", "edit the notes"],
+        );
+        assert_exit(&held, 20);
+        let acts_on = format!(
+            "held in {}; acts on {}",
+            held_in.display(),
+            held_in.join("notes.txt").display()
+        );
+        assert!(
+            String::from_utf8_lossy(&held.stdout).contains(&acts_on),
+            "{}",
+            String::from_utf8_lossy(&held.stdout)
+        );
+
+        let listed = zavora_mocked_at(home.path(), &other, &mock.url, None, &["approvals", "list"]);
+        assert_exit(&listed, 0);
+        let listing = String::from_utf8_lossy(&listed.stdout);
+        assert!(
+            listing.contains(&format!("Held for approval (1) in {}:", root.display()))
+                && listing.contains(&acts_on)
+                && listing.contains(&format!(
+                    "from the directory the calls were held in ({})",
+                    held_in.display()
+                )),
+            "{listing}"
+        );
+        let listed = zavora_mocked_at(
+            home.path(),
+            &other,
+            &mock.url,
+            None,
+            &["--output-format", "json", "approvals", "list"],
+        );
+        let call = stdout_json(&listed)["pending_approvals"][0].clone();
+        assert_eq!(call["directory"], held_in.display().to_string(), "{call}");
+        assert_eq!(
+            call["paths"],
+            serde_json::json!([held_in.join("notes.txt").display().to_string()]),
+            "{call}"
+        );
+
+        let approved = zavora_mocked_at(
+            home.path(),
+            &other,
+            &mock.url,
+            None,
+            &["approvals", "approve", "1"],
+        );
+        assert_exit(&approved, 0);
+        assert!(
+            String::from_utf8_lossy(&approved.stdout).contains(&format!(
+                "from {}, the directory it was held in",
+                held_in.display()
+            )),
+            "{}",
+            String::from_utf8_lossy(&approved.stdout)
+        );
+
+        // Neither a resume nor a new prompt there runs the approved call.
+        let requests = mock.requests();
+        for args in [&["approvals", "resume"][..], &["ask", "carry on"][..]] {
+            let refused = zavora_mocked_at(home.path(), &other, &mock.url, Some("ask"), args);
+            assert_exit(&refused, 42);
+            assert!(
+                stderr_of(&refused).contains(&format!("Resume it from {}", held_in.display())),
+                "{}",
+                stderr_of(&refused)
+            );
+        }
+        assert_eq!(mock.requests(), requests, "the model was called");
+        assert_eq!(
+            std::fs::read_to_string(root.join("notes.txt")).unwrap(),
+            "root\nbeta\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(sub.join("notes.txt")).unwrap(),
+            "sub\nbeta\n"
+        );
+
+        assert_exit(
+            &zavora_mocked_at(
+                home.path(),
+                &held_in,
+                &mock.url,
+                None,
+                &["approvals", "resume"],
+            ),
+            0,
+        );
+        let edited = if held_in_sub {
+            "sub\ngamma\n"
+        } else {
+            "root\ngamma\n"
+        };
+        let untouched = if held_in_sub {
+            "root\nbeta\n"
+        } else {
+            "sub\nbeta\n"
+        };
+        assert_eq!(
+            std::fs::read_to_string(held_in.join("notes.txt")).unwrap(),
+            edited
+        );
+        assert_eq!(
+            std::fs::read_to_string(other.join("notes.txt")).unwrap(),
+            untouched
+        );
+    }
+}
+
+/// D23: the read records are the second defence. A held edit whose directory
+/// is not recorded (as an earlier 2.2.0 build held it), resumed from the root
+/// after the model read `sub/notes.txt`, finds no read of the root's
+/// `notes.txt`, even with the same content: the edit is refused, the resume
+/// fails with exit 12, and neither file changes.
+#[test]
+fn a_read_in_a_subdirectory_never_licenses_an_edit_at_the_root() {
+    let (home, root, sub) = project_with_subdirectory();
+    // The same content, so only the read's path tells the files apart.
+    std::fs::write(root.join("notes.txt"), "sub\nbeta\n").unwrap();
+    let mock = MockAnthropic::start();
+    assert_exit(
+        &zavora_mocked_at(
+            home.path(),
+            &sub,
+            &mock.url,
+            Some("ask"),
+            &["ask", "edit the notes"],
+        ),
+        20,
+    );
+    assert_exit(
+        &zavora_mocked_at(
+            home.path(),
+            &root,
+            &mock.url,
+            None,
+            &["approvals", "approve", "1"],
+        ),
+        0,
+    );
+    on_approval_store(home.path(), &["DELETE FROM zavora_held_directories"]);
+    let resumed = zavora_mocked_at(
+        home.path(),
+        &root,
+        &mock.url,
+        None,
+        &["approvals", "resume"],
+    );
+    assert_exit(&resumed, 12);
+    assert!(
+        stderr_of(&resumed).contains("edit_file"),
+        "{}",
+        stderr_of(&resumed)
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("notes.txt")).unwrap(),
+        "sub\nbeta\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(sub.join("notes.txt")).unwrap(),
+        "sub\nbeta\n"
+    );
+}
+
+/// D22-a (2.2.0 release candidate 5): a call an earlier 2.2.0 build held,
+/// under the key used before the project was part of it, is held again under
+/// the project when its run is resumed. The resume stops with exit 20 without
+/// calling the model; the call is then listed, approved and resumed as any
+/// other, and nothing is left under the earlier key.
+#[test]
+fn a_call_held_by_an_earlier_build_is_held_again_when_resumed() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().canonicalize().unwrap();
+    let mock = MockAnthropic::start();
+    assert_exit(
+        &zavora_mocked(home.path(), &mock.url, &["ask", "write the file"]),
+        20,
+    );
+    on_approval_store(
+        home.path(),
+        &[
+            "UPDATE adk_approval_pending SET app_name = 'zavora-cli'",
+            "DELETE FROM zavora_held_directories",
+        ],
+    );
+    let listed = zavora_mocked(home.path(), &mock.url, &["approvals", "list"]);
+    assert_exit(&listed, 0);
+    assert!(
+        String::from_utf8_lossy(&listed.stdout).contains("No calls are held")
+            && stderr_of(&listed).contains("held by an earlier 2.2.0 build"),
+        "{}\n{}",
+        String::from_utf8_lossy(&listed.stdout),
+        stderr_of(&listed)
+    );
+
+    let requests = mock.requests();
+    let again = zavora_mocked(home.path(), &mock.url, &["approvals", "resume"]);
+    assert_exit(&again, 20);
+    assert!(
+        stderr_of(&again).contains("held again"),
+        "{}",
+        stderr_of(&again)
+    );
+    assert_eq!(mock.requests(), requests, "the model was called");
+
+    let listed = zavora_mocked(home.path(), &mock.url, &["approvals", "list"]);
+    let listing = String::from_utf8_lossy(&listed.stdout);
+    assert!(
+        listing.contains("Held for approval (1)")
+            && listing.contains(&format!(
+                "held in {}; acts on {}",
+                dir.display(),
+                dir.join("held.txt").display()
+            ))
+            && !stderr_of(&listed).contains("earlier 2.2.0 build"),
+        "{listing}\n{}",
+        stderr_of(&listed)
+    );
+    assert_exit(
+        &zavora_mocked(home.path(), &mock.url, &["approvals", "approve", "1"]),
+        0,
+    );
+    assert_exit(
+        &zavora_mocked(home.path(), &mock.url, &["approvals", "resume"]),
+        0,
+    );
+    assert_eq!(
+        std::fs::read_to_string(home.path().join("held.txt")).unwrap(),
+        "approved"
+    );
+}
+
+/// D23: a project moved while it holds a call lists it in neither place;
+/// `approvals list` reports the call and the directory it was held in until
+/// the project is moved back, where it is listed again.
+#[test]
+fn a_moved_project_reports_the_calls_it_holds() {
+    let home = tempfile::tempdir().unwrap();
+    let project = home.path().canonicalize().unwrap().join("project");
+    let moved = project.with_file_name("moved");
+    std::fs::create_dir_all(project.join(".git")).unwrap();
+    let mock = MockAnthropic::start();
+    assert_exit(
+        &zavora_mocked_at(
+            home.path(),
+            &project,
+            &mock.url,
+            Some("ask"),
+            &["ask", "write the file"],
+        ),
+        20,
+    );
+    std::fs::rename(&project, &moved).unwrap();
+    let listed = zavora_mocked_at(home.path(), &moved, &mock.url, None, &["approvals", "list"]);
+    assert_exit(&listed, 0);
+    assert!(
+        String::from_utf8_lossy(&listed.stdout).contains("No calls are held")
+            && stderr_of(&listed).contains(&format!(
+                "session 'default-session' in {}",
+                project.display()
+            ))
+            && stderr_of(&listed).contains("no longer exists"),
+        "{}\n{}",
+        String::from_utf8_lossy(&listed.stdout),
+        stderr_of(&listed)
+    );
+    std::fs::rename(&moved, &project).unwrap();
+    let listed = zavora_mocked_at(
+        home.path(),
+        &project,
+        &mock.url,
+        None,
+        &["approvals", "list"],
+    );
+    assert!(
+        String::from_utf8_lossy(&listed.stdout).contains("Held for approval (1)")
+            && !stderr_of(&listed).contains("no longer exists"),
+        "{}\n{}",
+        String::from_utf8_lossy(&listed.stdout),
+        stderr_of(&listed)
+    );
+}
+
+/// D23 on `server serve`: a call held by a server working in `sub` is not
+/// resumed by a server working in the root (400, naming `sub`), and a server
+/// started in `sub` resumes it there.
+#[test]
+fn the_server_resumes_a_call_only_from_the_directory_it_was_held_in() {
+    use serde_json::json;
+    let (home, root, sub) = project_with_subdirectory();
+    let mock = MockAnthropic::start();
+    let server = ServerUnderTest::start_in(home.path(), &sub, &mock.url, None);
+    let (status, body) = server.request(
+        "POST",
+        "/v1/ask",
+        None,
+        Some(json!({ "prompt": "edit the notes", "session_id": "d23" })),
+    );
+    assert_eq!(status, 409, "{body}\n{}", server.stderr());
+    assert_eq!(
+        body["pending_approvals"][0]["directory"],
+        sub.display().to_string(),
+        "{body}"
+    );
+    drop(server);
+    assert_exit(
+        &zavora_mocked_at(
+            home.path(),
+            &root,
+            &mock.url,
+            None,
+            &["--session-id", "d23", "approvals", "approve", "1"],
+        ),
+        0,
+    );
+
+    let server = ServerUnderTest::start_in(home.path(), &root, &mock.url, None);
+    let (status, body) = server.request("POST", "/v1/sessions/d23/resume", None, None);
+    assert_eq!(status, 400, "{body}\n{}", server.stderr());
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|error| error.contains(&format!("Resume it from {}", sub.display()))),
+        "{body}"
+    );
+    drop(server);
+    assert_eq!(
+        std::fs::read_to_string(root.join("notes.txt")).unwrap(),
+        "root\nbeta\n"
+    );
+
+    let server = ServerUnderTest::start_in(home.path(), &sub, &mock.url, None);
+    let (status, body) = server.request("POST", "/v1/sessions/d23/resume", None, None);
+    assert_eq!(status, 200, "{body}\n{}", server.stderr());
+    assert_eq!(
+        std::fs::read_to_string(sub.join("notes.txt")).unwrap(),
+        "sub\ngamma\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("notes.txt")).unwrap(),
+        "root\nbeta\n"
+    );
+}
+
+/// D23 on `mcp serve`: a call held by a server working in `sub` and approved
+/// is refused when a client calls it again through a server working in the
+/// root, naming `sub`, and runs once through a server working in `sub`.
+#[test]
+fn mcp_serve_runs_an_approved_call_only_from_the_directory_it_was_held_in() {
+    let (home, root, sub) = project_with_subdirectory();
+    let launch = |dir: &std::path::Path| {
+        let mut client = McpClient::launch_in(
+            home.path(),
+            dir,
+            &["--mode", "ask", "--session-id", "mcp-dir", "mcp", "serve"],
+            "mcp-dir",
+        );
+        let initialized = client.initialize(serde_json::json!({}));
+        assert!(initialized.get("result").is_some(), "{initialized}");
+        client
+    };
+    let args = serde_json::json!({ "path": "mcp.txt", "content": "x" });
+    let mut client = launch(&sub);
+    let id = client.call("write_file", args.clone());
+    let held = tool_text(&client.response(id));
+    assert!(
+        held.contains(&format!("held in {}", sub.display())),
+        "{held}"
+    );
+    drop(client);
+    let approved = Command::new(env!("CARGO_BIN_EXE_zavora-cli"))
+        .args(["--session-id", "mcp-dir", "approvals", "approve", "1"])
+        .current_dir(&root)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home.path())
+        .env("ZAVORA_PROVIDER", "ollama")
+        .env("OLLAMA_HOST", "http://127.0.0.1:9")
+        .stdin(Stdio::null())
+        .output()
+        .expect("approvals approve runs");
+    assert_eq!(approved.status.code(), Some(0), "{}", stderr_of(&approved));
+
+    let mut client = launch(&root);
+    let id = client.call("write_file", args.clone());
+    let refused = client.response(id);
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert!(
+        tool_text(&refused).contains(&format!("Resume it from {}", sub.display())),
+        "{refused}"
+    );
+    assert!(!root.join("mcp.txt").exists(), "the call ran in the root");
+    drop(client);
+
+    let mut client = launch(&sub);
+    let id = client.call("write_file", args);
+    let ran = client.response(id);
+    assert_ne!(ran["result"]["isError"], true, "{ran}");
+    assert_eq!(
+        std::fs::read_to_string(sub.join("mcp.txt")).unwrap_or_default(),
+        "x"
+    );
+}
+
+/// D23 on background agents: a run is kept in the directory it was spawned
+/// in (`.zavora/agent-runs.db` there), so the root does not find a run
+/// spawned in `sub`; from `sub` its held call is listed with the directory
+/// and the file it acts on, approved and resumed, and the worker, started in
+/// the run's workspace, writes in `sub`.
+#[test]
+fn a_background_agent_resumes_in_the_directory_it_was_held_in() {
+    let (home, root, sub) = project_with_subdirectory();
+    let mock = MockAnthropic::start();
+    let spawned = zavora_mocked_at(
+        home.path(),
+        &sub,
+        &mock.url,
+        Some("ask"),
+        &[
+            "--output-format",
+            "json",
+            "agents",
+            "spawn",
+            "--name",
+            "default",
+            "write the file",
+        ],
+    );
+    assert_exit(&spawned, 0);
+    let run_id = stdout_json(&spawned)["run"]["id"]
+        .as_str()
+        .expect("a run id")
+        .to_string();
+    wait_for_run_at(home.path(), &sub, &mock.url, &run_id, "awaiting_approval");
+    assert_exit(
+        &zavora_mocked_at(
+            home.path(),
+            &root,
+            &mock.url,
+            None,
+            &["agents", "resume", &run_id],
+        ),
+        42,
+    );
+    let listed = zavora_mocked_at(
+        home.path(),
+        &sub,
+        &mock.url,
+        None,
+        &["approvals", "list", "--run", &run_id],
+    );
+    assert!(
+        String::from_utf8_lossy(&listed.stdout).contains(&format!(
+            "held in {}; acts on {}",
+            sub.display(),
+            sub.join("held.txt").display()
+        )),
+        "{}",
+        String::from_utf8_lossy(&listed.stdout)
+    );
+    assert_exit(
+        &zavora_mocked_at(
+            home.path(),
+            &sub,
+            &mock.url,
+            None,
+            &["approvals", "approve", "1", "--run", &run_id],
+        ),
+        0,
+    );
+    assert_exit(
+        &zavora_mocked_at(
+            home.path(),
+            &sub,
+            &mock.url,
+            None,
+            &["agents", "resume", &run_id],
+        ),
+        0,
+    );
+    wait_for_run_at(home.path(), &sub, &mock.url, &run_id, "completed");
+    assert_eq!(
+        std::fs::read_to_string(sub.join("held.txt")).unwrap_or_default(),
+        "approved"
+    );
+    assert!(!root.join("held.txt").exists(), "the call ran in the root");
+}
+
+/// D23: a denied call runs nothing, so its session resumes from any directory
+/// of the project and the model reads the refusal.
+#[test]
+fn a_denied_call_resumes_from_any_directory() {
+    let (home, root, sub) = project_with_subdirectory();
+    let mock = MockAnthropic::start();
+    assert_exit(
+        &zavora_mocked_at(
+            home.path(),
+            &sub,
+            &mock.url,
+            Some("ask"),
+            &["ask", "write the file"],
+        ),
+        20,
+    );
+    assert_exit(
+        &zavora_mocked_at(
+            home.path(),
+            &root,
+            &mock.url,
+            None,
+            &["approvals", "deny", "1"],
+        ),
+        0,
+    );
+    let resumed = zavora_mocked_at(
+        home.path(),
+        &root,
+        &mock.url,
+        None,
+        &["approvals", "resume"],
+    );
+    assert_exit(&resumed, 0);
+    assert!(
+        mock.last_body().contains("tool_result"),
+        "the refusal did not reach the model"
+    );
+    assert!(!sub.join("held.txt").exists() && !root.join("held.txt").exists());
 }

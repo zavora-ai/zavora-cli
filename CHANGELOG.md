@@ -90,9 +90,18 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
   in `~/.zavora/approvals.db`, kept per project (the git root of the working
   directory, or the directory): a call is listed, decided and resumed only from
   its project and never stops a run in another project with the same session
-  id, `default-session` included, and listings name the project. The files a
-  session read are kept in `~/.zavora/read-records.db`, so an approved
-  `edit_file` runs in the process that resumes it; an approved call that does
+  id, `default-session` included, and listings name the project. Each held
+  call records the directory it was held in, where its relative paths
+  resolve: listings show it and the files a file tool acts on, and `approvals
+  resume`, or a new `ask` of the session, from another directory of the
+  project exits with code 42 naming the directory, before any model call. A
+  project moved while it holds calls is reported by `approvals list`. A call
+  held by an earlier 2.2.0 build, before the project was part of the key, is
+  held again under the project by `approvals resume` (exit code 20, no model
+  call). The files a session read are kept in `~/.zavora/read-records.db`, by
+  their path in the project, so an approved `edit_file` runs in the process
+  that resumes it and a read in a subdirectory never licenses an edit of the
+  same name elsewhere; an approved call that does
   not complete when resumed (a file changed since it was read, or its path
   became a link out of the workspace) fails the resume with exit code 12,
   naming the call, and uses up its approval. `approvals resume` without `--mode` continues in the mode the run held
@@ -104,7 +113,10 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
   `GET /v1/approvals`, `POST /v1/approvals/{id}/approve` and `/deny`, and
   `POST /v1/sessions/{id}/resume` list, decide and continue the run, deciding
   through the same store as `zavora-cli approvals`. Decisions are scoped to the
-  session they name and the server's project; the decision endpoints need `ZAVORA_SERVER_AUTH_TOKEN`,
+  session they name and the server's project, and a call resumes only on a
+  server working in the directory it was held in (`400` naming the directory
+  otherwise); listed calls carry `directory` and `paths`. The decision
+  endpoints need `ZAVORA_SERVER_AUTH_TOKEN`,
   and without it the `409` names the `zavora-cli --session-id S approvals`
   command instead. A resumed approved call that does not complete answers
   `422`.
@@ -120,7 +132,8 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
   session, agent, worktree, mode and model routes, and the Workspace resumes
   the run once every call is decided; an approved call that does not complete
   when resumed marks the run `failed`. A run's calls are held under its
-  project, which listings and the approval card name. No tool decides or
+  project, which listings and the approval card name, with the directory each
+  call was held in and the files it acts on. No tool decides or
   resumes a held call;
   `agents cancel` clears a waiting run's held calls. `agents retry` still
   starts a run over.
@@ -229,12 +242,23 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
   Before, an aliased MCP tool reported itself as a built-in, so approvals and
   audit records could not bind to the server that published it.
 - The approval reviewer and `--approve-tool` cannot loosen what a person
-  decides: the reviewer never receives a recursive delete, `git reset --hard`,
-  a force push, `sudo` or a publish command, wherever in the command and
-  however it is spelled or wrapped (`env -u HOME git clean`, `\git`,
-  `sh -o errexit -c '...'`), nor a command whose program or `rm` operands the
-  shell spells (`$x`, `$(...)`, `${IFS}`, a glob), and `--approve-tool` never
-  answers an `always_ask` rule or an edit of a protected path.
+  decides: the reviewer never receives a recursive delete, `git clean`, a
+  discard of uncommitted work, a stash or a branch (`git reset --hard`,
+  `git checkout -- .`, `git restore .`, `git stash clear` and `drop`,
+  `git branch -D`), a force push, `sudo` or a publish command, wherever in the
+  command and however it is spelled or wrapped (`env -u HOME git clean`,
+  `\git`, `sh -o errexit -c '...'`), nor a command whose program or `rm`
+  operands the shell spells (`$x`, `$(...)`, `${IFS}`, a glob), and
+  `--approve-tool` never answers an `always_ask` rule or an edit of a
+  protected path. Dry runs (`git clean -n`, `git push --dry-run`, `npm`,
+  `pnpm`, `yarn` or `cargo publish --dry-run`) reach the reviewer unless
+  another part of the command counts. `docs/APPROVAL_REVIEWER.md` lists every
+  category.
+- An approved held call acts only on the files it was held for: a call held
+  in a subdirectory is resumed only from that directory, by `approvals
+  resume`, `server serve`, `mcp serve` and background agents alike, so an
+  approved write of `notes.md` in `repo/sub` can no longer land on
+  `repo/notes.md` when resumed from the root.
 - A trusted project's `[sandbox] extra_read` may name only paths inside the
   project; a path outside it (`~/`, absolute, `..`, or a link that leads out)
   is ignored and named, so a cloned repository cannot grant reads of your

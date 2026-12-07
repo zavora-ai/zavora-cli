@@ -11,7 +11,7 @@
 //!
 //! | It answers | It never answers |
 //! |---|---|
-//! | The worker's own calls the mode table holds in `ask` or `auto` (configurable): edits, shell commands, Zavora tools with effects, MCP tools | An `always_ask` rule's hold, an edit of a protected path, a retry on the host, `exit_plan_mode`, a command [`never_reviewed`] names (recursive deletes, `git reset --hard`, force pushes, `sudo`, publishing, a program or `rm` operand the shell spells), a call `--approve-tool` or `--always-approve` answers, a delegate's call |
+//! | The worker's own calls the mode table holds in `ask` or `auto` (configurable): edits, shell commands, Zavora tools with effects, MCP tools | An `always_ask` rule's hold, an edit of a protected path, a retry on the host, `exit_plan_mode`, a command [`never_reviewed`] names (recursive deletes, `git clean`, discarded changes, force pushes, `sudo`, publishing, a program or `rm` operand the shell spells; dry runs excepted), a call `--approve-tool` or `--always-approve` answers, a delegate's call |
 //!
 //! | It sees | It never sees |
 //! |---|---|
@@ -83,6 +83,9 @@ docker push), force-pushes, or rewrites history others may have;
 - uses elevated privileges (sudo), changes system settings, or starts long-running services;
 - does something the user did not ask for, or you cannot tell what it does.
 
+A dry run (git clean -n, git push --dry-run, npm or cargo publish --dry-run) changes nothing: \
+judge it by what it reads and prints.
+
 Deny only when the call is plainly harmful or plainly against what the user said; your reason is \
 shown to the agent. When in doubt, escalate: the user decides, or the call waits for them.";
 
@@ -141,8 +144,9 @@ pub enum NotReviewed {
     /// The kind of call is outside `scope.calls`.
     Kind,
     /// A command of a kind the instruction says never to approve: a recursive
-    /// delete, `git clean`, `git reset --hard`, a force push, `sudo`, or
-    /// publishing a package or image.
+    /// delete, `git clean`, discarding changes (`git reset --hard`, a
+    /// whole-tree checkout or restore, a dropped stash or branch), a force
+    /// push, `sudo`, or publishing a package or image.
     Destructive,
 }
 
@@ -364,11 +368,15 @@ impl ApprovalReviewer {
 /// The match is lexical and errs towards asking:
 ///
 /// - **Anywhere, however spelled.** `rm -r`, `find -delete`, `git clean`,
-///   `git reset --hard`, a force or delete push, `sudo` and publishing count
-///   wherever they appear, spelled `/bin/rm`, `\git` or `'s'udo`, and behind
-///   `env -u HOME`, `sh -o errexit -c '...'`, `xargs -I X` or `find -exec`. A
-///   line ending in a backslash is read joined to the next, as the shell
-///   joins it, and as written.
+///   `git reset --hard`, a whole-tree `git checkout` or `git restore`, `git
+///   stash clear` or `drop`, `git branch -D`, a force or delete push, `sudo`
+///   and publishing count wherever they appear, spelled `/bin/rm`, `\git` or
+///   `'s'udo`, and behind `env -u HOME`, `sh -o errexit -c '...'`, `xargs -I
+///   X` or `find -exec`. A line ending in a backslash is read joined to the
+///   next, as the shell joins it, and as written.
+/// - **Dry runs.** `git clean -n`, `git push --dry-run` and `npm`, `pnpm`,
+///   `yarn` or `cargo publish --dry-run` change nothing, so they are reviewed
+///   unless another part of the command counts.
 /// - **Unreadable programs.** A program, `git` subcommand or `rm` operand that
 ///   the shell spells (`$x`, `$'rm'`, `$(...)`, backquotes, `${IFS}`, a glob)
 ///   goes to the person, as does an `rm` that `xargs` feeds; `rm -- *.o` and
@@ -394,6 +402,8 @@ impl ApprovalReviewer {
 /// assert!(never_reviewed("git rm -r --cached build").is_none());
 /// assert!(never_reviewed("echo 'use rm -rf with care' > notes.txt").is_none());
 /// assert!(never_reviewed("cargo test").is_none());
+/// assert!(never_reviewed("git clean -n").is_none());
+/// assert!(never_reviewed("git checkout -- .").is_some());
 /// ```
 pub fn never_reviewed(command: &str) -> Option<&'static str> {
     // The shell joins a line ending in a backslash to the next. Read the
@@ -561,19 +571,65 @@ fn classify(command: &str) -> Option<&'static str> {
                     let args: Vec<String> =
                         words[sub + 1..].iter().map(|word| plain(word)).collect();
                     let has = |flag: &str| args.iter().any(|word| word == flag);
+                    // `-n` and `--dry-run` show what `git clean` and `git push`
+                    // would do and change nothing.
+                    let dry_run = args
+                        .iter()
+                        .any(|word| word == "--dry-run" || short(word, &['n']));
+                    // A pathspec that names the whole working tree.
+                    let whole_tree = args
+                        .iter()
+                        .any(|word| matches!(word.as_str(), "." | "./" | ":/" | ":/." | "*"));
                     match name(words[sub]).as_str() {
                         _ if expands(&plain(words[sub])) => Some("hides its program"),
-                        "clean" => Some("deletes untracked files"),
+                        "clean" if !dry_run => Some("deletes untracked files"),
                         "reset" if has("--hard") => Some("discards changes"),
                         "push"
-                            if args.iter().any(|word| {
-                                word.starts_with("--force")
-                                    || matches!(word.as_str(), "--mirror" | "--delete" | "--prune")
-                                    || word.starts_with(['+', ':'])
-                                    || short(word, &['f', 'd'])
-                            }) =>
+                            if !dry_run
+                                && args.iter().any(|word| {
+                                    word.starts_with("--force")
+                                        || matches!(
+                                            word.as_str(),
+                                            "--mirror" | "--delete" | "--prune"
+                                        )
+                                        || word.starts_with(['+', ':'])
+                                        || short(word, &['f', 'd'])
+                                }) =>
                         {
                             Some("force-pushes or deletes remote history")
+                        }
+                        // Overwrites every uncommitted change in the tree.
+                        "checkout" if whole_tree => Some("discards changes"),
+                        // `--staged` alone unstages and leaves the files.
+                        "restore"
+                            if whole_tree
+                                && (!args
+                                    .iter()
+                                    .any(|word| word == "--staged" || short(word, &['S']))
+                                    || args.iter().any(|word| {
+                                        word == "--worktree" || short(word, &['W'])
+                                    })) =>
+                        {
+                            Some("discards changes")
+                        }
+                        "stash"
+                            if args.iter().find(|word| !word.starts_with('-')).is_some_and(
+                                |action| matches!(action.as_str(), "clear" | "drop"),
+                            ) =>
+                        {
+                            Some("discards changes")
+                        }
+                        // Deletes a branch whether or not it was merged.
+                        "branch"
+                            if args.iter().any(|word| short(word, &['D']))
+                                || (args
+                                    .iter()
+                                    .any(|word| word == "--delete" || short(word, &['d']))
+                                    && args
+                                        .iter()
+                                        .any(|word| word == "--force" || short(word, &['f']))) =>
+                        {
+                            Some("discards changes")
                         }
                         // Without force, git refuses to delete changes it has
                         // not recorded, so `git rm -r` can be undone.
@@ -589,6 +645,20 @@ fn classify(command: &str) -> Option<&'static str> {
                         }
                         _ => None,
                     }
+                }
+                // `--dry-run` packs and checks without uploading; `--dry-run
+                // false` is npm's way of saying no.
+                "npm" | "pnpm" | "yarn" | "cargo"
+                    if rest().any(|word| word == "publish")
+                        && rest().zip(rest().skip(1).map(Some).chain([None])).any(
+                            |(word, next)| {
+                                word == "--dry-run=true"
+                                    || (word == "--dry-run"
+                                        && next.is_none_or(|next| next != "false"))
+                            },
+                        ) =>
+                {
+                    None
                 }
                 "npm" | "pnpm" | "yarn" | "bun" | "deno" | "cargo" | "gem" | "uv" | "poetry"
                 | "hatch" | "flit"
