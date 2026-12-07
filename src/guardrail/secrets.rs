@@ -497,7 +497,7 @@ impl SecretGuard {
                  from a redacted tool result; the file holds the real value, which you were not \
                  shown. Change the text around it with {} instead of rewriting it, or ask the \
                  user for the value",
-                if tool == "write_file" || tool == crate::tools::FS_WRITE_TOOL_NAME {
+                if tool == "write_file" {
                     "edit_file"
                 } else {
                     "a smaller edit"
@@ -602,14 +602,8 @@ pub fn guardrail_set(guard: &Arc<SecretGuard>) -> ToolGuardrailSet {
 fn placeholder_change(tool: &str, args: &Value) -> Option<(usize, usize)> {
     let count = |value: Option<&Value>| value.and_then(Value::as_str).map_or(0, placeholder_count);
     match tool {
-        "write_file" | crate::tools::FS_WRITE_TOOL_NAME => {
-            let patch = args.get("patch");
-            Some((
-                count(args.get("content")) + count(patch.and_then(|patch| patch.get("replace"))),
-                count(patch.and_then(|patch| patch.get("find"))),
-            ))
-        }
-        "edit_file" | crate::tools::FILE_EDIT_TOOL_NAME => {
+        "write_file" => Some((count(args.get("content")), 0)),
+        "edit_file" => {
             let edits = args.get("edits").and_then(Value::as_array);
             let sum = |field: &str| {
                 count(args.get(field))

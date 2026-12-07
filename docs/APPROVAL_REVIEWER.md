@@ -5,7 +5,7 @@ otherwise wait for you. Each time the governed path holds a call for approval,
 the reviewer sees the call and your recent messages and answers with one of
 three verdicts: approve it, deny it, or pass it to you.
 
-> **Note:** the reviewer is part of the governed core
+> **Note:** the reviewer is one of the approvers on the governed tool path
 > ([`GOVERNED_CORE.md`](GOVERNED_CORE.md)) and is **off by default**. It is a
 > model: it will sometimes
 > approve a call you would have refused, and sometimes pass on a call you would
@@ -129,8 +129,7 @@ that the call is passed to you.
   refuses: those are refused before any approver is asked.
 - A write of a `[REDACTED:...]` placeholder over a secret (the write-back
   refusal, [`GUARDRAIL_POLICY.md`](GUARDRAIL_POLICY.md#secrets-in-tool-results)).
-- A call an `always_ask` rule, `require_confirm_tool` or
-  `tool_confirmation_mode = "always"` holds.
+- A call an `always_ask` rule or `require_confirm_tool` holds.
 - An edit of a protected path, Zavora's or the harness's.
 - A retry on the host, `exit_plan_mode`, memory writes and payments.
 - A call `--approve-tool` or `--always-approve` already answers.

@@ -59,8 +59,8 @@ declare -a WATCHED=(
   "src/compact.rs:auto_compact"
   "src/compact.rs:compact_to_target"
   "src/prompt_surface.rs:PromptSurface"
-  "src/tools/secret_policy.rs:scan_command"
-  "src/hooks.rs:HookExecutor"
+  "src/governed/mod.rs:hook_set"
+  "src/governed/mod.rs:run_hook_shim"
 )
 
 for entry in "${WATCHED[@]}"; do

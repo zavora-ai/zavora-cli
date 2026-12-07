@@ -30,6 +30,7 @@ Run this checklist before creating a `vX.Y.Z` tag.
 ## Documentation
 
 - [ ] `README.md` quickstart and command examples reflect current CLI behavior
+- [ ] `make docs-check`: documented configuration loads, documented commands exist, and the removed 2.1 tool and flag names appear only on the pages that map them to 2.2
 - [ ] Sprint/release docs reviewed: `docs/PROJECT_PLAN.md`, `docs/GITHUB_MILESTONE_ISSUES.md`
 - [ ] Session retention and lifecycle command docs updated when relevant (`sessions list/show/delete/prune`)
 

@@ -113,6 +113,22 @@ fn specialists_are_not_registered_as_transfer_targets() {
     );
 }
 
+/// A configured tool can carry a harness tool's name (an MCP tool aliased to
+/// `grep`); the specialists below the worker take it as `zavora_grep` beside
+/// the harness's own.
+#[test]
+fn a_tool_named_like_a_harness_tool_leaves_the_specialists_buildable() {
+    let cfg = base_cfg();
+    let tools = vec![noop_tool("grep"), noop_tool("read_file")];
+    build_single_agent_with_tools(
+        mock_model("openai"),
+        &tools,
+        Duration::from_secs(45),
+        Some(&cfg),
+    )
+    .expect("agent should build");
+}
+
 #[tokio::test]
 async fn sqlite_session_backend_persists_history_between_runners() {
     let dir = tempdir().expect("temp directory should create");

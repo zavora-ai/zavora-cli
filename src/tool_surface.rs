@@ -1,19 +1,16 @@
-//! The tool surface and its single enforcement point.
+//! The tool surface: every tool a turn offers, assembled once.
 //!
-//! Tools used to be assembled, filtered, wrapped — and then appended to again.
-//! Two additions landed after enforcement: `tool_search` and, more seriously,
-//! the browser toolset, which escaped both confirmation and allow/deny policy
-//! entirely. Patching those two call sites would have left the next one free to
-//! reintroduce the bug.
+//! Tools used to be assembled, filtered — and then appended to again: the
+//! browser toolset and `tool_search` were added after the allow/deny filter
+//! and escaped it. So the surface is a builder that [`ToolSurface::seal`]
+//! consumes. `seal` returns a [`ResolvedRuntimeTools`] whose tool vector is
+//! private with no mutating accessor, which makes a post-seal addition a
+//! compile error rather than a review question. Every call to a sealed tool is
+//! decided on the governed tool path.
 //!
-//! So the surface is a builder that [`ToolSurface::seal`] consumes. `seal`
-//! returns a [`ResolvedRuntimeTools`] whose tool vector is private with no
-//! mutating accessor, which makes a post-enforcement addition a compile error
-//! rather than a review question.
-//!
-//! Requirements 6.2, 6.3, 7.1, 7.2; Correctness Properties 2 and 5.
+//! Requirements 6.2, 6.3, 7.1, 7.2; Correctness Property 2.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use adk_rust::prelude::*;
@@ -21,14 +18,14 @@ use adk_rust::prelude::*;
 use crate::config::RuntimeConfig;
 use crate::governance::rules::PermissionPolicy;
 use crate::tool_policy::{
-    PermissionRules, ToolClass, ToolPattern, ToolProvenance, classify, filter_tools_by_policy,
-    make_provider_safe_tool_names,
+    PermissionRules, ToolPattern, filter_tools_by_policy, make_provider_safe_tool_names,
 };
 
-/// A tool plus the provenance the builder recorded for it.
+/// A tool, and whether it was discovered from an MCP server rather than
+/// compiled into the binary.
 struct Candidate {
     tool: Arc<dyn Tool>,
-    provenance: ToolProvenance,
+    from_mcp: bool,
 }
 
 /// Mutable accumulator for the turn's tool surface.
@@ -55,29 +52,25 @@ impl ToolSurface {
         self
     }
 
-    fn push_all(mut self, tools: Vec<Arc<dyn Tool>>, provenance: ToolProvenance) -> Self {
+    fn push_all(mut self, tools: Vec<Arc<dyn Tool>>, from_mcp: bool) -> Self {
         self.candidates
-            .extend(tools.into_iter().map(|tool| Candidate { tool, provenance }));
+            .extend(tools.into_iter().map(|tool| Candidate { tool, from_mcp }));
         self
     }
 
     /// Tools compiled into the binary.
     pub fn add_builtins(self) -> Self {
-        self.push_all(crate::tools::build_builtin_tools(), ToolProvenance::BuiltIn)
+        self.push_all(crate::tools::build_builtin_tools(), false)
     }
 
     /// Durable local subagent controls. These capture the resolved runtime
     /// configuration so detached workers inherit the same profile and catalog.
     pub fn add_agent_supervisor(self, cfg: &RuntimeConfig) -> Self {
-        self.push_all(
-            crate::tools::agent_supervisor::build_tools(cfg),
-            ToolProvenance::BuiltIn,
-        )
+        self.push_all(crate::tools::agent_supervisor::build_tools(cfg), false)
     }
 
     /// Tools behind optional features that drive a remote or out-of-process
-    /// surface. Classified as egress because their blast radius is not knowable
-    /// from here.
+    /// surface.
     pub async fn add_feature_gated(self) -> Self {
         #[allow(unused_mut)]
         let mut surface = self;
@@ -91,7 +84,7 @@ impl ToolSurface {
                 Ok(session) => {
                     let browser_tools = crate::tools::browser::build_browser_tools(session);
                     tracing::info!(count = browser_tools.len(), "Browser tools loaded");
-                    surface = surface.push_all(browser_tools, ToolProvenance::FeatureGated);
+                    surface = surface.push_all(browser_tools, false);
                 }
                 Err(error) => {
                     tracing::warn!(%error, "browser tools unavailable");
@@ -114,14 +107,9 @@ impl ToolSurface {
         surface
     }
 
-    /// Tools contributed by installed plugin packages.
-    pub fn add_plugin_contributed(self, tools: Vec<Arc<dyn Tool>>) -> Self {
-        self.push_all(tools, ToolProvenance::Plugin)
-    }
-
     /// Tools discovered from MCP servers.
     pub fn add_mcp(self, tools: Vec<Arc<dyn Tool>>) -> Self {
-        self.push_all(tools, ToolProvenance::Mcp)
+        self.push_all(tools, true)
     }
 
     /// Register the keyword discovery tool when the surface is large enough for
@@ -172,36 +160,28 @@ impl ToolSurface {
 
         self.candidates.push(Candidate {
             tool: Arc::new(search_tool),
-            provenance: ToolProvenance::BuiltIn,
+            from_mcp: false,
         });
         self
     }
 
-    /// The single assembly point: classify, filter, alias, freeze. Every call
-    /// to a tool of the sealed surface is decided by the governed tool path
-    /// (the run's policy, the harness's mode table, the surface's prompter);
-    /// no tool is wrapped.
+    /// The single assembly point: filter, alias, freeze. Every call to a tool
+    /// of the sealed surface is decided by the governed tool path (the run's
+    /// policy, the harness's mode table, the surface's prompter).
     ///
     /// Nothing may be added after this returns.
     pub fn seal(mut self, cfg: &RuntimeConfig) -> ResolvedRuntimeTools {
-        let mut classes = BTreeMap::<String, ToolClass>::new();
-        let mut mcp_names = BTreeSet::<String>::new();
-        let mut built_in_count = 0usize;
-
-        for candidate in &self.candidates {
-            let name = candidate.tool.name().to_string();
-            classes.insert(
-                name.clone(),
-                classify(&candidate.tool, candidate.provenance),
-            );
-            match candidate.provenance {
-                ToolProvenance::Mcp => {
-                    mcp_names.insert(name);
-                }
-                ToolProvenance::BuiltIn => built_in_count += 1,
-                _ => {}
-            }
-        }
+        let mcp_names = self
+            .candidates
+            .iter()
+            .filter(|candidate| candidate.from_mcp)
+            .map(|candidate| candidate.tool.name().to_string())
+            .collect::<BTreeSet<_>>();
+        let built_in_count = self
+            .candidates
+            .iter()
+            .filter(|candidate| !candidate.from_mcp)
+            .count();
 
         let connect_failures = std::mem::take(&mut self.connect_failures);
         let assembled = self
@@ -243,17 +223,11 @@ impl ToolSurface {
 
         // Provider APIs impose a narrower function-name grammar than MCP does:
         // the model sees a valid, collision-safe alias, and the permission
-        // policy maps it back to the configured name. Re-key provenance
-        // metadata to those aliases.
-        let metadata = sealed
+        // policy maps it back to the configured name. Re-key the MCP names to
+        // those aliases.
+        let is_mcp = sealed
             .iter()
-            .map(|tool| {
-                let name = tool.name();
-                (
-                    classes.get(name).copied().unwrap_or(ToolClass::Mutating),
-                    mcp_names.contains(name),
-                )
-            })
+            .map(|tool| mcp_names.contains(tool.name()))
             .collect::<Vec<_>>();
         let configured_names = sealed
             .iter()
@@ -269,18 +243,15 @@ impl ToolSurface {
             .map(|(tool, configured)| (tool.name().to_string(), configured))
             .collect::<std::collections::BTreeMap<_, _>>();
         let permission_policy = Arc::new(permission_policy.with_names(aliases));
-        classes.clear();
-        mcp_names.clear();
-        for (tool, (class, is_mcp)) in sealed.iter().zip(metadata) {
-            classes.insert(tool.name().to_string(), class);
-            if is_mcp {
-                mcp_names.insert(tool.name().to_string());
-            }
-        }
+        let mcp_names = sealed
+            .iter()
+            .zip(is_mcp)
+            .filter(|(_, is_mcp)| *is_mcp)
+            .map(|(tool, _)| tool.name().to_string())
+            .collect();
 
         ResolvedRuntimeTools {
             tools: sealed,
-            classes,
             mcp_tool_names: mcp_names,
             connect_failures,
             permission_policy,
@@ -338,7 +309,6 @@ pub(crate) fn effective_permission_rules(cfg: &RuntimeConfig) -> PermissionRules
 #[derive(Clone)]
 pub struct ResolvedRuntimeTools {
     tools: Vec<Arc<dyn Tool>>,
-    classes: BTreeMap<String, ToolClass>,
     mcp_tool_names: BTreeSet<String>,
     connect_failures: Vec<crate::mcp::McpConnectFailure>,
     /// Profile `always_deny`/`always_ask` rules for the governed tool path,
@@ -396,49 +366,29 @@ impl ResolvedRuntimeTools {
 
     /// Create a strictly narrower surface for a delegated agent. This can only
     /// remove tools from an already sealed parent surface, so it cannot bypass
-    /// provenance classification or profile policy.
+    /// profile policy.
     pub fn restricted(&self, allow_patterns: &[String], deny_patterns: &[String]) -> Self {
         let tools = filter_tools_by_policy(self.tools.clone(), allow_patterns, deny_patterns);
         let names = tools
             .iter()
             .map(|tool| tool.name().to_string())
             .collect::<BTreeSet<_>>();
-        let mut classes = self.classes.clone();
-        classes.retain(|name, _| names.contains(name));
         let mut mcp_tool_names = self.mcp_tool_names.clone();
         mcp_tool_names.retain(|name| names.contains(name));
         Self {
             tools,
-            classes,
             mcp_tool_names,
             connect_failures: self.connect_failures.clone(),
             permission_policy: self.permission_policy.clone(),
         }
     }
 
-    /// Recorded class for a tool, or `None` if it is not on this surface.
-    pub fn class_of(&self, name: &str) -> Option<ToolClass> {
-        self.classes.get(name).copied()
-    }
-
     /// Construct a surface directly. Test-only: production code must go through
     /// [`ToolSurface::seal`] so enforcement cannot be skipped.
     #[cfg(test)]
     pub fn for_test(tools: Vec<Arc<dyn Tool>>, mcp_tool_names: BTreeSet<String>) -> Self {
-        let classes = tools
-            .iter()
-            .map(|tool| {
-                let provenance = if mcp_tool_names.contains(tool.name()) {
-                    ToolProvenance::Mcp
-                } else {
-                    ToolProvenance::BuiltIn
-                };
-                (tool.name().to_string(), classify(tool, provenance))
-            })
-            .collect();
         Self {
             tools,
-            classes,
             mcp_tool_names,
             connect_failures: Vec::new(),
             permission_policy: Arc::new(

@@ -37,10 +37,12 @@ const GENERATED_FILE_NAMES: &[&str] = &[
     "go.sum",
 ];
 
-/// Key and certificate files, never ingested, in addition to the paths
-/// `secret_policy` refuses to every reader.
+/// Files never ingested: environment files, key and certificate files, and
+/// anything under a repository's `.git` or Zavora's `.zavora`, at any depth.
+const SECRET_FILE_NAMES: &[&str] = &[".env", ".env.local", ".env.development", ".env.production"];
 const SECRET_SUFFIXES: &[&str] = &[".pem", ".key", ".p12", ".pfx", ".keystore", ".jks"];
 const SECRET_FILE_PREFIXES: &[&str] = &["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"];
+const SECRET_DIRECTORIES: &[&str] = &[".git", ".zavora"];
 
 /// The index's store, manifest and recorded embedder, opened without an
 /// embedder, so status, listing and checks need no key or model.
@@ -713,7 +715,14 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
 /// oversized, binary or non-UTF-8 file.
 fn read_candidate(path: &Path, id: &str) -> Option<String> {
     let name = path.file_name()?.to_string_lossy();
-    let secret = crate::tools::secret_policy::deny_reason(Path::new(id)).is_some()
+    let secret = Path::new(id).components().any(|component| {
+        let component = component.as_os_str().to_string_lossy();
+        SECRET_DIRECTORIES
+            .iter()
+            .any(|directory| component.eq_ignore_ascii_case(directory))
+    }) || SECRET_FILE_NAMES
+        .iter()
+        .any(|secret| name.eq_ignore_ascii_case(secret))
         || SECRET_SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
         || SECRET_FILE_PREFIXES
             .iter()
@@ -780,6 +789,7 @@ mod tests {
         );
         for (name, bytes) in [
             (".env", b"KEY=1\n".as_slice()),
+            (".ENV.production", b"KEY=1\n"),
             ("server.pem", b"-----BEGIN-----\n"),
             ("id_ed25519", b"key\n"),
             ("Cargo.lock", b"[[package]]\n"),
@@ -792,5 +802,12 @@ mod tests {
         }
         let large = write("large.txt", &vec![b'a'; MAX_FILE_BYTES as usize + 1]);
         assert_eq!(read_candidate(&large, "large.txt"), None);
+        // A file under `.git` or `.zavora` is never a candidate, at any depth.
+        for id in [".git/config", "nested/.zavora/notes.md"] {
+            assert_eq!(read_candidate(&text, id), None, "{id}");
+        }
+        // Names that only resemble a secret are indexed.
+        let lookalike = write("environment.md", b"notes\n");
+        assert!(read_candidate(&lookalike, "docs/environment.md").is_some());
     }
 }

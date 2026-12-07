@@ -171,13 +171,14 @@ with `description`, `instruction`, `provider`, `model`, `tool_confirmation_mode`
 definitions are described in [`SUBAGENTS.md`](SUBAGENTS.md).
 
 `hooks` maps `pre_tool` and `post_tool` to lists of `{ command, matcher,
-timeout_ms, max_output }`. The command runs in `bash` with the call as JSON on
-stdin; a `pre_tool` hook exiting `2` blocks the call. `agent_spawn`,
-`prompt_submit`, and `stop` are parsed but not run.
+timeout_ms }` (`max_output` is accepted and has no effect). The command runs in
+`bash` with the call as JSON on stdin; a `pre_tool` hook exiting `2` blocks the
+call ([`GOVERNED_CORE.md`](GOVERNED_CORE.md#hooks) says which calls each hook
+sees). `agent_spawn`, `prompt_submit`, and `stop` are parsed but not run.
 
 ```toml
 [[agents.reviewer.hooks.pre_tool]]
-matcher = "fs_*"
+matcher = "write_file"
 command = "jq -e '.tool_input.path | startswith(\"docs/\")' >/dev/null || exit 2"
 ```
 

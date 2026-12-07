@@ -49,7 +49,7 @@ const FINGERPRINT_GROUPS: &[&str] = &["hooks", "mcp_servers", "plugins", "langua
 
 static PROJECT_TRUST: OnceLock<ProjectTrust> = OnceLock::new();
 
-/// The governed core's per-project settings file, relative to the folder.
+/// The harness's per-project settings file, relative to the folder.
 pub const HARNESS_FILE: &str = ".adk/harness.toml";
 
 /// Record this process's decision. Set once, at startup, before anything
@@ -211,7 +211,7 @@ pub struct Inventory {
     pub root: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_file: Option<PathBuf>,
-    /// The governed core's `.adk/harness.toml` (mode, sandbox, hooks).
+    /// The harness's `.adk/harness.toml` (mode, sandbox, hooks).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_file: Option<PathBuf>,
     pub agents: Vec<String>,
@@ -344,7 +344,7 @@ impl Inventory {
         }
         if let Some(harness) = &self.harness_file {
             out.push_str(&format!(
-                "  Governed core settings: {} (mode may only tighten; hooks run only when trusted)\n",
+                "  Harness settings: {} (mode may only tighten; hooks run only when trusted)\n",
                 harness.display()
             ));
         }
@@ -509,7 +509,7 @@ pub fn inventory(cwd: &Path, config_path: Option<&Path>, user_config: Option<&Pa
             Err(error) => inventory.errors.push(format!("{error:#}")),
         }
     }
-    // The governed core's settings file. Its hooks run as workspace hooks, so
+    // The harness's settings file. Its hooks run as workspace hooks, so
     // any change to the file asks again.
     let harness_file = cwd.join(HARNESS_FILE);
     if harness_file.is_file() {

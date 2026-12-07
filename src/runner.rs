@@ -302,8 +302,8 @@ fn build_worker_agent(
     // model sees them; the governed worker gets the same guard from its builder.
     let secret_guard = Arc::new(SecretGuard::for_config(runtime_cfg, telemetry));
     // Specialists and configured subagents run below the worker: they get the
-    // harness's file and shell tools from a delegate harness in place of
-    // Zavora's own, and their calls are decided by the worker's policy.
+    // harness's file and shell tools from a delegate harness, and their calls
+    // are decided by the worker's policy.
     let delegate_tools = if governed && runtime_cfg.is_some_and(|cfg| cfg.agent_name == "default") {
         let workspace =
             std::env::current_dir().context("failed to resolve the workspace directory")?;
@@ -313,10 +313,8 @@ fn build_worker_agent(
             tool_timeout,
             Vec::new(),
         )?;
-        tools
-            .iter()
-            .filter(|tool| !crate::governed::is_replaced_tool(tool.name()))
-            .cloned()
+        crate::governed::avoid_harness_names(tools.to_vec())
+            .into_iter()
             .chain(harness.tools())
             .collect::<Vec<_>>()
     } else {
@@ -689,12 +687,7 @@ fn build_worker_agent(
             .chain(tools.iter().filter(|tool| tool.name().ends_with("_agent")))
             .map(|tool| tool.name().to_string())
             .collect::<Vec<_>>();
-        let worker_tools = tools
-            .iter()
-            .filter(|tool| !crate::governed::is_replaced_tool(tool.name()))
-            .cloned()
-            .chain(agent_tools)
-            .collect::<Vec<_>>();
+        let worker_tools = tools.iter().cloned().chain(agent_tools).collect::<Vec<_>>();
         // Agent-level confirmation gives way to the harness's mode table.
         return crate::governed::build_worker(
             runtime_cfg,

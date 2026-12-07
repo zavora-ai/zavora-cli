@@ -713,7 +713,8 @@ const CLI_EXAMPLES: &str = "Examples:\n\
   zavora-cli mcp discover --server ops-tools\n\
   zavora-cli mcp resources ops-tools\n\
   zavora-cli mcp protocol --json\n\
-  zavora-cli --tool-confirmation-mode always --approve-tool release_template ask \"Draft release checklist\"\n\
+  zavora-cli --mode plan ask \"Plan the release checklist\"\n\
+  zavora-cli --approve-tool write_file --approve-tool 'bash:cargo test*' ask \"Fix the failing test\"\n\
   zavora-cli --guardrail-input-mode observe --guardrail-output-mode redact ask \"Review this draft\"\n\
   zavora-cli trust show\n\
   zavora-cli trust grant\n\

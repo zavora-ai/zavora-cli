@@ -7,10 +7,12 @@
 # "invalid profile configuration". A human reading the file could not tell.
 # This makes documentation executable rather than aspirational.
 #
-# Two checks:
+# Three checks:
 #   1. Every fenced `toml` block that looks like profile configuration must load.
 #   2. Every `zavora-cli <subcommand>` in a fenced `bash` block must name a real
 #      subcommand.
+#   3. Names of the removed 2.1 safety layer appear only on the pages that map
+#      them to their 2.2 replacements.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -131,6 +133,49 @@ while IFS=$'\t' read -r file line subcommand; do
     failures=$((failures + 1))
   fi
 done < <(documented_subcommands "${DOCS[@]}")
+
+# ---------------------------------------------------------------------------
+# 3. Names of the 2.1 safety layer appear only where 2.2 still accepts them.
+# ---------------------------------------------------------------------------
+# The 2.1 tool names and `tool_confirmation_mode` are accepted, with a note,
+# until 3.0, so the pages that map them to their replacements may name them.
+# Nothing else describes the removed layer. CHANGELOG.md and docs/history are
+# records and are not checked.
+removed_names() {
+  python3 - "$@" <<'PY'
+import os, re, sys
+RULES = [
+    (r"\b(fs_read|fs_write|file_edit|execute_bash)\b",
+     {"MIGRATION_GUIDE_v2.2.md", "SAFETY_CHANGES_2.2.md", "PERMISSIONS.md", "GOVERNED_CORE.md"}),
+    (r"tool_confirmation_mode|--tool-confirmation-mode|ZAVORA_TOOL_CONFIRMATION_MODE",
+     {"MIGRATION_GUIDE_v2.2.md", "SAFETY_CHANGES_2.2.md", "PERMISSIONS.md", "REFERENCE.md",
+      "MODES.md", "FOLDER_TRUST.md"}),
+    # `mcp serve` still discards these arguments from a client.
+    (r"\ballow_dangerous\b",
+     {"MIGRATION_GUIDE_v2.2.md", "MCP_TOOLSET_MANAGER.md", "SECURITY_HARDENING.md"}),
+    (r"governed-core|(with|without) the governed core|ConfirmingTool|confirmation wrapper",
+     set()),
+]
+for path in sys.argv[1:]:
+    try:
+        lines = open(path, encoding="utf-8").read().splitlines()
+    except OSError:
+        continue
+    for pattern, allowed in RULES:
+        if os.path.basename(path) in allowed:
+            continue
+        for n, line in enumerate(lines, 1):
+            match = re.search(pattern, line, re.I)
+            if match:
+                print(f"{path}\t{n}\t{match.group(0)}")
+PY
+}
+
+while IFS=$'\t' read -r file line name; do
+  [[ -z "${name}" ]] && continue
+  echo "FAIL: ${file}:${line} names '${name}', which belongs to the removed 2.1 safety layer." >&2
+  failures=$((failures + 1))
+done < <(removed_names "${DOCS[@]}" AGENTS.md npm/zavora-cli/README.md .env.example)
 
 if [[ "${failures}" -gt 0 ]]; then
   echo "" >&2

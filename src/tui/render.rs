@@ -500,13 +500,13 @@ pub(super) fn visual_cursor(text: &str, width: u16) -> (u16, u16) {
 
 pub(super) fn friendly_tool_name(name: &str) -> String {
     match name {
-        "bash" | "execute_bash" => "Run command".into(),
-        "read_file" | "fs_read" => "Read file".into(),
-        "write_file" | "fs_write" => "Write file".into(),
-        "edit_file" | "file_edit" | "fs_edit" => "Edit file".into(),
+        "bash" => "Run command".into(),
+        "read_file" => "Read file".into(),
+        "write_file" => "Write file".into(),
+        "edit_file" => "Edit file".into(),
         "apply_patch" => "Apply patch".into(),
-        "search_files" | "grep" => "Search code".into(),
-        "list_files" => "List files".into(),
+        "grep" => "Search code".into(),
+        "glob" => "Find files".into(),
         "plan_work" => "Build plan".into(),
         other => other.replace('_', " "),
     }

@@ -247,13 +247,13 @@ async fn run_one(
         let input = augment_prompt_with_retrieval(retrieval.as_ref(), &input, policy)?;
         let (_, provider, model_name) = resolve_model(&cfg)?;
         let scoped_tools = parent_tools.restricted(&cfg.agent_allow_tools, &cfg.agent_deny_tools);
-        let confirmation = governed_run_config(&cfg, &scoped_tools);
+        let run_config = governed_run_config(&cfg, &scoped_tools);
         let sessions = match session_service {
             Some(sessions) => sessions,
             None => build_session_service(&cfg).await?,
         };
         let (runner, _, _) =
-            build_single_runner_for_chat(&cfg, sessions, &scoped_tools, &confirmation, &telemetry)
+            build_single_runner_for_chat(&cfg, sessions, &scoped_tools, &run_config, &telemetry)
                 .await?;
         let response = run_prompt(&runner, &cfg, &input, &telemetry).await?;
         let response = apply_guardrail(

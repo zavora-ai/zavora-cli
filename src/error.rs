@@ -7,7 +7,7 @@ pub enum ErrorCategory {
     Tooling,
     Input,
     Internal,
-    /// The run stopped with calls held for approval (governed core).
+    /// The run stopped with calls held for approval.
     Held,
 }
 

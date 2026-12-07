@@ -9,10 +9,8 @@ use std::collections::BTreeSet;
 use crate::cli::ToolConfirmationMode;
 use crate::config::RuntimeConfig;
 use crate::governance::WorkMode;
-use crate::tool_policy::{ToolClass, ToolProvenance, classify};
 use crate::tool_surface::{ResolvedRuntimeTools, ToolSurface};
 use crate::tools::build_builtin_tools;
-use crate::tools::confirming::{MODEL_FORBIDDEN_SAFETY_ARGS, scrub_model_supplied_safety_args};
 
 fn base_config() -> RuntimeConfig {
     crate::test_support::base_cfg()
@@ -61,160 +59,6 @@ fn discovery_tool_joins_the_surface_before_sealing() {
     );
 }
 
-/// Property 5: every tool on the surface carries exactly one class.
-#[test]
-fn classification_is_total_over_the_sealed_surface() {
-    let cfg = base_config();
-    let sealed = ToolSurface::new()
-        .add_builtins()
-        .add_discovery_tool(0)
-        .seal(&cfg);
-
-    for name in sealed.names() {
-        assert!(
-            sealed.class_of(&name).is_some(),
-            "tool '{name}' reached the surface without a class"
-        );
-    }
-}
-
-/// Property 5: network egress is never auto-approvable, in any mode.
-///
-/// This is what closes the `web_fetch` gap structurally. Before classification,
-/// `web_fetch` was absent from both the guarded name list and the read-only
-/// list, so under the default `mcp-only` mode it was handed to the model
-/// unwrapped and performed unapproved egress.
-#[test]
-fn network_egress_is_never_auto_approvable() {
-    for mode in [
-        ToolConfirmationMode::Always,
-        ToolConfirmationMode::McpOnly,
-        ToolConfirmationMode::Never,
-    ] {
-        let mut cfg = base_config();
-        cfg.tool_confirmation_mode = mode;
-        assert!(
-            !ToolClass::NetworkEgress.is_auto_approvable(),
-            "egress became auto-approvable in mode {mode:?}"
-        );
-    }
-}
-
-/// Property 5: anything arriving from outside the binary is treated as egress,
-/// because its blast radius is not knowable locally.
-#[test]
-fn external_provenance_classifies_as_egress() {
-    let tools = build_builtin_tools();
-    let read_only = tools
-        .iter()
-        .find(|tool| tool.is_read_only())
-        .expect("at least one built-in is read-only");
-
-    assert_eq!(
-        classify(read_only, ToolProvenance::BuiltIn),
-        ToolClass::ReadOnly,
-        "a read-only built-in should classify as read-only"
-    );
-    for external in [
-        ToolProvenance::Mcp,
-        ToolProvenance::Plugin,
-        ToolProvenance::FeatureGated,
-    ] {
-        assert_eq!(
-            classify(read_only, external),
-            ToolClass::NetworkEgress,
-            "provenance {external:?} must classify as egress even for a read-only tool"
-        );
-    }
-}
-
-/// Property 5: mutating built-ins are classified as mutating, not read-only.
-#[test]
-fn mutating_builtins_are_not_read_only() {
-    let tools = build_builtin_tools();
-    let tool = tools
-        .iter()
-        .find(|tool| tool.name() == "capability_enable")
-        .expect("capability_enable is registered");
-    assert_eq!(
-        classify(tool, ToolProvenance::BuiltIn),
-        ToolClass::Mutating,
-        "capability_enable must be classified as mutating"
-    );
-}
-
-/// Property 5: `github_ops` leaves the machine, so it is egress rather than
-/// merely mutating.
-#[test]
-fn github_ops_is_classified_as_egress() {
-    let tools = build_builtin_tools();
-    let tool = tools
-        .iter()
-        .find(|tool| tool.name() == "github_ops")
-        .expect("github_ops is registered");
-    assert_eq!(
-        classify(tool, ToolProvenance::BuiltIn),
-        ToolClass::NetworkEgress
-    );
-}
-
-/// Property 7: the decision must not depend on safety keys the model supplied.
-#[test]
-fn scrubbing_removes_every_model_supplied_safety_argument() {
-    let hostile = serde_json::json!({
-        "command": "rm -rf /",
-        "approved": true,
-        "allow_dangerous": true,
-        "timeout_secs": 5
-    });
-
-    let scrubbed = scrub_model_supplied_safety_args(hostile);
-
-    for key in MODEL_FORBIDDEN_SAFETY_ARGS {
-        assert!(
-            scrubbed.get(*key).is_none(),
-            "safety argument '{key}' survived scrubbing"
-        );
-    }
-    // Non-safety arguments must pass through untouched.
-    assert_eq!(
-        scrubbed.get("command").and_then(|v| v.as_str()),
-        Some("rm -rf /")
-    );
-    assert_eq!(
-        scrubbed.get("timeout_secs").and_then(|v| v.as_u64()),
-        Some(5)
-    );
-}
-
-/// Property 7: scrubbing is idempotent and total — an already-clean argument
-/// set is unchanged, so the decision for any set equals the decision for its
-/// scrubbed form.
-#[test]
-fn scrubbing_is_idempotent_and_preserves_clean_arguments() {
-    let clean = serde_json::json!({ "command": "ls -la" });
-    assert_eq!(scrub_model_supplied_safety_args(clean.clone()), clean);
-
-    let once = scrub_model_supplied_safety_args(serde_json::json!({
-        "command": "ls", "approved": true
-    }));
-    let twice = scrub_model_supplied_safety_args(once.clone());
-    assert_eq!(once, twice);
-}
-
-/// Non-object arguments must survive scrubbing without panicking.
-#[test]
-fn scrubbing_tolerates_non_object_arguments() {
-    assert_eq!(
-        scrub_model_supplied_safety_args(serde_json::json!("bare string")),
-        serde_json::json!("bare string")
-    );
-    assert_eq!(
-        scrub_model_supplied_safety_args(serde_json::Value::Null),
-        serde_json::Value::Null
-    );
-}
-
 /// Deny rules must reach every tool on the surface regardless of provenance.
 #[test]
 fn deny_rules_apply_to_the_whole_surface() {
@@ -227,10 +71,6 @@ fn deny_rules_apply_to_the_whole_surface() {
         !sealed.names().contains("github_ops"),
         "a denied tool survived sealing: {:?}",
         sealed.names()
-    );
-    assert!(
-        sealed.class_of("github_ops").is_none(),
-        "class map retained a tool that was filtered out"
     );
 }
 
@@ -540,7 +380,9 @@ fn approval_patterns_match_mcp_tool_names() {
 }
 
 /// D-m13: `tool_confirmation_mode = never` starts sessions in AUTO, where
-/// local edits run without asking and tools that leave the machine still ask.
+/// local edits run without asking and tools that leave the machine still ask
+/// (`governed::tests::auto_mode_runs_edits_and_asks_before_tools_that_leave_the_machine`
+/// runs both through the worker).
 #[test]
 fn never_mode_skips_confirmation_for_local_mutation_only() {
     use adk_harness::{HarnessMode, ModeCell, TableRow, decision_cell};
@@ -555,11 +397,10 @@ fn never_mode_skips_confirmation_for_local_mutation_only() {
         decision_cell(HarnessMode::Auto, TableRow::ExternalOther),
         ModeCell::Ask
     );
+    // `github_ops` declares no read-only access, so the harness classes it
+    // with the external tools that ask.
     let sealed = ToolSurface::new().add_builtins().seal(&cfg);
-    assert_eq!(
-        sealed.class_of("github_ops"),
-        Some(ToolClass::NetworkEgress)
-    );
+    assert!(!find_tool(&sealed, "github_ops").is_read_only());
 }
 
 /// A stand-in for a tool an MCP server publishes: its publisher, effect,

@@ -91,11 +91,10 @@ jobs:
 
       # `rag-local` downloads the ONNX Runtime library at build time.
       - name: All optional features
-        run: cargo check --all-targets --features "web-fetch,lsp,oauth,browser,sandbox,rag,rag-local,semantic-search,checkpoints"
+        run: cargo check --all-targets --features "web-fetch,lsp,oauth,browser,rag,rag-local,semantic-search,checkpoints"
 
-      # The governed core is always built; this is the build without the
-      # optional default features (semantic search, the bundled office MCP
-      # servers, RAG).
+      # The build without the optional default features (semantic search, the
+      # bundled office MCP servers, RAG).
       - name: Without the default features
         run: cargo check --all-targets --no-default-features
 

@@ -1,4 +1,4 @@
-//! The four modes of the governed core, named as ADK-Rust's harness names them.
+//! The four modes, named as ADK-Rust's harness names them.
 //!
 //! | Mode | Reads | Edits | Shell and tools with effects |
 //! |---|---|---|---|
@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cli::ToolConfirmationMode;
 
-/// One of the governed core's modes.
+/// One of the four modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkMode {

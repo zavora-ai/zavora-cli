@@ -14,7 +14,7 @@ pub(super) async fn dispatch_tui_command(
     session_service: &Arc<dyn adk_session::SessionService>,
     checkpoint_store: &mut CheckpointStore,
     runtime_tools: &ResolvedRuntimeTools,
-    confirmation: &adk_rust::RunConfig,
+    run_config: &adk_rust::RunConfig,
     retrieval: Arc<dyn RetrievalService>,
     telemetry: &TelemetrySink,
     tx: &tokio::sync::mpsc::UnboundedSender<UiEvent>,
@@ -114,7 +114,7 @@ pub(super) async fn dispatch_tui_command(
                         built.root.clone(),
                         cfg,
                         session_service.clone(),
-                        Some(confirmation.clone()),
+                        Some(run_config.clone()),
                     )
                     .await
                     {
@@ -310,7 +310,7 @@ pub(super) async fn dispatch_tui_command(
                 model_name,
                 session_service,
                 runtime_tools,
-                confirmation,
+                run_config,
                 telemetry,
                 switched,
                 "provider",
@@ -333,7 +333,7 @@ pub(super) async fn dispatch_tui_command(
                 model_name,
                 session_service,
                 runtime_tools,
-                confirmation,
+                run_config,
                 telemetry,
                 switched,
                 "worker model",
@@ -362,7 +362,7 @@ pub(super) async fn dispatch_tui_command(
                 model_name,
                 session_service,
                 runtime_tools,
-                confirmation,
+                run_config,
                 telemetry,
                 switched,
                 "planner provider",
@@ -384,7 +384,7 @@ pub(super) async fn dispatch_tui_command(
                 model_name,
                 session_service,
                 runtime_tools,
-                confirmation,
+                run_config,
                 telemetry,
                 switched,
                 "planner model",
@@ -419,7 +419,7 @@ pub(super) async fn dispatch_tui_command(
                 app.active_agent = agent.clone().unwrap_or_else(|| "delegate".into());
                 let cfg = cfg.clone();
                 let tools = runtime_tools.clone();
-                let confirmation = confirmation.clone();
+                let run_config = run_config.clone();
                 let telemetry = telemetry.clone();
                 let sessions = session_service.clone();
                 let tx = tx.clone();
@@ -430,7 +430,7 @@ pub(super) async fn dispatch_tui_command(
                         &cfg,
                         sessions,
                         &tools,
-                        &confirmation,
+                        &run_config,
                         &telemetry,
                     )
                     .await;
@@ -730,7 +730,7 @@ pub(super) async fn switch_runtime(
     model_name: &mut String,
     session_service: &Arc<dyn adk_session::SessionService>,
     runtime_tools: &ResolvedRuntimeTools,
-    confirmation: &adk_rust::RunConfig,
+    run_config: &adk_rust::RunConfig,
     telemetry: &TelemetrySink,
     switched: RuntimeConfig,
     route: &str,
@@ -740,7 +740,7 @@ pub(super) async fn switch_runtime(
         &switched,
         session_service.clone(),
         runtime_tools,
-        confirmation,
+        run_config,
         telemetry,
     )
     .await
@@ -1316,7 +1316,7 @@ pub(super) fn run_shell_command(
     app.activities.clear();
     app.activities.push(Activity {
         call_id: Some("direct-shell".into()),
-        name: "execute_bash".into(),
+        name: "bash".into(),
         detail: command.clone(),
         state: ActivityState::Running,
         started: Instant::now(),
@@ -1357,7 +1357,7 @@ pub(super) fn run_shell_command(
                 );
                 let _ = tx.send(UiEvent::ToolFinished {
                     call_id: Some("direct-shell".into()),
-                    name: "execute_bash".into(),
+                    name: "bash".into(),
                     success,
                     detail,
                 });
@@ -1392,7 +1392,7 @@ pub(super) fn run_shell_command(
             Err(error) => {
                 let _ = tx.send(UiEvent::ToolFinished {
                     call_id: Some("direct-shell".into()),
-                    name: "execute_bash".into(),
+                    name: "bash".into(),
                     success: false,
                     detail: error.to_string(),
                 });

@@ -77,8 +77,8 @@ impl std::fmt::Display for RuleError {
 
 impl std::error::Error for RuleError {}
 
-/// Zavora's file and shell tools and the governed core's harness tools that
-/// replace them. A rule may name either; it is enforced on both.
+/// Zavora 2.1's file and shell tool names and the harness tools that replaced
+/// them. A rule may name either; it is enforced on both until 3.0.
 pub const TOOL_RENAMES: &[(&str, &str)] = &[
     (crate::tools::FS_READ_TOOL_NAME, "read_file"),
     (crate::tools::FS_WRITE_TOOL_NAME, "write_file"),

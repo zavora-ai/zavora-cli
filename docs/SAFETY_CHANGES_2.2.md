@@ -61,6 +61,8 @@ All of these go in Zavora 3.0.
 | Kept settings in a project's `.zavora/config.toml` | Approvals and looser modes there are ignored even in a trusted folder; move them to `~/.zavora/config.toml` |
 | Use hooks | Hook input carries the harness's arguments; `post_tool` hooks run after the harness's file and shell tools only |
 | Use teams or specialists | Their edits and commands ask in AUTO as well as BUILD |
+| Install with `--features sandbox` | The feature and its `sandbox_exec` tool are gone: every build has the OS sandbox, and `bash` runs commands in it. Drop the feature from the install command, which otherwise fails |
+| Relied on `fs_write` refusing `.env` | `read_file` still refuses `.env` files; writing one is an ordinary edit (asks in BUILD, runs in AUTO). Add `always_deny = ["write_file:.env"]` to keep refusing writes to the project's top-level `.env` |
 
 ## Known limits
 

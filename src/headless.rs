@@ -65,7 +65,7 @@ struct ResultDocument<'a> {
     model: &'a str,
     response: &'a str,
     stats: RunStats,
-    /// Calls the run held for approval (governed core); the run exits with 20.
+    /// Calls the run held for approval; the run exits with 20.
     #[serde(skip_serializing_if = "<[Value]>::is_empty")]
     pending_approvals: &'a [Value],
 }

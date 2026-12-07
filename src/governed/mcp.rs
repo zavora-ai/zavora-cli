@@ -319,11 +319,7 @@ impl GovernedMcpServer {
             ),
         };
         let agent_name = super::held::worker_agent_name(&cfg).to_string();
-        let extras = crate::tools::build_builtin_tools()
-            .into_iter()
-            .filter(|tool| !super::is_replaced_tool(tool.name()))
-            .collect::<Vec<_>>();
-        let extras = super::avoid_harness_names(extras);
+        let extras = super::avoid_harness_names(crate::tools::build_builtin_tools());
         let tool_timeout = Duration::from_secs(cfg.tool_timeout_secs.max(1));
         let harness = super::build_harness(
             Some(&cfg),

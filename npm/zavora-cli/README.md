@@ -16,6 +16,10 @@ Supported platforms:
 - macOS: `x64`, `arm64`
 - Linux: `x64`, `arm64`
 
+The assistant runs shell commands in the operating system's sandbox. On Linux
+that is `bubblewrap`, which npm cannot install: without it the assistant has no
+shell. `zavora-cli doctor` reports the sandbox and what to install.
+
 If your platform is not supported, install from cargo:
 
 ```bash

@@ -90,14 +90,6 @@ pub fn clear_approval_bridge() {
     *APPROVAL_SENDER.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
-/// Whether the Workspace draws the cards.
-pub fn workspace_active() -> bool {
-    APPROVAL_SENDER
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_some()
-}
-
 /// Asks a person about one call: the Workspace card, else the classic prompt.
 ///
 /// Every card passes here, so no card shows a secret: the detail is redacted,
@@ -150,46 +142,53 @@ pub async fn ask_person_card(
             .unwrap_or_else(|_| ApprovalDecision::Deny.into());
     }
 
-    let mut keys = format!("{GREEN}y{DIM}/{GREEN}n{DIM}/{GREEN}t{DIM}");
-    if options.remember {
-        keys.push_str(&format!("/{GREEN}a{DIM}"));
-    }
-    if options.edit_args.is_some() {
-        keys.push_str(&format!("/{GREEN}e{DIM}"));
-    }
-    eprintln!("{DIM}Allow {action} for {agent}? [{keys}]:{RESET}");
-    eprintln!("{DIM}{detail}{RESET}");
-    if options.remember || options.edit_args.is_some() {
-        eprintln!(
-            "{DIM}y once · t this session · a every session · e edit the arguments · n deny{RESET}"
-        );
-    }
-    eprint!("{BOLD}> {RESET}");
-    let _ = io::stderr().flush();
-    let Some(answer) = read_stdin_line().await else {
-        return ApprovalDecision::Deny.into();
-    };
-    match answer.trim().to_ascii_lowercase().as_str() {
-        "y" | "yes" => ApprovalDecision::AllowOnce.into(),
-        "t" | "trust" => ApprovalDecision::TrustSession.into(),
-        "a" | "always" if options.remember => ApprovalDecision::RememberUser.into(),
-        "e" | "edit" => match &options.edit_args {
-            Some(args) => {
-                eprintln!("{DIM}Current arguments: {args}{RESET}");
-                eprint!("{BOLD}new arguments (JSON)> {RESET}");
-                let _ = io::stderr().flush();
-                match read_stdin_line().await {
-                    Some(edited) if !edited.trim().is_empty() => ApprovalAnswer {
-                        decision: ApprovalDecision::EditArgs,
-                        edited_args: Some(edited.trim().to_string()),
-                    },
-                    _ => ApprovalDecision::Deny.into(),
+    // The classic chat's spinner draws on stderr and would overwrite the card.
+    crate::theme::pause_spinner();
+    let answer: ApprovalAnswer = async {
+        let mut keys = format!("{GREEN}y{DIM}/{GREEN}n{DIM}/{GREEN}t{DIM}");
+        if options.remember {
+            keys.push_str(&format!("/{GREEN}a{DIM}"));
+        }
+        if options.edit_args.is_some() {
+            keys.push_str(&format!("/{GREEN}e{DIM}"));
+        }
+        eprintln!("{DIM}Allow {action} for {agent}? [{keys}]:{RESET}");
+        eprintln!("{DIM}{detail}{RESET}");
+        if options.remember || options.edit_args.is_some() {
+            eprintln!(
+                "{DIM}y once · t this session · a every session · e edit the arguments · n deny{RESET}"
+            );
+        }
+        eprint!("{BOLD}> {RESET}");
+        let _ = io::stderr().flush();
+        let Some(answer) = read_stdin_line().await else {
+            return ApprovalDecision::Deny.into();
+        };
+        match answer.trim().to_ascii_lowercase().as_str() {
+            "y" | "yes" => ApprovalDecision::AllowOnce.into(),
+            "t" | "trust" => ApprovalDecision::TrustSession.into(),
+            "a" | "always" if options.remember => ApprovalDecision::RememberUser.into(),
+            "e" | "edit" => match &options.edit_args {
+                Some(args) => {
+                    eprintln!("{DIM}Current arguments: {args}{RESET}");
+                    eprint!("{BOLD}new arguments (JSON)> {RESET}");
+                    let _ = io::stderr().flush();
+                    match read_stdin_line().await {
+                        Some(edited) if !edited.trim().is_empty() => ApprovalAnswer {
+                            decision: ApprovalDecision::EditArgs,
+                            edited_args: Some(edited.trim().to_string()),
+                        },
+                        _ => ApprovalDecision::Deny.into(),
+                    }
                 }
-            }
-            None => ApprovalDecision::Deny.into(),
-        },
-        _ => ApprovalDecision::Deny.into(),
+                None => ApprovalDecision::Deny.into(),
+            },
+            _ => ApprovalDecision::Deny.into(),
+        }
     }
+    .await;
+    crate::theme::resume_spinner();
+    answer
 }
 
 async fn read_stdin_line() -> Option<String> {

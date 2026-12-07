@@ -1,21 +1,10 @@
 pub mod agent_supervisor;
-pub mod bash_security;
 #[cfg(feature = "browser")]
 pub mod browser;
 pub mod capability;
-pub mod confirming;
-pub mod execute_bash;
-pub mod file_edit;
-pub mod fs_read;
-pub mod fs_write;
 pub mod github_ops;
-pub mod glob;
-pub mod grep;
 #[cfg(feature = "lsp")]
 pub mod lsp;
-#[cfg(feature = "sandbox")]
-pub mod sandbox;
-pub mod secret_policy;
 pub mod tool_search;
 #[cfg(feature = "web-fetch")]
 pub mod web_fetch;
@@ -29,14 +18,13 @@ use serde_json::{Value, json};
 
 use crate::todos;
 
+// Zavora 2.1's names for its file and shell tools, which the harness's replace.
+// Rules, flags, agent tool lists and hook matchers written with them are
+// enforced on the harness tools until 3.0 (`governance::rules::TOOL_RENAMES`).
 pub const FS_READ_TOOL_NAME: &str = "fs_read";
 pub const FS_WRITE_TOOL_NAME: &str = "fs_write";
 pub const FILE_EDIT_TOOL_NAME: &str = "file_edit";
 pub const EXECUTE_BASH_TOOL_NAME: &str = "execute_bash";
-pub const GITHUB_OPS_TOOL_NAME: &str = "github_ops";
-pub const GLOB_TOOL_NAME: &str = "glob";
-pub const GREP_TOOL_NAME: &str = "grep";
-pub const TODO_TOOL_NAME: &str = "todo_list";
 
 #[derive(JsonSchema, Serialize)]
 struct EmptyArgs {}
@@ -128,16 +116,6 @@ pub fn build_builtin_tools() -> Vec<Arc<dyn Tool>> {
         |_ctx, args| async move { Ok(github_ops::github_ops_tool_response(&args)) },
     );
 
-    let _todo_list = FunctionTool::new(
-        "todo_list",
-        "Manage task lists for structured execution planning. \
-         Args: action=create|complete|view|list|delete. \
-         create: {id, description, tasks: [string]}. \
-         complete: {id, task_index: number}. \
-         view: {id}. list: {}. delete: {id}.",
-        |_ctx, args| async move { Ok(todo_tool_response(&args)) },
-    );
-
     let todo_list = FunctionTool::new(
         "todo_list",
         "Manage task lists for structured execution planning. \
@@ -174,10 +152,6 @@ pub fn build_builtin_tools() -> Vec<Arc<dyn Tool>> {
     // installs software and goes through the same approval path as any other
     // mutating tool, with a prompt that names the exact install commands.
     tools.extend(capability::build_capability_tools());
-
-    // Feature-gated: sandbox code execution
-    #[cfg(feature = "sandbox")]
-    tools.push(sandbox::build_sandbox_tool());
 
     // Search of the project RAG index, offered once `rag ingest` has built one.
     #[cfg(feature = "rag")]
@@ -268,16 +242,17 @@ mod schema_tests {
     #[test]
     fn built_in_tools_publish_the_arguments_models_need() {
         let tools = build_builtin_tools();
-        // The file and shell tools are the harness's; Zavora's own file and
-        // shell tools are no longer offered.
+        // The file and shell tools are the harness's: no built-in takes a
+        // name of theirs, in either vocabulary.
         for replaced in [
             FS_READ_TOOL_NAME,
             FS_WRITE_TOOL_NAME,
             FILE_EDIT_TOOL_NAME,
             EXECUTE_BASH_TOOL_NAME,
-            GLOB_TOOL_NAME,
-            GREP_TOOL_NAME,
-        ] {
+        ]
+        .into_iter()
+        .chain(crate::governance::rules::HARNESS_TOOL_NAMES.iter().copied())
+        {
             assert!(
                 tools.iter().all(|tool| tool.name() != replaced),
                 "{replaced} is still a built-in"
@@ -304,15 +279,6 @@ mod schema_tests {
                 .and_then(Value::as_array)
                 .is_some_and(|required| required.iter().any(|field| field == "action")),
             "todo_list schema did not require action: {schema}"
-        );
-    }
-
-    #[test]
-    fn provider_zero_for_optional_read_limit_uses_the_default() {
-        let args = json!({ "start_line": 0 });
-        assert_eq!(
-            fs_read::parse_fs_read_usize_arg(&args, "start_line", 1, 1, 1_000_000).unwrap(),
-            1
         );
     }
 }

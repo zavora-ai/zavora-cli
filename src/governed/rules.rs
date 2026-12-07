@@ -1,4 +1,4 @@
-//! Standing approvals for the governed core: rules that answer a call the
+//! Standing approvals: rules that answer a call the
 //! session's mode would otherwise ask about.
 //!
 //! | Source | Scope | Kept in | Revocable with `/permissions revoke` |
@@ -236,7 +236,7 @@ pub fn config_rules(cfg: &RuntimeConfig) -> Vec<StandingRule> {
     rules
 }
 
-/// The governed core's standing rules: your configuration's, read-only and
+/// The standing rules: your configuration's, read-only and
 /// first, then the rules people granted, persisted per user.
 #[derive(Debug)]
 pub struct ZavoraRuleStore {

@@ -137,8 +137,8 @@ a deny rule would refuse it, before any approval is asked for:
 
 | Tool | New content checked | Replaced content |
 |---|---|---|
-| `write_file`, `fs_write` | `content`, `patch.replace` | `patch.find` |
-| `edit_file`, `file_edit` | `new_string`, including in `edits` | `old_string` |
+| `write_file` | `content` | None: the file is replaced |
+| `edit_file` | `new_string`, including in `edits` | `old_string` |
 | `apply_patch` | Added lines | Removed lines |
 
 The model is told why and to change the text around the value instead. Text that

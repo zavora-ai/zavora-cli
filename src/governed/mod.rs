@@ -1,4 +1,4 @@
-//! The governed core: the worker is ADK-Rust's harness agent, run as the root
+//! The governed worker: ADK-Rust's harness agent, run as the root
 //! agent of Zavora's own runner, and every tool call of every agent below it
 //! passes `authorize_tool_call` under the harness's policy.
 //!
@@ -182,8 +182,6 @@ fn harness_names_for(legacy: &str) -> &'static [&'static str] {
         crate::tools::FS_WRITE_TOOL_NAME => &["write_file", "apply_patch"],
         crate::tools::FILE_EDIT_TOOL_NAME => &["edit_file", "apply_patch"],
         crate::tools::EXECUTE_BASH_TOOL_NAME => &["bash", "shell_output", "shell_kill"],
-        crate::tools::GLOB_TOOL_NAME => &["glob"],
-        crate::tools::GREP_TOOL_NAME => &["grep"],
         _ => &[],
     }
 }
@@ -201,8 +199,6 @@ pub fn harness_tools_matching(pattern: &str) -> Vec<&'static str> {
         crate::tools::FS_WRITE_TOOL_NAME,
         crate::tools::FILE_EDIT_TOOL_NAME,
         crate::tools::EXECUTE_BASH_TOOL_NAME,
-        crate::tools::GLOB_TOOL_NAME,
-        crate::tools::GREP_TOOL_NAME,
     ] {
         if matches_wildcard(pattern, legacy) {
             for harness in harness_names_for(legacy) {
@@ -1006,12 +1002,4 @@ pub fn avoid_harness_names(tools: Vec<Arc<dyn Tool>>) -> Vec<Arc<dyn Tool>> {
             }
         })
         .collect()
-}
-
-/// Zavora's own file and shell tools, which the harness tools replace for the
-/// governed worker. Specialists and subagents keep them.
-pub fn is_replaced_tool(name: &str) -> bool {
-    TOOL_RENAMES.iter().any(|(legacy, _)| *legacy == name)
-        || name == crate::tools::GLOB_TOOL_NAME
-        || name == crate::tools::GREP_TOOL_NAME
 }

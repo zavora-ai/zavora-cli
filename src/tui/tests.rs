@@ -200,13 +200,13 @@ fn parallel_same_name_tools_are_correlated_by_call_id() {
     for call_id in ["call-a", "call-b"] {
         app.apply(UiEvent::ToolStarted {
             call_id: Some(call_id.into()),
-            name: "fs_read".into(),
+            name: "read_file".into(),
             detail: format!(r#"{{"path":"{call_id}.rs"}}"#),
         });
     }
     app.apply(UiEvent::ToolFinished {
         call_id: Some("call-b".into()),
-        name: "fs_read".into(),
+        name: "read_file".into(),
         success: true,
         detail: "done".into(),
     });

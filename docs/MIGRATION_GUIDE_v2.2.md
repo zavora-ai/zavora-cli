@@ -160,13 +160,10 @@ folder it starts with `--trust` and reads the parent's project configuration;
 in an untrusted folder it receives no project configuration. In 2.1 the worker
 was always given the project file with `--config-path`.
 
-## The governed core
+## The governed tool path
 
 In 2.2 the worker is ADK-Rust's harness agent and every tool call passes the
-governed tool path ([`GOVERNED_CORE.md`](GOVERNED_CORE.md)). There is one build:
-the cargo feature `governed-core` of the 2.2 previews is gone, and installing
-with `--features governed-core` fails with an unknown feature; install without
-it.
+governed tool path ([`GOVERNED_CORE.md`](GOVERNED_CORE.md)).
 
 ### Tool names
 
@@ -224,7 +221,7 @@ Each prints one note naming its replacement.
 | `fs_write` modes `append` and `patch` | `edit_file` or `apply_patch` |
 | The read-only shell command list (`ls`, `cat`, `git status`, ... ran unasked) | Commands run in the OS sandbox, unasked in BUILD and AUTO; with `--no-sandbox` every command asks |
 | `post_tool` hooks on Zavora's other tools and MCP tools | `post_tool` hooks run after the harness's file and shell tools; `pre_tool` hooks run for every tool |
-| A build without the governed core | None |
+| The `sandbox` cargo feature and its `sandbox_exec` tool (code run in a child process) | Gone: `bash` runs commands in the OS sandbox, which every build includes. `cargo install zavora-cli --features sandbox` fails with an unknown feature; install without it |
 
 ### Behaviour you will notice
 
@@ -236,7 +233,7 @@ Each prints one note naming its replacement.
 | Linux without bubblewrap runs commands | The worker has no `bash` until bubblewrap is installed, or with `--no-sandbox`; file tools still work. `zavora-cli doctor` says what to install |
 | Windows runs commands on the host after an approval | Commands run under a restricted token that confines writes to protected paths only partly; every command asks |
 | `execute_bash` inherits your environment | `bash` gets a minimal environment; your API keys are not visible to commands |
-| Specialists and configured subagents use `fs_read`, `fs_write`, `execute_bash`, and Stage 1's read-only commands run without asking | They use the harness's tools, under the session's mode: reads run, edits and commands ask in BUILD and AUTO, PLAN and READ-ONLY refuse them; their `bash` runs in the sandbox and never retries on the host |
+| Specialists and configured subagents use `fs_read`, `fs_write`, `execute_bash`, and 2.1's read-only commands run without asking | They use the harness's tools, under the session's mode: reads run, edits and commands ask in BUILD and AUTO, PLAN and READ-ONLY refuse them; their `bash` runs in the sandbox and never retries on the host |
 | Team members ask through their own approval handler, and `T` trusts a tool for the session | Team members run under a harness of the team's: the same tools, mode, rules and card (`Y`, `T`, `A`, `E`, `N`), standing rules included; `--approve-tool MEMBER` or `--always-approve` answers a relationship that requires confirmation |
 | `--always-approve` trusts every tool for the process | It answers every call that needs approval; deny rules, PLAN and READ-ONLY still refuse, the sandbox stays on, and a retry on the host also needs `--allow-unsandboxed` |
 | Hook scripts see `fs_write` arguments | They see `write_file` arguments; `tool_name` still says `fs_write`, `harness_tool_name` says `write_file`; an MCP tool's `tool_name` is its alias (`mcp__docs__search`) |

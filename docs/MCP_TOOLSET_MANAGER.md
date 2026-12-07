@@ -8,7 +8,7 @@ MCP servers are configured per profile in `.zavora/config.toml`.
 
 ```toml
 [profiles.default]
-tool_confirmation_mode = "mcp-only"
+mode = "ask"
 
 # A stdio server Zavora starts itself.
 [[profiles.default.mcp_servers]]
@@ -36,11 +36,11 @@ Server fields:
 - `timeout_secs` (optional, default `15`): handshake and discovery timeout.
 - `auth_bearer_env` (optional): environment variable that holds an HTTP bearer token.
 - `tool_allowlist` (optional): server tool names to expose, as the server reports them (`search`, not `mcp:project-tools:search`).
-- `tool_aliases` (optional): rename tools. Keys are the full `mcp:<name>:<tool>` name; values are the new name. `mcp discover` shows the original names.
+- `tool_aliases` (optional): rename tools. Keys are the full `mcp:<name>:<tool>` name; values are the new name. `mcp discover` shows the original names. A new name a harness tool already uses (`grep`, `read_file`) becomes `zavora_<name>` ([`GOVERNED_CORE.md`](GOVERNED_CORE.md#what-else-changed)).
 - `oauth` (optional, build feature `oauth`): OAuth 2.0 settings used by `zavora-cli mcp auth`.
 
 Profile-level settings that apply to MCP tools:
-- `tool_confirmation_mode`: `mcp-only` (default), `always`, or `never`. MCP tools ask before running in every mode.
+- `mode`: the mode sessions start in ([`MODES.md`](MODES.md)). MCP tools ask in BUILD and AUTO and are refused in PLAN and READ-ONLY.
 - `approve_tool`: tool name patterns that run without asking, such as `mcp:ops-tools:search` or `mcp:ops-tools:*`.
 - `require_confirm_tool`: tool name patterns that always ask.
 - `permission_rules.always_deny`: patterns refused whatever else is approved.
@@ -142,7 +142,10 @@ edits under `.zavora`, `.agents`, `.mcp.json` and `.adk` need approval
 | No approval flag | No | Held: the tool error names the call's number and the command that approves it; the client calls the tool again with the same arguments once it is approved |
 
 `--approve-tool` and profile `always_allow` patterns answer the mode without
-asking, as standing rules ([`PERMISSIONS.md`](PERMISSIONS.md)). An elicitation
+asking, as standing rules ([`PERMISSIONS.md`](PERMISSIONS.md)). Unlike in a
+headless `ask`, `--approve-tool` here never answers an `always_ask` rule: for a
+client without elicitation such a call is held until `zavora-cli approvals
+approve` decides it, or the server runs with `--always-approve`. An elicitation
 that is not answered within the confirmation timeout (300 s) holds the call. A
 client on MCP protocol 2026-07-28 or later, which forbids server-to-client
 requests, is treated as one without elicitation.

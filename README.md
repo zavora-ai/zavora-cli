@@ -179,7 +179,7 @@ planner_call_budget = 4
 
 session_backend = "sqlite"
 session_db_url = "sqlite://.zavora/sessions.db"
-tool_confirmation_mode = "mcp-only"
+mode = "ask"
 ```
 
 Each role's provider comes from the first layer that sets one — the command line
@@ -360,16 +360,16 @@ The exact instruction discovery and precedence contract is documented in [`docs/
 
 ## Tools and operating controls
 
-The standard runtime includes ADK-Rust's harness tools (workspace-confined `read_file`, `write_file`, `edit_file`, `apply_patch`, `glob`, `grep`, and `bash` in the OS sandbox), GitHub operations, todos, time, memory, release planning, tool discovery, and `rag_search` once a [RAG index](docs/RAG.md) exists. Every turn declares the whole tool surface to the model; when it grows past 15 tools, `tool_search` helps the model find the right one. Optional features add web fetching, LSP, browser automation, sandboxed code execution, and the local RAG embedder.
+The standard runtime includes ADK-Rust's harness tools (workspace-confined `read_file`, `write_file`, `edit_file`, `apply_patch`, `glob`, `grep`, and `bash` in the OS sandbox), GitHub operations, todos, time, memory, release planning, tool discovery, and `rag_search` once a [RAG index](docs/RAG.md) exists. Every turn declares the whole tool surface to the model; when it grows past 15 tools, `tool_search` helps the model find the right one. Optional features add web fetching, LSP, MCP OAuth, browser automation, and the local RAG embedder.
 
 ```bash
-cargo install zavora-cli --features "web-fetch,lsp,oauth,browser,sandbox,rag-local"
+cargo install zavora-cli --features "web-fetch,lsp,oauth,browser,rag-local"
 ```
 
 MCP works in both directions:
 
 - As a client, Zavora discovers tools from configured stdio or HTTP MCP servers. `mcp catalog`, `mcp add`, and `mcp remove` provide comment-preserving configuration for curated productivity, development, research, device, and registry servers.
-- As a server, `zavora-cli mcp serve` exposes the harness's file and shell tools and the built-in tools over stdio, decided by the session's mode like a model's calls. A call that needs approval is asked through MCP elicitation, held for `zavora-cli approvals`, or approved by the server's own flags; `approved` or `allow_dangerous` arguments from the MCP client are discarded.
+- As a server, `zavora-cli mcp serve` exposes the harness's file and shell tools and the built-in tools over stdio, decided by the session's mode like a model's calls. A call that needs approval is asked through MCP elicitation, held for `zavora-cli approvals`, or approved by the server's own flags; no argument from the MCP client approves a call.
 - A server Zavora connects to that asks a question back (MCP elicitation) is declined automatically for now.
 
 Stdio tool discovery prefers the MCP `2026-07-28` `server/discover` lifecycle, falls back to `2025-11-25` for compliant legacy servers, advertises tool-call task support, and bounds the handshake by the server timeout. `zavora-cli mcp protocol --json` reports remaining transport and authorization gates instead of overstating compatibility.

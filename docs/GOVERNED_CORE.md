@@ -1,18 +1,17 @@
-# The governed core
+# How tool calls are decided
 
 Zavora's worker is ADK-Rust's harness agent, run at the root of Zavora's own
 runner. Every tool call, by the worker or by any agent it delegates to, passes
 ADK-Rust's governed tool path (`authorize_tool_call`) before it runs: your
 permission rules, the session's [mode](MODES.md), protected paths, standing
 approvals, the [kill switch](KILL_SWITCH.md), and the prompter that asks you.
-Zavora keeps its Workspace, classic chat, headless runs, server, sessions,
-compaction, skills, MCP servers, specialists, teams, folder trust and
-background agents.
+No tool decides for itself whether it may run. Zavora keeps its Workspace,
+classic chat, headless runs, server, sessions, compaction, skills, MCP servers,
+specialists, teams, folder trust and background agents.
 
-Since 2.2 this is the only way Zavora runs tools: there is no build without it
-and no wrapper of Zavora's own around a tool. [`SAFETY_CHANGES_2.2.md`](SAFETY_CHANGES_2.2.md)
-lists what that changed for 2.1 users, and
-[`MIGRATION_GUIDE_v2.2.md`](MIGRATION_GUIDE_v2.2.md) how to move each setting.
+[`SAFETY_CHANGES_2.2.md`](SAFETY_CHANGES_2.2.md) lists what this changed for
+2.1 users, and [`MIGRATION_GUIDE_v2.2.md`](MIGRATION_GUIDE_v2.2.md) how to move
+each setting.
 
 ## What runs where
 
@@ -171,7 +170,7 @@ project's hooks run inside the sandbox.
 
 | Change | Effect | What to do |
 |---|---|---|
-| A tool named like a harness tool | The Zavora tool is renamed `zavora_<name>`; today only `web_fetch` (feature `web-fetch`) | Rules that named `web_fetch` name `zavora_web_fetch` |
+| A tool named like a harness tool | The tool is renamed `zavora_<name>` for the worker and every agent below it: of Zavora's own tools only `web_fetch` (feature `web-fetch`), a plugin tool with a harness tool's name, and an MCP tool that `tool_aliases` gives one (`grep`) | Rules that named `web_fetch` name `zavora_web_fetch`; alias MCP tools to names the harness does not use |
 | `fs_write` `append` and `patch` modes | Not offered by the harness | The model uses `edit_file` or `apply_patch` |
 | ripgrep options of `grep` | The harness `grep` takes a pattern, a path and globs | None for typical use |
 | Where commands run | In the OS sandbox: no network, nothing outside the workspace writable, protected paths read-only | `--add-dir`, `--allow-host`, `[sandbox]` ([`SANDBOX.md`](SANDBOX.md#granting-more-access)) |
@@ -182,8 +181,11 @@ project's hooks run inside the sandbox.
 
 ## Size and build time
 
-The harness adds `adk-harness`, `adk-devtools`, `dirs`, `dirs-sys`,
-`option-ext` and `glob` to the dependency graph (`adk-sandbox` was already
-there). Measured on macOS (arm64) when the governed core was introduced, the
-release binary grew by 4.2 MB (+3.9%) and a release build from clean by about
-53 s.
+Compared with 2.1, the harness adds `adk-harness`, `adk-devtools`, `dirs`,
+`dirs-sys`, `option-ext` and `glob` to the dependency graph (`adk-sandbox` was
+already there), and `similar` leaves it. Measured on macOS (arm64): the harness
+grew the release binary by 4.2 MB (+3.9%) and a release build from clean by
+about 53 s. Removing Zavora's own approval layer and file and shell tools (about
+5,600 lines) left the binary the same size (113.5 MB; the linker had already
+dropped the unused code) and shortened a release build of Zavora's own crate
+from 136 s to 108 s.

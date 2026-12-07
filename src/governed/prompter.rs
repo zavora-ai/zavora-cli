@@ -147,7 +147,7 @@ impl ZavoraPrompter {
                     .any(|name| pattern.matches(name, content.as_deref()))
             })
         };
-        // Stage 1's read-only command shortcut is gone: in the sandbox such
+        // 2.1's read-only command shortcut is gone: in the sandbox such
         // commands run unasked anyway, and on the host every command asks.
         (self.always_approve() || matches(&self.approve_tools)).then_some(PromptAnswer::ApproveOnce)
     }
@@ -323,6 +323,14 @@ impl ApprovalPrompter for ZavoraPrompter {
         } else {
             format!("{}\n{}", view.title, view.body)
         };
+        // Enabling a capability installs software: the card names what would be
+        // installed, worked out from this machine rather than from the model.
+        if tool == "capability_enable" {
+            detail.push_str(&format!(
+                "\n\n{}",
+                crate::tools::capability::describe_enable_request(&args)
+            ));
+        }
         let redacted = !view.kinds.is_empty();
         if redacted {
             detail.push_str(&format!("\n\n{}", secrets::card_note(&view.kinds)));
