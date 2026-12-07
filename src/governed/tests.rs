@@ -1146,13 +1146,15 @@ async fn sandboxed_commands_cannot_plant_missing_project_configuration() {
         );
         assert!(dir.path().join("inside.txt").exists());
     } else {
+        // The harness refuses the rest of the turn after one denial, so only
+        // the first command reaches the prompter and none of them runs.
         assert_eq!(
-            prompter.asked().len(),
-            plants.len(),
-            "with a protected path missing, every sandboxed command asks: {:?} ({:?})",
             prompter.asked(),
+            ["bash"],
+            "with a protected path missing, a sandboxed command asks: {:?}",
             sandbox::last_status()
         );
+        assert!(!dir.path().join("inside.txt").exists());
     }
 }
 
@@ -1197,6 +1199,8 @@ async fn without_a_name_guard_commands_ask_while_a_protected_path_is_missing() {
 
 /// D1: Seatbelt's profile gains a write refusal for every Zavora protected
 /// name, whether or not it exists; other enforcers are passed on unchanged.
+// The workspace name holds a double quote, which Windows refuses in a path.
+#[cfg(not(windows))]
 #[test]
 fn seatbelt_refuses_writes_to_every_protected_name() {
     struct Profiled(&'static str);
