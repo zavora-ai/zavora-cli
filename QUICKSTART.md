@@ -16,6 +16,12 @@ Setup asks which provider to use and stores the API key in the operating-system 
 export ANTHROPIC_API_KEY="..."
 ```
 
+`--provider` (or `ZAVORA_PROVIDER`) picks the provider for one run instead; it moves the worker and the planner together:
+
+```bash
+zavora-cli --provider openai ask "Summarize this repository"
+```
+
 ## 2. Inspect model routing
 
 ```bash
@@ -60,7 +66,9 @@ Inside chat:
 /planner-provider openai
 ```
 
-From the shell:
+`/provider <name>` moves both roles unless the planner was set on its own; `/planner-provider` moves the planner alone.
+
+From the shell, one role at a time:
 
 ```bash
 zavora-cli \

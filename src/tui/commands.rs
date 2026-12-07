@@ -327,14 +327,7 @@ pub(super) async fn dispatch_tui_command(
                 }
             };
             let mut switched = cfg.clone();
-            switched.provider = next_provider;
-            switched.worker_provider = next_provider;
-            switched.worker_model = crate::model_catalog::default_model(
-                next_provider,
-                crate::model_catalog::ModelRole::Worker,
-            )
-            .to_string();
-            switched.model = Some(switched.worker_model.clone());
+            switched.switch_provider(next_provider);
             switch_runtime(
                 app,
                 runner,
@@ -346,7 +339,7 @@ pub(super) async fn dispatch_tui_command(
                 confirmation,
                 telemetry,
                 switched,
-                "worker provider",
+                "provider",
             )
             .await;
         }
@@ -386,12 +379,7 @@ pub(super) async fn dispatch_tui_command(
                 }
             };
             let mut switched = cfg.clone();
-            switched.planner_provider = next_provider;
-            switched.planner_model = crate::model_catalog::default_model(
-                next_provider,
-                crate::model_catalog::ModelRole::Planner,
-            )
-            .to_string();
+            switched.switch_planner_provider(next_provider);
             switch_runtime(
                 app,
                 runner,

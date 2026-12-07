@@ -637,7 +637,8 @@ const CLI_EXAMPLES: &str = "Examples:\n\
 \n\
 Switching behavior:\n\
   - Use --agent <name> to select a named agent profile for this invocation.\n\
-  - Use --worker-provider/--worker-model and --planner-provider/--planner-model per invocation.\n\
+  - Use --provider (or a credential alone) for both model roles; --worker-provider/--worker-model\n\
+    and --planner-provider/--planner-model set one role per invocation.\n\
   - In chat, use /help for command discovery and /capabilities, /mcps, /skills, /plugins, /agents, /teams, /inspect, /doctor.\n\
   - A folder's own configuration (.zavora/config.toml, agents, hooks, skills, plugins, MCP servers,\n\
     AGENTS.md and similar) loads only once the folder is trusted: `zavora-cli trust grant`, the\n\
@@ -690,16 +691,17 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub trust: bool,
 
-    /// Legacy worker provider; `--worker-provider` takes precedence. `auto` follows
-    /// the credentials that are set (Anthropic first).
+    /// Provider for both the worker and the planner; `--worker-provider` and
+    /// `--planner-provider` override it for one role. `auto` follows the
+    /// credentials that are set (Anthropic first).
     #[arg(long, env = "ZAVORA_PROVIDER", value_enum, default_value_t = Provider::Auto)]
     pub provider: Provider,
 
-    /// Legacy worker model; `--worker-model` takes precedence.
+    /// Worker model (legacy alias); `--worker-model` takes precedence.
     #[arg(long, env = "ZAVORA_MODEL")]
     pub model: Option<String>,
 
-    /// Explicit worker provider. Overrides the legacy --provider flag.
+    /// Worker provider only. Overrides --provider for the worker.
     #[arg(long, env = "ZAVORA_WORKER_PROVIDER", value_enum)]
     pub worker_provider: Option<Provider>,
 
@@ -707,7 +709,8 @@ pub struct Cli {
     #[arg(long, env = "ZAVORA_WORKER_MODEL")]
     pub worker_model: Option<String>,
 
-    /// Provider used by the bounded planning specialist.
+    /// Provider used by the bounded planning specialist. Overrides --provider
+    /// for the planner.
     #[arg(long, env = "ZAVORA_PLANNER_PROVIDER", value_enum)]
     pub planner_provider: Option<Provider>,
 

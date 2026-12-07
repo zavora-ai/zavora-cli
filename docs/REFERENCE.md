@@ -75,9 +75,10 @@ The output and input options (`-o`, `-f`, `--stdin`, `--no-stdin`,
 | `--stdin`, `--no-stdin` | — | — | piped stdin is read |
 | `--always-approve` (alias `--yolo`) | — | — | off |
 | `--trust` | `ZAVORA_TRUST_WORKSPACE=1` | `trusted_folders` (user configuration, top level) | off: an undecided folder is untrusted |
-| `--worker-provider P`, `--worker-model M` | `ZAVORA_WORKER_PROVIDER`, `ZAVORA_WORKER_MODEL` | `worker_provider`, `worker_model` | detected from credentials |
-| `--provider P`, `--model M` (legacy worker aliases) | `ZAVORA_PROVIDER`, `ZAVORA_MODEL` | `provider`, `model` | `auto` |
-| `--planner-provider P`, `--planner-model M` | `ZAVORA_PLANNER_PROVIDER`, `ZAVORA_PLANNER_MODEL` | `planner_provider`, `planner_model` | detected from credentials |
+| `--provider P` (both roles) | `ZAVORA_PROVIDER` | `provider` | `auto`: detected from credentials |
+| `--worker-provider P`, `--worker-model M` | `ZAVORA_WORKER_PROVIDER`, `ZAVORA_WORKER_MODEL` | `worker_provider`, `worker_model` | the provider above; its worker default |
+| `--model M` (worker alias) | `ZAVORA_MODEL` | `model` | — |
+| `--planner-provider P`, `--planner-model M` | `ZAVORA_PLANNER_PROVIDER`, `ZAVORA_PLANNER_MODEL` | `planner_provider`, `planner_model` | the provider above; its planner default |
 | `--planner-call-budget N` | `ZAVORA_PLANNER_CALL_BUDGET` | `planner_call_budget` | 4 |
 | `--agent NAME` | `ZAVORA_AGENT` | — | selection file, else `default` |
 | `--profile NAME` | `ZAVORA_PROFILE` | — | `default` |
