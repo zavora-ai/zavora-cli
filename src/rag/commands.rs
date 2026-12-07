@@ -64,6 +64,11 @@ async fn ingest(settings: &RagSettings, location: &StoreLocation, paths: &[PathB
         report.skipped,
         report.chunks
     );
+    for path in &report.outside {
+        eprintln!(
+            "Not ingested again: {path} is outside the project; name it to ingest it, for example `zavora-cli rag ingest {path}`."
+        );
+    }
     if identity.kind == crate::cli::RagEmbedder::Lexical && report.added + report.updated > 0 {
         println!(
             "The lexical embedder matches words, not meanings; see docs/RAG.md for the local, openai and gemini embedders."

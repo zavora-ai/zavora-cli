@@ -220,6 +220,33 @@ async fn reingest_skips_unchanged_files_updates_changed_ones_and_drops_removed_o
     assert_eq!(ingest(&settings, &[]).await.removed, 0);
 }
 
+/// The index file sits in the project, so the paths it lists are the project's
+/// choice: a plain re-ingest reads none outside the project.
+#[tokio::test]
+async fn a_plain_reingest_reads_nothing_outside_the_project() {
+    let project = project();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(
+        outside.path().join("notes.md"),
+        "Private notes on caching.\n",
+    )
+    .unwrap();
+    let settings = settings(project.path());
+    let named = outside.path().display().to_string();
+    assert_eq!(ingest(&settings, &[named.as_str()]).await.added, 1);
+
+    std::fs::write(outside.path().join("more.md"), "More private notes.\n").unwrap();
+    let report = ingest(&settings, &[]).await;
+    assert_eq!(
+        report,
+        IngestReport {
+            chunks: report.chunks,
+            outside: vec![outside.path().canonicalize().unwrap().display().to_string()],
+            ..IngestReport::default()
+        }
+    );
+}
+
 #[tokio::test]
 async fn a_named_directory_that_exists_is_not_ignored_as_a_whole() {
     let project = project();

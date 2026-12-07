@@ -754,6 +754,10 @@ fn read_rules_cover_reads_and_the_directories_searches_read() {
         ("grep", json!({ "pattern": "KEY", "path": "./secrets/" })),
         ("glob", json!({ "pattern": "*", "path": "src/../secrets" })),
         ("grep", json!({ "pattern": "KEY", "path": ".env" })),
+        (
+            "lsp",
+            json!({ "operation": "hover", "filePath": "secrets/key" }),
+        ),
     ] {
         assert!(
             is_deny(&decide(&policy, tool, args.clone())),

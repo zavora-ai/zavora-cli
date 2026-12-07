@@ -710,6 +710,11 @@ fn paths_acted_on(tool: &str, args: &Value) -> Vec<(&'static str, &'static str, 
             .map(|path| ("read_file", "path", path, true))
             .into_iter()
             .collect(),
+        // The language-server tool reads the file it is pointed at.
+        "lsp" => text("filePath")
+            .map(|path| ("read_file", "path", path, false))
+            .into_iter()
+            .collect(),
         _ => Vec::new(),
     }
 }

@@ -290,11 +290,45 @@ fn load_tokens(server_name: &str) -> Option<OAuthTokens> {
     serde_json::from_str(&json).ok()
 }
 
+/// `.zavora/tokens/<server>.json`. Server names come from configuration, so
+/// one that is not a plain file name, or a link on the way, is refused rather
+/// than followed out of the token directory.
+#[cfg(feature = "oauth")]
+fn token_file(server_name: &str) -> Result<std::path::PathBuf> {
+    let plain = !server_name.is_empty()
+        && server_name.len() <= 128
+        && !server_name.starts_with('.')
+        && server_name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
+    if !plain {
+        anyhow::bail!(
+            "MCP server name '{server_name}' is not a plain file name, so its OAuth tokens are not stored in a file; rename the server (letters, digits, '-', '_', '.')"
+        );
+    }
+    let dir = std::path::Path::new(".zavora").join("tokens");
+    let path = dir.join(format!("{server_name}.json"));
+    for step in [
+        std::path::Path::new(".zavora"),
+        dir.as_path(),
+        path.as_path(),
+    ] {
+        if std::fs::symlink_metadata(step).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            anyhow::bail!(
+                "'{}' is a link, so OAuth tokens are not read or written through it",
+                step.display()
+            );
+        }
+    }
+    Ok(path)
+}
+
 #[cfg(feature = "oauth")]
 fn save_tokens_file(server_name: &str, json: &str) -> Result<()> {
-    let dir = std::path::Path::new(".zavora/tokens");
-    std::fs::create_dir_all(dir)?;
-    let path = dir.join(format!("{}.json", server_name));
+    let path = token_file(server_name)?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
     std::fs::write(&path, json)?;
 
     // Owner-only. This is the fallback used when the OS credential vault is
@@ -317,11 +351,34 @@ fn save_tokens_file(server_name: &str, json: &str) -> Result<()> {
 
 #[cfg(feature = "oauth")]
 fn load_tokens_file(server_name: &str) -> Option<String> {
-    std::fs::read_to_string(format!(".zavora/tokens/{}.json", server_name)).ok()
+    std::fs::read_to_string(token_file(server_name).ok()?).ok()
 }
 
 #[cfg(feature = "oauth")]
 fn base64_url_encode(data: &[u8]) -> String {
     use base64::Engine;
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(data)
+}
+
+#[cfg(all(test, feature = "oauth"))]
+mod tests {
+    use super::token_file;
+
+    #[test]
+    fn token_files_are_named_by_plain_server_names_only() {
+        for name in ["../../escape", "a/b", "", ".hidden", "a\\b", "x\0y"] {
+            assert!(token_file(name).is_err(), "{name:?}");
+        }
+        assert_eq!(
+            token_file("github.com-api_1")
+                .unwrap()
+                .components()
+                .collect::<std::path::PathBuf>(),
+            std::path::Path::new(".zavora")
+                .join("tokens")
+                .join("github.com-api_1.json")
+                .components()
+                .collect::<std::path::PathBuf>()
+        );
+    }
 }

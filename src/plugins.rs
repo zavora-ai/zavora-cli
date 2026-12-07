@@ -146,7 +146,48 @@ fn save_state(path: &Path, state: &PluginState) -> Result<()> {
         .with_context(|| format!("failed to write plugin state '{}'", path.display()))
 }
 
-fn is_valid_name(name: &str) -> bool {
+/// Refuses to update an installed copy (`kind` `name` at `path`) unless its
+/// name is a plain kebab-case name and it lies inside `install_root`: the
+/// state file that lists it may come from a repository, and an update
+/// replaces, removes and pulls into the directory it names.
+///
+/// # Errors
+///
+/// Returns an error naming the record when either check fails.
+pub(crate) fn confined_install(
+    kind: &str,
+    name: &str,
+    path: &Path,
+    install_root: &Path,
+) -> Result<()> {
+    if !is_valid_name(name) {
+        bail!(
+            "{kind} '{}' in the state file is not a lowercase kebab-case name, so it is not \
+             updated; reinstall it",
+            name.escape_debug()
+        );
+    }
+    let canonical = |path: &Path| {
+        let absolute = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir().unwrap_or_default().join(path)
+        };
+        absolute.canonicalize().unwrap_or(absolute)
+    };
+    let root = canonical(install_root);
+    let target = canonical(path);
+    if target == root || !target.starts_with(&root) {
+        bail!(
+            "{kind} '{name}' is recorded at '{}', outside '{}', so it is not updated; reinstall it",
+            path.display(),
+            install_root.display()
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn is_valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && !name.starts_with('-')
@@ -1042,7 +1083,10 @@ pub fn update_plugins(name: Option<&str>, scope: ExtensionScope) -> Result<Vec<S
         if record.linked {
             inspect_plugin_root(&record.path)?;
             updated.push(format!("{} (linked; validated)", record.name));
-        } else if record.path.join(".git").is_dir() {
+            continue;
+        }
+        confined_install("plugin", &record.name, &record.path, &paths.install_root)?;
+        if record.path.join(".git").is_dir() {
             run_git(
                 &[
                     "-C",
@@ -1169,6 +1213,36 @@ pub fn doctor_report() -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An update replaces, removes and pulls into the recorded directory, and the
+    /// state file naming it can come from a repository.
+    #[test]
+    fn updates_touch_only_installed_copies() {
+        let temp = tempfile::tempdir().expect("temp directory");
+        let root = temp.path().join("plugins");
+        std::fs::create_dir_all(root.join("quality")).expect("installed copy");
+        std::fs::create_dir_all(temp.path().join("elsewhere")).expect("other directory");
+        assert!(confined_install("plugin", "quality", &root.join("quality"), &root).is_ok());
+        for (name, path) in [
+            ("quality", temp.path().join("elsewhere")),
+            ("quality", root.join("..").join("elsewhere")),
+            ("quality", root.clone()),
+            ("../escape", root.join("quality")),
+            ("Quality", root.join("quality")),
+        ] {
+            assert!(
+                confined_install("plugin", name, &path, &root).is_err(),
+                "{name} {}",
+                path.display()
+            );
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(temp.path().join("elsewhere"), root.join("linked"))
+                .expect("link");
+            assert!(confined_install("plugin", "linked", &root.join("linked"), &root).is_err());
+        }
+    }
 
     #[test]
     fn parses_codex_manifest_and_inline_mcp() {

@@ -333,6 +333,16 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
   a todo store or todo that is a link is not followed: an id such as
   `../../.mcp` or an absolute path wrote, read or deleted `.json` files
   anywhere (D30).
+- Other paths built from model, client or project text are confined the same
+  way: `plugins update` and `skills update` touch only copies inside the
+  install directory with a plain name (the state file can come from a
+  repository); the `lsp` tool reads only workspace files, and `read_file`
+  deny rules apply to it; `rag ingest` with no paths does not re-read paths
+  outside the project that the index lists, and names them; `/export` names
+  its default file after the session id with path characters replaced; MCP
+  OAuth token files need a plain server name; an agent run's log is written
+  only under `.zavora/agent-runs/`, whatever the run store records. None of
+  them writes through a link.
 - A trusted project's `[sandbox] extra_read` may name only paths inside the
   project; a path outside it (`~/`, absolute, `..`, or a link that leads out)
   is ignored and named, so a cloned repository cannot grant reads of your
