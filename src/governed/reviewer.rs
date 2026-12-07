@@ -372,6 +372,8 @@ impl ApprovalReviewer {
 pub fn never_reviewed(command: &str) -> Option<&'static str> {
     const WRAPPERS: &[&str] = &[
         "command", "env", "exec", "nice", "nohup", "time", "timeout", "xargs",
+        // `sh -c 'rm -rf x'`: the command string's first word is the program.
+        "sh", "bash", "zsh", "dash", "ksh",
     ];
     command
         .split([';', '|', '&', '\n', '(', ')', '`', '{', '}'])
@@ -418,7 +420,15 @@ pub fn never_reviewed(command: &str) -> Option<&'static str> {
                 {
                     Some("deletes recursively")
                 }
-                "find" if has("-delete") => Some("deletes what it finds"),
+                "find"
+                    if has("-delete")
+                        || (rest
+                            .iter()
+                            .any(|word| word.starts_with("-exec") || *word == "-ok")
+                            && has("rm")) =>
+                {
+                    Some("deletes what it finds")
+                }
                 "git" => match sub {
                     Some("clean") => Some("deletes untracked files"),
                     Some("reset") if has("--hard") => Some("discards changes"),

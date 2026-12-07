@@ -327,28 +327,42 @@ impl ProtectedPaths {
     }
 
     /// The decision for an edit of `path`.
+    ///
+    /// Names compare without case, because `.Agents` is `.agents` on a
+    /// case-insensitive volume, and a path is also judged by where its
+    /// symlinks lead.
     pub fn decide_path(&self, path: &str) -> PolicyDecision {
-        let target = normalize(&absolute(&self.root, path));
-        if let Some(home) = &self.home
-            && HOME_STORES
+        let lexical = normalize(&absolute(&self.root, path));
+        let targets = [fold(&resolve(&lexical)), fold(&lexical)];
+        let roots = [fold(&resolve(&self.root)), fold(&self.root)];
+        let under = |bases: &[PathBuf], name: &Path| {
+            bases.iter().any(|base| {
+                let base = base.join(fold(name));
+                targets.iter().any(|target| target.starts_with(&base))
+            })
+        };
+        if let Some(home) = &self.home {
+            let homes = [fold(&resolve(home)), fold(home)];
+            if HOME_STORES
                 .iter()
-                .any(|store| target.starts_with(home.join(store)))
-        {
-            return PolicyDecision::deny(format!(
-                "'{path}' is in Zavora's own configuration and stores (~/.zavora), which no \
-                 tool edits; change them yourself or with zavora-cli commands"
-            ));
+                .any(|store| under(&homes, Path::new(store)))
+            {
+                return PolicyDecision::deny(format!(
+                    "'{path}' is in Zavora's own configuration and stores (~/.zavora), which no \
+                     tool edits; change them yourself or with zavora-cli commands"
+                ));
+            }
         }
         // The search index `zavora-cli rag ingest` writes; the model only reads
         // it, through `rag_search`.
-        if target.starts_with(self.root.join(".zavora").join("rag")) {
+        if under(&roots, &Path::new(".zavora").join("rag")) {
             return PolicyDecision::deny(format!(
                 "'{path}' is the search index; `zavora-cli rag ingest` writes it, no tool does"
             ));
         }
         if PROJECT_PROTECTED
             .iter()
-            .any(|name| target.starts_with(self.root.join(name)))
+            .any(|name| under(&roots, Path::new(name)))
         {
             return PolicyDecision::require_approval(format!(
                 "'{path}' is project configuration Zavora runs from (instructions, skills, \
@@ -356,6 +370,34 @@ impl ProtectedPaths {
             ));
         }
         PolicyDecision::Allow
+    }
+}
+
+/// `path` with every name lowercased.
+fn fold(path: &Path) -> PathBuf {
+    path.components()
+        .map(|component| match component {
+            Component::Normal(name) => name.to_string_lossy().to_lowercase().into(),
+            other => other.as_os_str().to_os_string(),
+        })
+        .collect()
+}
+
+/// `path` with the symlinks of its longest existing ancestor followed.
+fn resolve(path: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut existing = path;
+    loop {
+        if let Ok(real) = existing.canonicalize() {
+            return rest.iter().rev().fold(real, |real, name| real.join(name));
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                existing = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
     }
 }
 

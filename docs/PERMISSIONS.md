@@ -23,7 +23,7 @@ configuration and the command line.
 | 2 | `always_deny`, the agent's `allow_tools`/`deny_tools`, edits of `~/.zavora` | Refused, in every mode, whatever approval exists |
 | 3 | The mode table | A call the mode refuses (an edit in PLAN) is refused; a call it holds (an edit in BUILD) needs an approval |
 | 4 | `pre_tool` hooks | A hook may refuse a call, never allow one |
-| 5 | `always_ask`, `require_confirm_tool`, `tool_confirmation_mode = "always"`, edits of a protected path (`.zavora/`, `.agents/`, `.mcp.json`, ... [`SANDBOX.md`](SANDBOX.md)) | Held for a person: no standing rule, reviewer or `--approve-tool` answers it, only you or `--always-approve` |
+| 5 | `always_ask`, `require_confirm_tool`, `tool_confirmation_mode = "always"`, edits of a protected path (`.zavora/`, `.agents/`, `.mcp.json`, ... [`SANDBOX.md`](SANDBOX.md); names match without case and through symlinks) | Held for a person: no standing rule, reviewer or `--approve-tool` answers it, only you or `--always-approve` |
 | 6 | Standing rules: `always_allow` from your configuration, `A`, `T`, `/permissions allow`; the OS sandbox | Answer a call the mode holds; sandboxed commands run without one in BUILD and AUTO ([`SANDBOX.md`](SANDBOX.md)) |
 | 7 | The write-back refusal | A write of a `[REDACTED:...]` placeholder is refused ([`GUARDRAIL_POLICY.md`](GUARDRAIL_POLICY.md#secrets-in-tool-results)) |
 | 8 | A decision already recorded (`zavora-cli approvals`, the server's endpoints) | Answers the held call once, in its session |

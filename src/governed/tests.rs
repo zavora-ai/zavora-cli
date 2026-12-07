@@ -1505,6 +1505,51 @@ async fn without_an_enforcer_bash_is_not_offered() {
     assert!(declared.iter().any(|name| name == "read_file"));
 }
 
+/// D21: `.Agents` is `.agents` on a case-insensitive volume, and a symlink
+/// inside the workspace can lead to a protected directory.
+#[test]
+fn protected_paths_ignore_case_and_follow_symlinks() {
+    let root = tempfile::tempdir().unwrap();
+    let policy = sandbox::ProtectedPaths::new(root.path());
+    for path in [
+        ".Agents/skills/planted/SKILL.md",
+        ".AGENTS/agents/planted.md",
+        ".Mcp.json",
+        ".ZAVORA/config.toml",
+        "agents.OVERRIDE.md",
+        ".GEMINI/skills/x/SKILL.md",
+        "claude.LOCAL.md",
+        "Gemini.md",
+    ] {
+        assert!(
+            matches!(
+                policy.decide_path(path),
+                PolicyDecision::RequireApproval { .. }
+            ),
+            "{path}"
+        );
+    }
+    assert!(matches!(
+        policy.decide_path(".Zavora/RAG/index/data.lance"),
+        PolicyDecision::Deny { .. }
+    ));
+    let store = dirs_home().join(".ZAVORA/rules/x.json");
+    assert!(matches!(
+        policy.decide_path(&store.display().to_string()),
+        PolicyDecision::Deny { .. }
+    ));
+    assert_eq!(policy.decide_path("Agents/notes.md"), PolicyDecision::Allow);
+    #[cfg(unix)]
+    {
+        std::fs::create_dir_all(root.path().join(".agents/skills")).unwrap();
+        std::os::unix::fs::symlink(root.path().join(".agents"), root.path().join("notes")).unwrap();
+        assert!(matches!(
+            policy.decide_path("notes/skills/planted/SKILL.md"),
+            PolicyDecision::RequireApproval { .. }
+        ));
+    }
+}
+
 #[test]
 fn protected_paths_refuse_zavoras_stores_and_ask_for_project_configuration() {
     let root = tempfile::tempdir().unwrap();

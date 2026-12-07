@@ -940,6 +940,9 @@ async fn destructive_commands_always_go_to_the_person() {
         "docker push registry/app:1",
         "npm publish --access public",
         "ls $(rm -rf ~)",
+        "sh -c 'rm -rf build'",
+        "bash -c \"cd out && rm -rf .\"",
+        "find build -type d -exec rm -rf {} +",
     ] {
         let review = review_of(
             &cfg,
@@ -961,6 +964,8 @@ async fn destructive_commands_always_go_to_the_person() {
         "git reset HEAD file",
         "cargo build --release",
         "npm run build",
+        "sh build.sh",
+        "find . -name '*.rs' -exec wc -l {} +",
     ] {
         let review = review_of(
             &cfg,

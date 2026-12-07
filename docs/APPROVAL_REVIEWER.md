@@ -134,7 +134,7 @@ that the call is passed to you.
 - An edit of a protected path, Zavora's or the harness's.
 - A shell command its instruction says never to approve, found by its words
   in every command of a list, pipeline or substitution: a recursive delete
-  (`rm -r`, `rm -rf`, `find ... -delete`, `git clean`), `git reset --hard`, a
+  (`rm -r`, `rm -rf`, `find ... -delete`, `find ... -exec rm`, `git clean`, also inside `sh -c '...'`), `git reset --hard`, a
   force push or remote delete (`git push --force`, `-f`, `+ref`, `--delete`),
   `sudo`, `doas` or `su`, and publishing (`npm`, `pnpm`, `yarn`, `cargo` or
   `gem publish`, `docker` or `podman push`, `twine upload`). The match is
