@@ -423,6 +423,25 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
         interactive_session,
         zavora_cli::governance::trust::trust_dir().as_deref(),
     );
+    // A folder trusted before whose configuration changed since: a run with
+    // nobody to ask stops rather than carry on without the configuration it
+    // was trusted with (docs/FOLDER_TRUST.md, "Runs with nobody to ask").
+    if let zavora_cli::governance::trust::TrustState::Untrusted(
+        zavora_cli::governance::trust::UntrustedReason::Changed(changes),
+    ) = &project_trust.state
+        && !interactive_session
+        && runs_an_agent(cli.command.as_ref())
+    {
+        return Err(zavora_cli::error::input_error(format!(
+            "project configuration in {} changed since you trusted it, and this run cannot \
+             ask you about it:\n{}Review it with `zavora-cli trust show`, then run \
+             `zavora-cli trust grant` to trust it, or pass --trust (or set {}=1) to trust it \
+             for this run only.",
+            project_trust.root.display(),
+            zavora_cli::governance::trust::render_changes(changes),
+            zavora_cli::governance::trust::TRUST_ENV
+        )));
+    }
     if let Some(notice) = project_trust.skipped_notice() {
         eprintln!("{notice}");
     }
@@ -1329,27 +1348,43 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
                 &cfg.profile,
                 &server,
             )
-            .inspect(|_| zavora_cli::governance::trust::refresh_recorded_trust()),
+            .inspect(|_| {
+                zavora_cli::governance::trust::refresh_recorded_file(&mcp_write_path(
+                    &cfg.config_path,
+                ))
+            }),
             McpCommands::Remove { server } => zavora_cli::mcp_catalog::run_remove(
                 &mcp_write_path(&cfg.config_path),
                 &cfg.profile,
                 &server,
             )
-            .inspect(|_| zavora_cli::governance::trust::refresh_recorded_trust()),
+            .inspect(|_| {
+                zavora_cli::governance::trust::refresh_recorded_file(&mcp_write_path(
+                    &cfg.config_path,
+                ))
+            }),
             McpCommands::Enable { server } => zavora_cli::mcp_catalog::run_set_enabled(
                 &mcp_write_path(&cfg.config_path),
                 &cfg.profile,
                 &server,
                 true,
             )
-            .inspect(|_| zavora_cli::governance::trust::refresh_recorded_trust()),
+            .inspect(|_| {
+                zavora_cli::governance::trust::refresh_recorded_file(&mcp_write_path(
+                    &cfg.config_path,
+                ))
+            }),
             McpCommands::Disable { server } => zavora_cli::mcp_catalog::run_set_enabled(
                 &mcp_write_path(&cfg.config_path),
                 &cfg.profile,
                 &server,
                 false,
             )
-            .inspect(|_| zavora_cli::governance::trust::refresh_recorded_trust()),
+            .inspect(|_| {
+                zavora_cli::governance::trust::refresh_recorded_file(&mcp_write_path(
+                    &cfg.config_path,
+                ))
+            }),
             McpCommands::Auth { server } => zavora_cli::mcp::run_mcp_auth(&cfg, &server).await,
             McpCommands::List => {
                 run_mcp_list(&cfg).await?;
@@ -2322,6 +2357,38 @@ fn run_instructions(show_content: bool, json_output: bool) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Whether `command` runs the model with the folder's configuration: such a
+/// run refuses a folder whose configuration changed since it was trusted,
+/// where commands that only report or manage configuration go on without it.
+fn runs_an_agent(command: Option<&Commands>) -> bool {
+    match command {
+        None
+        | Some(
+            Commands::Ask { .. }
+            | Commands::Chat
+            | Commands::Workflow { .. }
+            | Commands::ReleasePlan { .. }
+            | Commands::Ralph { .. }
+            | Commands::Eval { .. }
+            | Commands::Server { .. },
+        ) => true,
+        Some(Commands::Agents { command }) => matches!(
+            command,
+            AgentCommands::Run { .. }
+                | AgentCommands::Parallel { .. }
+                | AgentCommands::Spawn { .. }
+                | AgentCommands::Send { .. }
+                | AgentCommands::Retry { .. }
+                | AgentCommands::Resume { .. }
+                | AgentCommands::Worker { .. }
+        ),
+        Some(Commands::Teams { command }) => matches!(command, TeamCommands::Run { .. }),
+        Some(Commands::Mcp { command }) => matches!(command, McpCommands::Serve),
+        Some(Commands::Approvals { command }) => matches!(command, ApprovalCommands::Resume),
+        Some(_) => false,
+    }
 }
 
 #[cfg(test)]

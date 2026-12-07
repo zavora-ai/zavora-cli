@@ -19,10 +19,13 @@
 //!
 //! A decision is recorded per user in `~/.zavora/trust/`, keyed by the
 //! canonical path of the project root (the nearest directory with `.git`, else
-//! the working directory). It carries a fingerprint of everything the project
-//! would run — hooks, MCP server definitions, plugins and language servers —
-//! so a moved project is untrusted again, and a changed hook or server asks
-//! again.
+//! the working directory). It carries the digest of every configuration file a
+//! run loads, in the working directory, the project root and every directory
+//! between them ([`manifest`]), so a moved project is untrusted again, and a
+//! file added, changed or removed since — by a person, `git`, a sandboxed
+//! command or an approved edit — is not loaded until a person trusts the
+//! folder again. A run started in a subdirectory fingerprints that
+//! subdirectory's own configuration under the same rule.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, IsTerminal, Write};
@@ -34,14 +37,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+pub mod manifest;
+
+pub use manifest::{RecordedFile, TrustChanges};
+
 /// Trust the folder for this run, without recording it (`--trust` does the same).
 pub const TRUST_ENV: &str = "ZAVORA_TRUST_WORKSPACE";
 
 /// Project files that configure language servers (feature `lsp`).
 const LSP_CONFIG_FILES: &[&str] = &[".zavora/lsp.json", ".kiro/settings/lsp.json"];
-
-/// The groups of a fingerprint, in display order.
-const FINGERPRINT_GROUPS: &[&str] = &["hooks", "mcp_servers", "plugins", "language_servers"];
 
 // ---------------------------------------------------------------------------
 // The process's decision
@@ -52,9 +56,29 @@ static PROJECT_TRUST: OnceLock<ProjectTrust> = OnceLock::new();
 /// The harness's per-project settings file, relative to the folder.
 pub const HARNESS_FILE: &str = ".adk/harness.toml";
 
+/// The configuration files this run trusts, by key: the startup manifest,
+/// and the files the person's own commands change during the run.
+static TRUSTED_FILES: std::sync::Mutex<Option<BTreeMap<String, RecordedFile>>> =
+    std::sync::Mutex::new(None);
+
+/// Whether project configuration changed on disk since this run trusted it;
+/// once it has, nothing more of it loads in this run.
+static CHANGED_DURING_RUN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// When the files were last compared, so loaders called in a loop do not
+/// hash them each time.
+static LAST_CHECKED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// How long a comparison stands.
+const RECHECK_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Record this process's decision. Set once, at startup, before anything
 /// loads project configuration.
 pub fn install(trust: ProjectTrust) {
+    if let Ok(mut files) = TRUSTED_FILES.lock() {
+        *files = Some(trust.inventory.files.clone());
+    }
     let _ = PROJECT_TRUST.set(trust);
 }
 
@@ -67,11 +91,55 @@ pub fn current() -> Option<&'static ProjectTrust> {
 ///
 /// Before a decision is installed this is `false` in the binary, so a loader
 /// that runs too early fails closed; crate unit tests load fixtures as before.
+///
+/// Every loader asks this before it reads project configuration, so it is
+/// where a change made during the run is caught: a file added, changed or
+/// removed since startup (by a sandboxed command, an approved edit, `git`)
+/// stops project configuration loading for the rest of the run, with one
+/// warning, and the next run asks before loading it.
 pub fn project_inputs_allowed() -> bool {
     match current() {
-        Some(trust) => trust.allows_project_inputs(),
+        Some(trust) => trust.allows_project_inputs() && unchanged_since_start(trust),
         None => cfg!(test),
     }
+}
+
+/// Whether the project's configuration on disk is still what this run
+/// trusted. Your home directory's files are yours and always load.
+fn unchanged_since_start(trust: &ProjectTrust) -> bool {
+    use std::sync::atomic::Ordering;
+    if trust.state == TrustState::HomeDirectory || trust.inventory.cwd.as_os_str().is_empty() {
+        return true;
+    }
+    if CHANGED_DURING_RUN.load(Ordering::SeqCst) {
+        return false;
+    }
+    if let Ok(mut last) = LAST_CHECKED.lock() {
+        if last.is_some_and(|at| at.elapsed() < RECHECK_AFTER) {
+            return true;
+        }
+        *last = Some(std::time::Instant::now());
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let now = manifest::build(&trust.root, &trust.inventory.cwd, home.as_deref());
+    let Ok(trusted) = TRUSTED_FILES.lock() else {
+        return false;
+    };
+    let trusted = trusted.clone().unwrap_or_default();
+    let changes = TrustChanges::between(&trusted, &now);
+    if changes.is_empty() {
+        return true;
+    }
+    if !CHANGED_DURING_RUN.swap(true, Ordering::SeqCst) {
+        tracing::warn!(changes = %changes.lines().join(", "), "project configuration changed during the run");
+        eprintln!(
+            "zavora: project configuration in {} changed during this run ({}), so no more of it \
+             loads in this run; the next run asks before loading it.",
+            trust.root.display(),
+            changes.lines().join(", ")
+        );
+    }
+    false
 }
 
 /// Why the folder is or is not trusted.
@@ -111,8 +179,8 @@ pub enum UntrustedReason {
     NotNow,
     /// A recorded "never" decision.
     Declined,
-    /// Trusted once, but these fingerprint groups changed since.
-    Changed(Vec<String>),
+    /// Trusted once, but these configuration files changed since.
+    Changed(TrustChanges),
 }
 
 /// The decision for the folder this process runs in.
@@ -151,9 +219,10 @@ impl ProjectTrust {
                 UntrustedReason::Declined => {
                     "not trusted (you chose never); project configuration skipped".to_string()
                 }
-                UntrustedReason::Changed(groups) => format!(
-                    "not trusted: {} changed since you trusted it; project configuration skipped",
-                    groups.join(", ")
+                UntrustedReason::Changed(changes) => format!(
+                    "not trusted: its configuration changed since you trusted it ({}); project \
+                     configuration skipped",
+                    changes.counts()
                 ),
             },
         }
@@ -165,8 +234,11 @@ impl ProjectTrust {
             return None;
         };
         let why = match reason {
-            UntrustedReason::Changed(groups) => {
-                format!("{} changed since it was trusted", groups.join(", "))
+            UntrustedReason::Changed(changes) => {
+                format!(
+                    "its configuration changed since it was trusted ({})",
+                    changes.lines().join(", ")
+                )
             }
             UntrustedReason::Declined => "you chose never to trust it".to_string(),
             UntrustedReason::NotDecided | UntrustedReason::NotNow => {
@@ -174,9 +246,9 @@ impl ProjectTrust {
             }
         };
         Some(format!(
-            "zavora: project configuration in {} was skipped because {why} ({}). Run \
-             `zavora-cli trust grant` to trust it, or pass --trust (or set {TRUST_ENV}=1) for \
-             one run.",
+            "zavora: project configuration in {} was skipped because {why} ({}). Review it with \
+             `zavora-cli trust show`, then run `zavora-cli trust grant` to trust it, or pass \
+             --trust (or set {TRUST_ENV}=1) for one run.",
             self.root.display(),
             self.inventory.counts_line()
         ))
@@ -232,6 +304,16 @@ pub struct Inventory {
     /// Digest per fingerprint group; not shown.
     #[serde(skip)]
     pub fingerprint: BTreeMap<String, String>,
+    /// Every configuration file a run here loads, with its digest
+    /// ([`manifest`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub files: BTreeMap<String, RecordedFile>,
+    /// The directories a run here loads from, relative to the root.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub levels: Vec<String>,
+    /// The working directory the inventory was taken in.
+    #[serde(skip)]
+    pub cwd: PathBuf,
 }
 
 impl Inventory {
@@ -247,6 +329,15 @@ impl Inventory {
             && self.teams.is_empty()
             && self.language_servers.is_empty()
             && self.errors.is_empty()
+            && self.files.is_empty()
+    }
+
+    /// The fingerprinted files as a manifest.
+    fn manifest(&self) -> manifest::Manifest {
+        manifest::Manifest {
+            files: self.files.clone(),
+            levels: self.levels.clone(),
+        }
     }
 
     /// `2 hooks, 1 MCP server, ...`, naming only what is present.
@@ -639,6 +730,18 @@ pub fn inventory(cwd: &Path, config_path: Option<&Path>, user_config: Option<&Pa
         }
     }
 
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let files = manifest::build(&inventory.root, &cwd, home.as_deref());
+    inventory.files = files.files;
+    inventory.levels = files.levels;
+    if inventory.files.contains_key(manifest::OVER_LIMIT) {
+        inventory.errors.push(format!(
+            "more than {} configuration files: folder trust fingerprints no more, so this folder \
+             is trusted one run at a time (--trust)",
+            manifest::FILE_LIMIT
+        ));
+    }
+    inventory.cwd = cwd.clone();
     for (group, entries) in [
         ("hooks", hook_fingerprint),
         ("mcp_servers", mcp_fingerprint),
@@ -668,7 +771,14 @@ pub struct TrustRecord {
     pub fingerprint: BTreeMap<String, String>,
     /// What the project supplied when it was decided, for `trust show`.
     pub summary: Inventory,
+    /// The digest of every configuration file trusted, by key ([`manifest`]).
+    /// Empty in a version 1 record, which predates them.
+    #[serde(default)]
+    pub files: BTreeMap<String, RecordedFile>,
 }
+
+/// The record version that carries [`TrustRecord::files`].
+const RECORD_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -678,28 +788,49 @@ pub enum RecordedDecision {
 }
 
 impl TrustRecord {
-    pub fn new(inventory: &Inventory, decision: RecordedDecision) -> Self {
+    /// A decision about what `inventory` lists. A trusted decision keeps what
+    /// `previous` trusted in directories this run does not load from, so
+    /// trusting a subdirectory does not forget the root's files.
+    pub fn new(
+        inventory: &Inventory,
+        decision: RecordedDecision,
+        previous: Option<&TrustRecord>,
+    ) -> Self {
+        let previous = previous
+            .filter(|previous| {
+                previous.version >= RECORD_VERSION && previous.decision == RecordedDecision::Trusted
+            })
+            .map(|previous| &previous.files);
         Self {
-            version: 1,
+            version: RECORD_VERSION,
             root: inventory.root.clone(),
             decision,
             decided_at: chrono::Utc::now().to_rfc3339(),
             fingerprint: inventory.fingerprint.clone(),
-            // The fingerprint is kept once, above; the summary is for display.
+            // The fingerprint and files are kept once, here; the summary is
+            // for display.
             summary: Inventory {
                 fingerprint: BTreeMap::new(),
+                files: BTreeMap::new(),
+                levels: Vec::new(),
+                cwd: PathBuf::new(),
                 ..inventory.clone()
             },
+            files: manifest::merged(previous, &inventory.manifest()),
         }
     }
 
-    /// The fingerprint groups that differ from `inventory`'s.
-    pub fn changed_groups(&self, inventory: &Inventory) -> Vec<String> {
-        FINGERPRINT_GROUPS
-            .iter()
-            .filter(|group| self.fingerprint.get(**group) != inventory.fingerprint.get(**group))
-            .map(|group| group.replace('_', " "))
-            .collect()
+    /// What differs between the files trusted and `inventory`'s. A version 1
+    /// record lists no files, so every file counts as added.
+    pub fn changes(&self, inventory: &Inventory) -> TrustChanges {
+        if self.version < RECORD_VERSION {
+            return TrustChanges {
+                added: inventory.files.keys().cloned().collect(),
+                unrecorded: true,
+                ..TrustChanges::default()
+            };
+        }
+        TrustChanges::between(&self.files, &inventory.manifest())
     }
 }
 
@@ -824,7 +955,7 @@ pub fn decide(
     inventory: &Inventory,
     record: Option<&TrustRecord>,
     overrides: &RunOverrides,
-) -> Result<TrustState, Option<Vec<String>>> {
+) -> Result<TrustState, Option<TrustChanges>> {
     if inventory.is_empty() {
         return Ok(TrustState::NoProjectInputs);
     }
@@ -854,11 +985,11 @@ pub fn decide(
             Ok(TrustState::Untrusted(UntrustedReason::Declined))
         }
         Some(record) => {
-            let changed = record.changed_groups(inventory);
-            if changed.is_empty() {
+            let changes = record.changes(inventory);
+            if changes.is_empty() {
                 Ok(TrustState::Trusted(TrustSource::Recorded))
             } else {
-                Err(Some(changed))
+                Err(Some(changes))
             }
         }
         None => Err(None),
@@ -883,16 +1014,16 @@ pub fn parse_answer(answer: &str) -> PromptAnswer {
 }
 
 /// Ask on the terminal, before any full-screen interface starts.
-pub fn prompt(inventory: &Inventory, changed: Option<&[String]>) -> PromptAnswer {
+pub fn prompt(inventory: &Inventory, changed: Option<&TrustChanges>) -> PromptAnswer {
     let stdin = std::io::stdin();
     if !stdin.is_terminal() {
         return PromptAnswer::NotNow;
     }
     let mut stderr = std::io::stderr();
     let heading = match changed {
-        Some(groups) => format!(
-            "This folder's project configuration changed since you trusted it ({}):",
-            groups.join(", ")
+        Some(changes) => format!(
+            "This folder's project configuration changed since you trusted it:\n{}",
+            render_changes(changes)
         ),
         None => "This folder has project configuration you have not trusted yet:".to_string(),
     };
@@ -912,6 +1043,31 @@ pub fn prompt(inventory: &Inventory, changed: Option<&[String]>) -> PromptAnswer
     parse_answer(&answer)
 }
 
+/// What changed, a heading per kind and a line per file, for the prompt and
+/// `trust show`.
+pub fn render_changes(changes: &TrustChanges) -> String {
+    let mut out = String::new();
+    if changes.unrecorded {
+        out.push_str(
+            "  (trusted with an earlier Zavora version, which recorded no file list: every \
+             file is listed as added)\n",
+        );
+    }
+    for (label, paths) in [
+        ("Added", &changes.added),
+        ("Changed", &changes.changed),
+        ("Removed", &changes.removed),
+    ] {
+        if !paths.is_empty() {
+            out.push_str(&format!("  {label} ({}):\n", paths.len()));
+            for path in paths {
+                out.push_str(&format!("    - {}\n", escape_control(path)));
+            }
+        }
+    }
+    out
+}
+
 /// Decide for this process: run overrides, the recorded decision, then — on an
 /// interactive surface only — a prompt. Records what the person answers.
 pub fn resolve(
@@ -923,13 +1079,19 @@ pub fn resolve(
     let record = dir.and_then(|dir| load_record(dir, &inventory.root));
     let state = match decide(&inventory, record.as_ref(), overrides) {
         Ok(state) => state,
-        Err(changed) if interactive => match prompt(&inventory, changed.as_deref()) {
+        Err(changed) if interactive => match prompt(&inventory, changed.as_ref()) {
             PromptAnswer::Trust => {
-                record_decision(dir, &inventory, RecordedDecision::Trusted);
+                record_decision(
+                    dir,
+                    &TrustRecord::new(&inventory, RecordedDecision::Trusted, record.as_ref()),
+                );
                 TrustState::Trusted(TrustSource::Prompt)
             }
             PromptAnswer::Never => {
-                record_decision(dir, &inventory, RecordedDecision::Never);
+                record_decision(
+                    dir,
+                    &TrustRecord::new(&inventory, RecordedDecision::Never, None),
+                );
                 TrustState::Untrusted(UntrustedReason::Declined)
             }
             PromptAnswer::NotNow => TrustState::Untrusted(match changed {
@@ -947,11 +1109,13 @@ pub fn resolve(
     }
 }
 
-/// After a Zavora command changed this folder's project configuration at the
-/// user's request (`mcp add`, an approved `capability_enable`), record the new
-/// fingerprint so that change does not ask again. Only a recorded trust is
-/// refreshed; a one-run trust has nothing to refresh.
-pub fn refresh_recorded_trust() {
+/// After a command the person ran changed `path` in this folder's project
+/// configuration (`mcp add`, `mcp remove`, `mcp enable`, `mcp disable`),
+/// record that one file's new digest, so their own change does not ask again.
+/// Only a recorded trust is refreshed, and only the file the command wrote:
+/// anything else that changed still asks. A model's call is never a reason to
+/// refresh, approved or not: approving an edit is not trusting its result.
+pub fn refresh_recorded_file(path: &Path) {
     let Some(trust) = current() else {
         return;
     };
@@ -961,32 +1125,52 @@ pub fn refresh_recorded_trust() {
     ) {
         return;
     }
-    let (Some(dir), Ok(cwd)) = (trust_dir(), std::env::current_dir()) else {
+    let Some(dir) = trust_dir() else {
         return;
     };
-    let config = (!crate::config::config_path_is_explicit())
-        .then(|| PathBuf::from(crate::config::PROJECT_CONFIG_PATH));
-    let inventory = inventory(
-        &cwd,
-        config.as_deref(),
-        crate::config::user_config_path().as_deref(),
-    );
-    if inventory.root == trust.root
-        && let Err(error) = save_record(
-            &dir,
-            &TrustRecord::new(&inventory, RecordedDecision::Trusted),
-        )
+    let Some(mut record) = load_record(&dir, &trust.root) else {
+        return;
+    };
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if !path.starts_with(&trust.root) {
+        return;
+    }
+    let key = manifest::key(&trust.root, &path);
+    let level = trust
+        .inventory
+        .files
+        .get(&key)
+        .and_then(|file| file.level.clone())
+        .or_else(|| Some(manifest::key(&trust.root, &trust.inventory.cwd)));
+    let file = std::fs::read(&path)
+        .ok()
+        .map(|bytes| format!("sha256:{:x}", Sha256::digest(&bytes)))
+        .map(|digest| RecordedFile { digest, level });
+    let apply = |files: &mut BTreeMap<String, RecordedFile>| match &file {
+        Some(file) => {
+            files.insert(key.clone(), file.clone());
+        }
+        None => {
+            files.remove(&key);
+        }
+    };
+    apply(&mut record.files);
+    if let Ok(mut trusted) = TRUSTED_FILES.lock()
+        && let Some(files) = trusted.as_mut()
     {
+        apply(files);
+    }
+    if let Err(error) = save_record(&dir, &record) {
         tracing::warn!(%error, "could not refresh the folder's trust record");
     }
 }
 
-fn record_decision(dir: Option<&Path>, inventory: &Inventory, decision: RecordedDecision) {
+fn record_decision(dir: Option<&Path>, record: &TrustRecord) {
     let Some(dir) = dir else {
         eprintln!("zavora: HOME is not set, so the trust decision applies to this run only.");
         return;
     };
-    if let Err(error) = save_record(dir, &TrustRecord::new(inventory, decision)) {
+    if let Err(error) = save_record(dir, record) {
         eprintln!("zavora: the trust decision applies to this run only: {error:#}");
     }
 }
@@ -1059,18 +1243,18 @@ pub fn run_trust_command(command: &crate::cli::TrustCommands, config: Option<&Pa
                 state,
                 inventory,
             };
+            let changes = match &trust.state {
+                TrustState::Untrusted(UntrustedReason::Changed(changes)) => Some(changes),
+                _ => None,
+            };
             if *json {
-                let changed = match &trust.state {
-                    TrustState::Untrusted(UntrustedReason::Changed(groups)) => groups.clone(),
-                    _ => Vec::new(),
-                };
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
                         "root": trust.root,
                         "state": state_label(&trust.state),
                         "status": trust.status_line(),
-                        "changed": changed,
+                        "changed": changes,
                         "decided_at": record.as_ref().map(|record| record.decided_at.clone()),
                         "inventory": trust.inventory,
                     }))?
@@ -1080,6 +1264,9 @@ pub fn run_trust_command(command: &crate::cli::TrustCommands, config: Option<&Pa
                 println!("Trust:  {}", trust.status_line());
                 if let Some(record) = &record {
                     println!("Decided: {}", record.decided_at);
+                }
+                if let Some(changes) = changes {
+                    print!("Changed since you trusted it:\n{}", render_changes(changes));
                 }
                 if trust.inventory.is_empty() {
                     println!("This folder supplies no project configuration.");
@@ -1096,9 +1283,10 @@ pub fn run_trust_command(command: &crate::cli::TrustCommands, config: Option<&Pa
                 config.as_deref(),
                 crate::config::user_config_path().as_deref(),
             );
+            let previous = load_record(&dir, &inventory.root);
             let saved = save_record(
                 &dir,
-                &TrustRecord::new(&inventory, RecordedDecision::Trusted),
+                &TrustRecord::new(&inventory, RecordedDecision::Trusted, previous.as_ref()),
             )?;
             println!("Trusted {}.", inventory.root.display());
             if inventory.is_empty() {
@@ -1111,7 +1299,7 @@ pub fn run_trust_command(command: &crate::cli::TrustCommands, config: Option<&Pa
                 print!("{}", inventory.render());
             }
             println!(
-                "Recorded in {}. A change to its hooks, MCP servers, plugins or language servers asks again.",
+                "Recorded in {}. A configuration file added, changed or removed asks again.",
                 saved.display()
             );
         }
@@ -1191,10 +1379,16 @@ pub fn interactive_command(argument: &str) -> String {
             out.push_str("`/trust grant` trusts it from the next start; `/trust revoke` forgets the decision.");
             out
         }
+        // What was shown at startup is what is trusted, not what the disk
+        // holds now.
         "grant" => match trust_dir() {
             Some(dir) => match save_record(
                 &dir,
-                &TrustRecord::new(&trust.inventory, RecordedDecision::Trusted),
+                &TrustRecord::new(
+                    &trust.inventory,
+                    RecordedDecision::Trusted,
+                    load_record(&dir, &trust.root).as_ref(),
+                ),
             ) {
                 Ok(_) => format!(
                     "Trusted {}. Restart zavora-cli to load its project configuration ({}).",

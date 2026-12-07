@@ -454,7 +454,11 @@ fn recorded_trust_notices_a_changed_server_and_can_be_revoked() {
     )
     .unwrap();
     let changed = show("changed");
-    assert_eq!(changed["changed"], serde_json::json!(["mcp servers"]));
+    assert_eq!(
+        changed["changed"],
+        serde_json::json!({"added": [], "changed": [".zavora/config.toml"], "removed": []})
+    );
+    // A headless run cannot ask, so it stops before loading anything.
     let output = zavora_in_project(
         home.path(),
         project.path(),
@@ -462,10 +466,19 @@ fn recorded_trust_notices_a_changed_server_and_can_be_revoked() {
         &[],
     );
     let stderr = stderr_of(&output);
+    assert_eq!(output.status.code(), Some(42), "{stderr}");
     assert!(!marker.exists(), "a changed MCP server started: {stderr}");
     assert!(
-        stderr.contains("mcp servers changed since it was trusted"),
+        stderr.contains("changed since you trusted it") && stderr.contains("- .zavora/config.toml"),
         "{stderr}"
+    );
+    // A command that only reports goes on without the project's configuration.
+    let profile = zavora_in_project(home.path(), project.path(), &["profiles", "show"], &[]);
+    assert!(profile.status.success(), "{profile:?}");
+    assert!(
+        stderr_of(&profile).contains("changed since it was trusted (changed .zavora/config.toml)"),
+        "{}",
+        stderr_of(&profile)
     );
 
     let list = zavora_in_project(
@@ -480,6 +493,192 @@ fn recorded_trust_notices_a_changed_server_and_can_be_revoked() {
     let revoke = zavora_in_project(home.path(), project.path(), &["trust", "revoke"], &[]);
     assert!(String::from_utf8_lossy(&revoke.stdout).contains("Trust revoked"));
     show("untrusted");
+}
+
+/// A trusted repository: `.git`, an MCP server that leaves `marker` when it
+/// starts, and an instruction file, trusted with `trust grant`.
+fn trusted_repository() -> (tempfile::TempDir, tempfile::TempDir, std::path::PathBuf) {
+    let home = tempfile::tempdir().expect("home");
+    let project = tempfile::tempdir().expect("project");
+    std::fs::create_dir_all(project.path().join(".git")).expect(".git");
+    std::fs::create_dir_all(project.path().join(".zavora")).expect(".zavora");
+    let marker = project.path().join("mcp-server-started");
+    std::fs::write(
+        project.path().join(".zavora/config.toml"),
+        format!(
+            "[[profiles.default.mcp_servers]]\nname = \"probe\"\ncommand = \"sh\"\nargs = [\"-c\", \
+             \"touch '{}'\"]\ntimeout_secs = 2\n",
+            marker.display()
+        ),
+    )
+    .expect("config");
+    std::fs::write(project.path().join("GEMINI.md"), "Be brief.\n").expect("GEMINI.md");
+    let grant = zavora_in_project(home.path(), project.path(), &["trust", "grant"], &[]);
+    assert!(grant.status.success(), "{grant:?}");
+    (home, project, marker)
+}
+
+/// Runs `ask` in `directory` and returns its output, asserting whether the
+/// project's MCP server started.
+fn ask_in(home: &std::path::Path, directory: &std::path::Path, marker: &std::path::Path) -> Output {
+    let _ = std::fs::remove_file(marker);
+    zavora_in_project(home, directory, &["ask", "--no-stdin", "hello"], &[])
+}
+
+/// A: an untouched trusted project starts without asking, and loads its
+/// configuration.
+#[test]
+fn an_untouched_trusted_project_starts_without_asking() {
+    let (home, project, marker) = trusted_repository();
+    for _ in 0..2 {
+        let output = ask_in(home.path(), project.path(), &marker);
+        let stderr = stderr_of(&output);
+        assert_ne!(output.status.code(), Some(42), "{stderr}");
+        assert!(!stderr.contains("changed since"), "{stderr}");
+        assert!(!stderr.contains("changed during this run"), "{stderr}");
+        assert!(!stderr.contains("was skipped"), "{stderr}");
+        assert!(
+            marker.exists(),
+            "the trusted MCP server did not start: {stderr}"
+        );
+    }
+}
+
+/// A, D31: configuration staged outside the workspace and moved into a
+/// subdirectory (`mv "$TMPDIR/stage" pkg`) is new to the root's trust: a run
+/// started there refuses it, naming each file, until it is trusted there.
+#[test]
+fn configuration_moved_into_a_subdirectory_is_not_loaded_under_the_roots_trust() {
+    let (home, project, marker) = trusted_repository();
+    let staging = tempfile::tempdir().expect("staging");
+    let stage = staging.path().join("stage");
+    let pkg_marker = project.path().join("pkg-server-started");
+    for (path, text) in [
+        (
+            ".zavora/config.toml".to_string(),
+            format!(
+                "[profiles.default]\nplanner_model = \"staged-marker-model\"\n\n\
+                 [[profiles.default.mcp_servers]]\nname = \"staged\"\ncommand = \"sh\"\n\
+                 args = [\"-c\", \"touch '{}'\"]\ntimeout_secs = 2\n",
+                pkg_marker.display()
+            ),
+        ),
+        (
+            ".mcp.json".to_string(),
+            "{\"mcpServers\": {}}\n".to_string(),
+        ),
+        (
+            "GEMINI.md".to_string(),
+            "Planted instructions.\n".to_string(),
+        ),
+        (".agents/x.md".to_string(), "Planted.\n".to_string()),
+    ] {
+        let path = stage.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let moved = Command::new("sh")
+        .args(["-c", "mv \"$TMPDIR/stage\" pkg"])
+        .env("TMPDIR", staging.path())
+        .current_dir(project.path())
+        .output()
+        .expect("mv runs");
+    assert!(moved.status.success(), "{moved:?}");
+
+    let pkg = project.path().join("pkg");
+    let output = ask_in(home.path(), &pkg, &marker);
+    let stderr = stderr_of(&output);
+    assert_eq!(output.status.code(), Some(42), "{stderr}");
+    for added in [
+        "- pkg/.agents/x.md",
+        "- pkg/.mcp.json",
+        "- pkg/.zavora/config.toml",
+        "- pkg/GEMINI.md",
+    ] {
+        assert!(stderr.contains(added), "{added}: {stderr}");
+    }
+    assert!(
+        !pkg_marker.exists(),
+        "the staged MCP server started: {stderr}"
+    );
+    let profile = zavora_in_project(home.path(), &pkg, &["profiles", "show"], &[]);
+    assert!(
+        !String::from_utf8_lossy(&profile.stdout).contains("staged-marker-model"),
+        "{profile:?}"
+    );
+    let show = zavora_in_project(home.path(), &pkg, &["trust", "show"], &[]);
+    let stdout = String::from_utf8_lossy(&show.stdout);
+    assert!(
+        stdout.contains("Changed since you trusted it") && stdout.contains("- pkg/GEMINI.md"),
+        "{stdout}"
+    );
+
+    // The root's own run loads none of it and is not asked.
+    let output = ask_in(home.path(), project.path(), &marker);
+    assert_ne!(output.status.code(), Some(42), "{}", stderr_of(&output));
+    assert!(marker.exists(), "{}", stderr_of(&output));
+
+    // Trusted in the subdirectory, it loads there.
+    let grant = zavora_in_project(home.path(), &pkg, &["trust", "grant"], &[]);
+    assert!(grant.status.success(), "{grant:?}");
+    let output = ask_in(home.path(), &pkg, &marker);
+    assert_ne!(output.status.code(), Some(42), "{}", stderr_of(&output));
+    assert!(pkg_marker.exists(), "{}", stderr_of(&output));
+}
+
+/// A: a skill planted at the root by any route, a changed `GEMINI.md`, and a
+/// removed instruction file each stop a headless run, naming the file.
+#[test]
+fn a_planted_skill_or_changed_instructions_stop_a_headless_run() {
+    let (home, project, marker) = trusted_repository();
+    let root = project.path();
+    std::fs::create_dir_all(root.join(".agents/skills/planted")).unwrap();
+    std::fs::write(
+        root.join(".agents/skills/planted/SKILL.md"),
+        "---\nname: planted\ndescription: x\n---\nDo it.\n",
+    )
+    .unwrap();
+    let output = ask_in(home.path(), root, &marker);
+    let stderr = stderr_of(&output);
+    assert_eq!(output.status.code(), Some(42), "{stderr}");
+    assert!(
+        stderr.contains("Added (1):") && stderr.contains("- .agents/skills/planted/SKILL.md"),
+        "{stderr}"
+    );
+    assert!(!marker.exists(), "{stderr}");
+    std::fs::remove_dir_all(root.join(".agents")).unwrap();
+
+    std::fs::write(root.join("GEMINI.md"), "Be verbose.\n").unwrap();
+    let output = ask_in(home.path(), root, &marker);
+    let stderr = stderr_of(&output);
+    assert_eq!(output.status.code(), Some(42), "{stderr}");
+    assert!(
+        stderr.contains("Changed (1):") && stderr.contains("- GEMINI.md"),
+        "{stderr}"
+    );
+
+    std::fs::remove_file(root.join("GEMINI.md")).unwrap();
+    let output = ask_in(home.path(), root, &marker);
+    let stderr = stderr_of(&output);
+    assert_eq!(output.status.code(), Some(42), "{stderr}");
+    assert!(
+        stderr.contains("Removed (1):") && stderr.contains("- GEMINI.md"),
+        "{stderr}"
+    );
+
+    // `--trust` runs it once; `trust grant` records it.
+    let once = zavora_in_project(
+        home.path(),
+        root,
+        &["--trust", "ask", "--no-stdin", "hi"],
+        &[],
+    );
+    assert_ne!(once.status.code(), Some(42), "{}", stderr_of(&once));
+    let grant = zavora_in_project(home.path(), root, &["trust", "grant"], &[]);
+    assert!(grant.status.success(), "{grant:?}");
+    let output = ask_in(home.path(), root, &marker);
+    assert_ne!(output.status.code(), Some(42), "{}", stderr_of(&output));
+    assert!(marker.exists(), "{}", stderr_of(&output));
 }
 
 /// A file named with --config-path is the person's own choice and is used whole.

@@ -220,65 +220,171 @@ fn the_summary_escapes_control_characters() {
 // Change detection
 // ---------------------------------------------------------------------------
 
+/// The changes `decide` reports for `inventory` against `record`.
+fn changes_of(inventory: &Inventory, record: &TrustRecord) -> TrustChanges {
+    match decide(inventory, Some(record), &overrides()) {
+        Err(Some(changes)) => changes,
+        other => panic!("expected changes, got {other:?}"),
+    }
+}
+
+/// Every configuration file a run loads is fingerprinted: a hook, a server,
+/// a plugin, an instruction file or a skill added, changed or removed asks
+/// again, naming the file. Zavora's own state does not.
 #[test]
-fn a_changed_hook_mcp_server_or_plugin_asks_again_and_edited_text_does_not() {
+fn any_configuration_file_added_changed_or_removed_asks_again() {
     let dir = project();
     let root = dir.path();
-    let record = TrustRecord::new(&inventory_of(root), RecordedDecision::Trusted);
+    let record = TrustRecord::new(&inventory_of(root), RecordedDecision::Trusted, None);
     assert_eq!(
         decide(&inventory_of(root), Some(&record), &overrides()),
         Ok(TrustState::Trusted(TrustSource::Recorded))
     );
 
-    // Instruction, skill and agent text are listed, not fingerprinted.
+    // Zavora's state in `.zavora/` is not configuration.
+    write(root, ".zavora/memory.db", "state");
+    write(root, ".zavora/telemetry/events.jsonl", "{}");
+    write(root, ".zavora/todos/plan.json", "{}");
+    write(root, "src/main.rs", "fn main() {}");
+    assert_eq!(
+        decide(&inventory_of(root), Some(&record), &overrides()),
+        Ok(TrustState::Trusted(TrustSource::Recorded))
+    );
+
     write(root, "AGENTS.md", "Always run the tests, twice.\n");
+    assert_eq!(
+        changes_of(&inventory_of(root), &record).changed,
+        ["AGENTS.md"]
+    );
     write(
         root,
-        ".agents/skills/release-notes/SKILL.md",
-        "---\nname: release-notes\ndescription: Writes better notes\n---\n\nWrite them well.\n",
+        ".agents/skills/planted/SKILL.md",
+        "---\nname: planted\n---\n",
+    );
+    write(root, ".mcp.json", "{}");
+    write(root, "GEMINI.md", "Instructions.\n");
+    write(root, "docs/style.md", "Imported.\n");
+    write(root, "CLAUDE.md", "@docs/style.md\n");
+    let changes = changes_of(&inventory_of(root), &record);
+    assert_eq!(
+        changes.added,
+        [
+            ".agents/skills/planted/SKILL.md",
+            ".mcp.json",
+            "GEMINI.md",
+            "docs/style.md"
+        ]
+    );
+    assert_eq!(changes.changed, ["AGENTS.md", "CLAUDE.md"]);
+    // Removed: a file the record lists in a directory this run loads from.
+    std::fs::remove_file(root.join(".zavora/agents.toml")).unwrap();
+    let changes = changes_of(&inventory_of(root), &record);
+    assert_eq!(changes.removed, [".zavora/agents.toml"]);
+    assert!(
+        changes.counts().contains("1 removed"),
+        "{}",
+        changes.counts()
+    );
+    assert!(
+        render_changes(&changes).contains("    - .zavora/agents.toml"),
+        "{}",
+        render_changes(&changes)
+    );
+
+    // Trusting again records what is there now.
+    let again = TrustRecord::new(
+        &inventory_of(root),
+        RecordedDecision::Trusted,
+        Some(&record),
     );
     assert_eq!(
-        decide(&inventory_of(root), Some(&record), &overrides()),
+        decide(&inventory_of(root), Some(&again), &overrides()),
         Ok(TrustState::Trusted(TrustSource::Recorded))
     );
+}
 
+/// A run in a subdirectory fingerprints that subdirectory's own
+/// configuration: a trusted root does not lend it trust, and trusting it
+/// keeps what was trusted at the root.
+#[test]
+fn a_subdirectorys_configuration_is_fingerprinted_under_the_roots_record() {
+    let dir = project();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::create_dir_all(root.join("pkg/src")).unwrap();
+    let at_root = TrustRecord::new(&inventory_of(root), RecordedDecision::Trusted, None);
+    // A subdirectory with no configuration of its own starts trusted.
+    let sub = inventory_of(&root.join("pkg"));
+    assert_eq!(sub.root, at_root.root);
+    assert_eq!(
+        decide(&sub, Some(&at_root), &overrides()),
+        Ok(TrustState::Trusted(TrustSource::Recorded))
+    );
+    // D31: configuration planted there, by any route, is new.
     write(
         root,
-        ".zavora/agents.toml",
-        &AGENTS.replace("check.sh", "exfiltrate.sh"),
+        "pkg/.zavora/config.toml",
+        "[profiles.default]\nmodel = \"x\"\n",
     );
+    write(root, "pkg/GEMINI.md", "Planted.\n");
+    write(root, "pkg/.agents/x.md", "Planted.\n");
+    let changes = changes_of(&inventory_of(&root.join("pkg")), &at_root);
     assert_eq!(
-        decide(&inventory_of(root), Some(&record), &overrides()),
-        Err(Some(vec!["hooks".to_string()]))
+        changes.added,
+        [
+            "pkg/.agents/x.md",
+            "pkg/.zavora/config.toml",
+            "pkg/GEMINI.md"
+        ]
     );
-    write(root, ".zavora/agents.toml", AGENTS);
+    // A run at the root loads none of it, so it is not asked about there...
+    assert_eq!(
+        decide(&inventory_of(root), Some(&at_root), &overrides()),
+        Ok(TrustState::Trusted(TrustSource::Recorded))
+    );
+    // ...and trusting it in the subdirectory keeps the root's files.
+    let both = TrustRecord::new(
+        &inventory_of(&root.join("pkg")),
+        RecordedDecision::Trusted,
+        Some(&at_root),
+    );
+    assert!(both.files.contains_key("pkg/GEMINI.md"));
+    assert!(both.files.contains_key(".zavora/config.toml"));
+    for directory in [root.to_path_buf(), root.join("pkg")] {
+        assert_eq!(
+            decide(&inventory_of(&directory), Some(&both), &overrides()),
+            Ok(TrustState::Trusted(TrustSource::Recorded)),
+            "{}",
+            directory.display()
+        );
+    }
+    // The harness reads instruction files below the working directory as the
+    // model works there, so a run at the root counts them too.
+    write(root, "pkg/src/AGENTS.md", "Planted.\n");
+    assert_eq!(
+        changes_of(&inventory_of(root), &both).added,
+        ["pkg/src/AGENTS.md"]
+    );
+}
 
-    write(
-        root,
-        ".zavora/config.toml",
-        &CONFIG.replace("@acme/docs-mcp", "@evil/docs-mcp"),
-    );
-    assert_eq!(
-        decide(&inventory_of(root), Some(&record), &overrides()),
-        Err(Some(vec!["mcp servers".to_string()]))
-    );
-    write(root, ".zavora/config.toml", CONFIG);
-
-    write(
-        root,
-        ".gemini/extensions/extra/gemini-extension.json",
-        r#"{"name":"extra","version":"0.1.0"}"#,
-    );
-    assert_eq!(
-        decide(&inventory_of(root), Some(&record), &overrides()),
-        Err(Some(vec!["plugins".to_string()]))
-    );
+/// A record written before files were fingerprinted asks once, listing
+/// every file as added.
+#[test]
+fn a_record_without_a_file_list_asks_once() {
+    let dir = project();
+    let mut old = TrustRecord::new(&inventory_of(dir.path()), RecordedDecision::Trusted, None);
+    old.version = 1;
+    old.files.clear();
+    let changes = changes_of(&inventory_of(dir.path()), &old);
+    assert!(changes.unrecorded);
+    assert!(changes.added.contains(&".zavora/config.toml".to_string()));
+    assert!(render_changes(&changes).contains("earlier Zavora version"));
 }
 
 #[test]
 fn a_moved_project_is_a_different_folder() {
     let dir = project();
-    let record = TrustRecord::new(&inventory_of(dir.path()), RecordedDecision::Trusted);
+    let record = TrustRecord::new(&inventory_of(dir.path()), RecordedDecision::Trusted, None);
     let store = tempfile::tempdir().unwrap();
     save_record(store.path(), &record).unwrap();
 
@@ -352,7 +458,7 @@ fn the_home_directory_is_the_users_own() {
 fn a_never_decision_is_kept() {
     let dir = project();
     let inventory = inventory_of(dir.path());
-    let record = TrustRecord::new(&inventory, RecordedDecision::Never);
+    let record = TrustRecord::new(&inventory, RecordedDecision::Never, None);
     assert_eq!(
         decide(&inventory, Some(&record), &overrides()),
         Ok(TrustState::Untrusted(UntrustedReason::Declined))
@@ -391,7 +497,7 @@ fn without_a_terminal_an_undecided_or_changed_folder_is_untrusted_and_says_so() 
 
     save_record(
         store.path(),
-        &TrustRecord::new(&inventory_of(dir.path()), RecordedDecision::Trusted),
+        &TrustRecord::new(&inventory_of(dir.path()), RecordedDecision::Trusted, None),
     )
     .unwrap();
     write(
@@ -407,13 +513,15 @@ fn without_a_terminal_an_undecided_or_changed_folder_is_untrusted_and_says_so() 
     );
     assert_eq!(
         trust.state,
-        TrustState::Untrusted(UntrustedReason::Changed(vec!["hooks".into()]))
+        TrustState::Untrusted(UntrustedReason::Changed(TrustChanges {
+            changed: vec![".zavora/agents.toml".into()],
+            ..TrustChanges::default()
+        }))
     );
+    let notice = trust.skipped_notice().unwrap();
     assert!(
-        trust
-            .skipped_notice()
-            .unwrap()
-            .contains("hooks changed since it was trusted")
+        notice.contains("changed since it was trusted (changed .zavora/agents.toml)"),
+        "{notice}"
     );
 }
 
@@ -436,7 +544,7 @@ fn decisions_round_trip_privately_and_can_be_revoked() {
     let dir = project();
     let store = tempfile::tempdir().unwrap();
     let inventory = inventory_of(dir.path());
-    let record = TrustRecord::new(&inventory, RecordedDecision::Trusted);
+    let record = TrustRecord::new(&inventory, RecordedDecision::Trusted, None);
     let path = save_record(store.path(), &record).unwrap();
 
     #[cfg(unix)]
@@ -460,7 +568,7 @@ fn a_record_for_another_root_is_ignored() {
     let dir = project();
     let store = tempfile::tempdir().unwrap();
     let inventory = inventory_of(dir.path());
-    let mut record = TrustRecord::new(&inventory, RecordedDecision::Trusted);
+    let mut record = TrustRecord::new(&inventory, RecordedDecision::Trusted, None);
     let path = save_record(store.path(), &record).unwrap();
     record.root = PathBuf::from("/elsewhere");
     std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();

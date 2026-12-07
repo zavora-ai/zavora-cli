@@ -25,8 +25,10 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
   a partial restricted token on Windows. Where no sandbox works the assistant
   has no shell until one is installed, or `--no-sandbox` runs commands on the
   host, each asking.
-- A cloned repository's configuration, hooks, agents, plugins, skills and MCP
-  servers load only after you trust the folder.
+- A cloned repository's configuration, hooks, agents, plugins, skills,
+  instructions and MCP servers load only after you trust the folder, and a
+  configuration file added, changed or removed since asks again, in the
+  working directory, the project root and every directory between them.
 - Deny rules win over every approval; ask rules win over standing approvals;
   an approval binds to the exact call.
 - Runs with nobody to ask hold a call that needs a person: `ask` exits with
@@ -313,6 +315,24 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
   root's `.zavora/` and the harness's names read-only, and on macOS a command
   that writes one is stopped (`Killed: 9`, exit 137) instead of reporting
   success with files missing.
+- Folder trust fingerprints every configuration file a run loads, not only
+  hooks, MCP servers, plugins and language servers: instruction files and the
+  files they import, skills, agents, teams, plugins and `.zavora/*.toml`, in
+  the working directory, the project root and every directory between them.
+  A file added, changed or removed since — by `git`, a sandboxed command, an
+  edit you approved — is not loaded silently (D31): the interactive prompt
+  lists each file under Added, Changed and Removed; a headless run that would
+  use the model exits with code 42, naming them; commands that only report go
+  on without the project's configuration. A run in a subdirectory of a trusted
+  project fingerprints the subdirectory's own configuration under the same
+  record. During a run, a change stops further project configuration loading.
+  An approved `capability_enable` no longer refreshes the record; `mcp add`,
+  `remove`, `enable` and `disable` refresh only the file they wrote. Records
+  from before 2.2 list no files, so each trusted folder asks once.
+- `todo_list` ids are plain names (`[A-Za-z0-9_-]`, 1 to 64 characters), and
+  a todo store or todo that is a link is not followed: an id such as
+  `../../.mcp` or an absolute path wrote, read or deleted `.json` files
+  anywhere (D30).
 - A trusted project's `[sandbox] extra_read` may name only paths inside the
   project; a path outside it (`~/`, absolute, `..`, or a link that leads out)
   is ignored and named, so a cloned repository cannot grant reads of your
