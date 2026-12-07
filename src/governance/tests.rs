@@ -1021,6 +1021,59 @@ fn a_path_allow_pattern_answers_only_the_normalised_path() {
     ));
 }
 
+/// A pattern names a path as written: a link of that name, or in a directory
+/// it names, that leads to another file is not answered (D34), the link made
+/// before or after the pattern; a link that stays where the pattern names is.
+#[cfg(unix)]
+#[test]
+fn a_path_allow_pattern_answers_the_file_a_link_reaches_only_when_it_names_it() {
+    use super::rules::allow_matches;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for sub in ["src", "x/sub", "y"] {
+        std::fs::create_dir_all(root.join(sub)).unwrap();
+    }
+    std::fs::write(root.join("src/a.rs"), "").unwrap();
+    std::fs::write(root.join(".env"), "").unwrap();
+    let patterns = [
+        ToolPattern("write_file:notes.md".into()),
+        ToolPattern("write_file:secrets.txt".into()),
+        ToolPattern("write_file:x/*".into()),
+        ToolPattern("write_file:linked/*".into()),
+    ];
+    let answers = |path: &str| {
+        allow_matches(
+            &patterns,
+            "write_file",
+            &json!({ "path": path }),
+            Some(&root),
+        )
+    };
+    // Before the links exist, each path is the file the pattern names.
+    for path in ["notes.md", "secrets.txt", "x/ylink/n.txt", "linked/a.txt"] {
+        assert!(answers(path), "{path}");
+    }
+    let link = |target: &str, at: &str| std::os::unix::fs::symlink(target, root.join(at)).unwrap();
+    link("src/a.rs", "notes.md");
+    link(".env", "secrets.txt");
+    link("../y", "x/ylink");
+    link("sub", "x/inside");
+    link("y", "linked");
+    for path in [
+        "notes.md",
+        "./notes.md",
+        "secrets.txt",
+        "x/ylink/n.txt",
+        "x/ylink",
+        "linked/a.txt",
+    ] {
+        assert!(!answers(path), "{path}");
+    }
+    // A link inside the named directory that stays inside it is answered.
+    assert!(answers("x/inside/a.txt"));
+    assert!(answers("x/plain.txt"));
+}
+
 #[cfg(unix)]
 #[test]
 fn a_path_allow_pattern_does_not_follow_a_link_out_of_its_directory() {

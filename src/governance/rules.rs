@@ -417,7 +417,7 @@ pub fn path_candidates(root: &Path, path: &str) -> Vec<String> {
 /// | Tool | The content pattern answers the call when |
 /// |---|---|
 /// | `bash` | the command is one simple command of plain words, which the harness's own `bash:` rules require too (no `;`, `&&`, `\|`, `&`, newline, `$`, backquote, quote, bracket, glob or redirection, and no leading assignment), and its words start with the pattern's |
-/// | A file tool | the path, with `.` and `..` resolved and again with its symlinks followed, matches the pattern resolved the same way from the workspace |
+/// | A file tool | the path, with `.` and `..` resolved, matches the pattern, and so does the file it reaches with its symlinks followed: a link named by the pattern, or inside a directory it names, that leads elsewhere is not answered |
 ///
 /// A patch (`apply_patch`) is answered only by a pattern naming the tool.
 ///
@@ -503,20 +503,25 @@ fn shell_allow_matches(glob: &str, command: &str) -> bool {
 }
 
 /// Whether the content `glob` of a file-tool allow pattern answers `path` in
-/// `root`: the path matches with `.` and `..` resolved, and again with its
-/// symlinks followed, each against the pattern resolved the same way.
-fn path_allow_matches(root: &Path, glob: &str, path: &str) -> bool {
+/// `root`: the path matches with `.` and `..` resolved, and the file the call
+/// reaches, with every symlink on the way followed, matches the pattern as
+/// written under the workspace's real path. A link is never followed on the
+/// pattern's side: `notes.md` names the file `notes.md`, not where a link of
+/// that name leads, and `src/*` names files in `src`, not in a directory a
+/// link inside `src` leads to.
+pub(crate) fn path_allow_matches(root: &Path, glob: &str, path: &str) -> bool {
     use crate::governed::sandbox::{normalize, resolve};
     let base = normalize(root);
+    let real_base = resolve(&base);
     let lexical = normalize(&base.join(path));
-    let pattern = normalize(&base.join(glob));
     let matches = |pattern: &Path, path: &Path| {
         crate::tool_policy::matches_wildcard(
             &pattern.display().to_string(),
             &path.display().to_string(),
         )
     };
-    matches(&pattern, &lexical) && matches(&resolve(&pattern), &resolve(&lexical))
+    matches(&normalize(&base.join(glob)), &lexical)
+        && matches(&normalize(&real_base.join(glob)), &resolve(&lexical))
 }
 
 /// Checks that every `always_deny` and `always_ask` pattern can be enforced.

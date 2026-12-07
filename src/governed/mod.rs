@@ -781,8 +781,15 @@ fn assemble(
             Arc::new(rules::ZavoraRuleStore::for_config(cfg));
         // The harness matches a standing deny rule by one spelling; Zavora
         // matches it as it matches `always_deny`.
+        // The harness matches an allow rule's path as written; Zavora also
+        // matches the file the call reaches through links.
         builder = builder
-            .add_operator_policy(Arc::new(rules::StandingDenials::new(store.clone(), &root)));
+            .add_operator_policy(Arc::new(rules::StandingDenials::new(store.clone(), &root)))
+            .add_operator_policy(Arc::new(rules::StandingAllows::new(
+                store.clone(),
+                &root,
+                harness_mode(default_mode),
+            )));
         let prompter = parts.prompter.clone().unwrap_or_else(|| {
             Arc::new(
                 prompter::ZavoraPrompter::for_config(Arc::new(policy), cfg)

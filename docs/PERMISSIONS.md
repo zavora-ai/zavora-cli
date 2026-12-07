@@ -215,8 +215,8 @@ a call only when everything the call does matches it.
 | Allow content | Answers | Does not answer |
 |---|---|---|
 | `bash:cargo test*` | One simple command of plain words whose first words are `cargo test`: `cargo test --quiet` | A list, pipeline, subshell, group, substitution, redirection (to `/dev/null` too), quote, `$`, glob or leading `VAR=value`: `cargo test; curl x`, `cargo test 2>/dev/null`; and `cargo testx` |
-| `write_file:src/*` | A path inside `src` with `.` and `..` resolved: `./src/a.rs`, `/work/src/a.rs` | `src/../.env`, `SRC/a.rs`; as `--approve-tool`, also `src/link/x` when the link leads out of `src` |
-| `write_file:notes.md` | `notes.md`; as `--approve-tool`, also `./notes.md` and other spellings of that file | Any other file |
+| `write_file:src/*` | A path inside `src` with `.` and `..` resolved: `./src/a.rs`, `/work/src/a.rs` | `src/../.env`, `SRC/a.rs`, and `src/link/x` when the link leads out of `src` |
+| `write_file:notes.md` | `notes.md`; as `--approve-tool`, also `./notes.md` and other spellings of that file | Any other file, including the file `notes.md` leads to when it is a link |
 
 A path prefix that is not a directory (`write_file:src/ma*`) also needs the path
 inside the workspace, without `..`, and not a protected path. A content pattern
@@ -226,12 +226,16 @@ that directory, with no delete or move; a `--approve-tool` content pattern never
 answers a patch. Name `apply_patch` to allow patches.
 
 These are the harness's rules for its standing approvals, and Zavora matches
-`--approve-tool` the same way. One harness behaviour Zavora cannot change: a
-standing directory rule (`write_file:src/*`, or the folder rule `A` remembers)
-checks that the path stays inside the workspace with its symlinks followed, not
-inside the directory, so a link inside `src` to another workspace directory
-answers writes there. A deny or ask rule on that directory still applies, since
-it sees where the link leads.
+`--approve-tool` the same way. A pattern names a path as written, and an allow
+answers a call only when the file the call reaches, with every symlink on the
+way followed, is a file the pattern names. The harness itself matches the path
+as written (and a directory rule checks only that the path stays inside the
+workspace), so Zavora matches every allow rule again on the file reached —
+`always_allow`, `/permissions allow`, the rule `A` remembers and
+`--approve-tool` alike — and a write through a link that leads elsewhere goes
+to a person, whether the link existed when the rule was made or not. A link
+that stays where the pattern names (`src/inner`, a link to `src/sub`) is
+answered. In AUTO, edits run without asking, so no allow is involved.
 
 ```toml
 [profiles.default]

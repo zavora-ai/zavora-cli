@@ -502,6 +502,75 @@ async fn configured_always_allow_answers_the_mode_and_never_an_ask_rule() {
     assert!(!dir.path().join("b.txt").exists());
 }
 
+/// An allow rule names a path as written. A write through a link it names,
+/// or through a link inside a directory it names, reaches another file, and
+/// a person decides that one (D34, D35), whether the link was there when the
+/// rule was made or not.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_allow_rule_does_not_answer_a_write_through_a_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for sub in ["src", "x", "y"] {
+        std::fs::create_dir(root.join(sub)).unwrap();
+    }
+    std::fs::write(root.join("src/a.rs"), "original").unwrap();
+    std::fs::write(root.join(".env"), "KEY=original").unwrap();
+    let mut cfg = cfg_in(WorkMode::Ask, "rules-links");
+    cfg.app_name = "rules-links".to_string();
+    cfg.permission_rules.always_allow = vec![
+        ToolPattern("write_file:notes.md".to_string()),
+        ToolPattern("write_file:secrets.txt".to_string()),
+    ];
+    cfg.approve_tool = vec!["write_file:x/*".to_string()];
+    // The links are made after the rules.
+    let prompter =
+        ScriptedPrompter::answering(vec![adk_harness::PromptAnswer::Deny { message: None }]);
+    let model = Arc::new(ScriptedLlm::new(
+        "scripted",
+        vec![
+            write("notes.md"),
+            write("secrets.txt"),
+            write("x/ylink/n.txt"),
+            ScriptedResponse::function_call(
+                "apply_patch",
+                json!({ "patch": "*** Begin Patch\n*** Add File: x/p.txt\n+p\n*** End Patch\n" }),
+            ),
+            write("x/plain.txt"),
+            ScriptedResponse::text("done"),
+        ],
+    ));
+    let agent = worker_with(&root, &cfg, model, Vec::new(), prompter.clone());
+    std::os::unix::fs::symlink("src/a.rs", root.join("notes.md")).unwrap();
+    std::os::unix::fs::symlink(".env", root.join("secrets.txt")).unwrap();
+    std::os::unix::fs::symlink("../y", root.join("x/ylink")).unwrap();
+    let events = run_turn(agent, &cfg, &cfg.permission_rules.clone()).await;
+    assert!(events.iter().all(std::result::Result::is_ok), "{events:?}");
+    // The person denies the first; a denial declines the turn's other held
+    // calls, and only a call a rule answers still runs.
+    assert_eq!(prompter.asked(), ["write_file"]);
+    let outputs = tool_outputs(&events);
+    assert_eq!(outputs.len(), 5, "{outputs:#?}");
+    assert!(
+        outputs[1..4]
+            .iter()
+            .all(|output| output.contains("was not run")),
+        "{outputs:#?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("src/a.rs")).unwrap(),
+        "original"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join(".env")).unwrap(),
+        "KEY=original"
+    );
+    assert!(!root.join("y/n.txt").exists());
+    assert!(!root.join("x/p.txt").exists());
+    // A plain path inside the directory is still answered by the rule.
+    assert!(root.join("x/plain.txt").exists());
+}
+
 #[tokio::test]
 async fn a_remembered_rule_answers_the_next_call_and_is_revocable() {
     let dir = tempfile::tempdir().unwrap();

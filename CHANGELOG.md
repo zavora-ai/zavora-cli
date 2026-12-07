@@ -298,11 +298,18 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
   `bash:` content pattern in `always_allow` or `/permissions allow`) answers
   one simple command of plain words starting with the prefix, as the harness's
   standing rules do: a list, pipeline, substitution, redirection, quote or `$`
-  falls through to asking. A path pattern in `--approve-tool` answers only when
-  the path, with `.` and `..` resolved and again through its symlinks, matches;
-  a standing path prefix that is not a directory needs the path inside the
-  workspace without `..`; a multi-file patch is answered only by a pattern
-  naming `apply_patch` or a standing directory rule covering every file.
+  falls through to asking. A path allow — `--approve-tool`, `always_allow`,
+  `/permissions allow` or the rule `A` remembers — answers only when the path,
+  with `.` and `..` resolved, matches and the file it reaches through symlinks
+  is one the pattern names: `write_file:notes.md` no longer answers a write
+  through `notes.md`, a link to `src/a.rs` or `.env`, and `write_file:x/*` no
+  longer answers a write through a link in `x` that leads out of it (D34), a
+  link made after the rule included; the call goes to a person. A standing
+  path prefix that is not a directory needs the path inside the workspace
+  without `..`; a multi-file patch is answered only by a pattern naming
+  `apply_patch` or a standing directory rule covering every file, and a
+  `--approve-tool` content pattern (`write_file:x/*`) no longer answers a
+  patch, as documented (D35).
 - Zavora's configuration names (`.zavora/`, `.agents/`, `.mcp.json`,
   `GEMINI.md`, and the rest of `docs/SANDBOX.md`'s list) are protected from the
   file tools in every directory of the workspace, not only at its root: Zavora
