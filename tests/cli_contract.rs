@@ -4053,10 +4053,92 @@ fn mcp_serve_never_runs_a_denied_call() {
     let refused = client.response(id);
     assert_eq!(refused["result"]["isError"], true, "{refused}");
     assert!(
-        tool_text(&refused).contains("the person denied this exact 'write_file' call"),
+        tool_text(&refused).contains("the person denied this 'write_file' call"),
         "{refused}"
     );
+    // D28: another spelling of the denied path is the denied call for the
+    // rest of the run, which on `mcp serve` is the process.
+    let absolute = root.join("mcp.txt").display().to_string();
+    for path in ["./mcp.txt", "sub/../mcp.txt", absolute.as_str()] {
+        let id = client.call(
+            "write_file",
+            serde_json::json!({ "path": path, "content": "other" }),
+        );
+        let refused = client.response(id);
+        assert_eq!(refused["result"]["isError"], true, "{path}: {refused}");
+        assert!(
+            tool_text(&refused).contains("the person denied this 'write_file' call"),
+            "{path}: {refused}"
+        );
+    }
     assert!(!root.join("mcp.txt").exists(), "a denied call ran");
+}
+
+/// D27: a call held through `mcp serve` and not yet decided runs only on its
+/// decision: another `mcp serve` process in AUTO, with `--approve-tool` or
+/// with `--always-approve` refuses it, however its path is spelled; once
+/// approved it runs once.
+#[test]
+fn mcp_serve_never_runs_an_undecided_call_elsewhere() {
+    let (home, root, _) = project_with_subdirectory();
+    let launch = |flags: &[&str]| {
+        let mut args = flags.to_vec();
+        args.extend(["--session-id", "mcp-undecided", "mcp", "serve"]);
+        let mut client = McpClient::launch_in(home.path(), &root, &args, "mcp-undecided");
+        let initialized = client.initialize(serde_json::json!({}));
+        assert!(initialized.get("result").is_some(), "{initialized}");
+        client
+    };
+    let args = serde_json::json!({ "path": "held.txt", "content": "x" });
+    let mut client = launch(&["--mode", "ask"]);
+    let id = client.call("write_file", args.clone());
+    assert_eq!(client.response(id)["result"]["isError"], true);
+    drop(client);
+    for flags in [
+        &["--mode", "auto"][..],
+        &["--mode", "ask", "--approve-tool", "write_file"],
+        &["--mode", "ask", "--always-approve"],
+    ] {
+        for call in [
+            args.clone(),
+            serde_json::json!({ "path": "./held.txt", "content": "x" }),
+        ] {
+            let mut client = launch(flags);
+            let id = client.call("write_file", call.clone());
+            let refused = client.response(id);
+            assert_eq!(
+                refused["result"]["isError"], true,
+                "{flags:?} {call}: {refused}"
+            );
+            assert!(
+                tool_text(&refused).contains("waiting for a person's decision"),
+                "{flags:?} {call}: {refused}"
+            );
+        }
+    }
+    assert!(!root.join("held.txt").exists(), "an undecided call ran");
+    let approved = Command::new(env!("CARGO_BIN_EXE_zavora-cli"))
+        .args(["--session-id", "mcp-undecided", "approvals", "approve", "1"])
+        .current_dir(&root)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home.path())
+        .env("ZAVORA_PROVIDER", "ollama")
+        .env("OLLAMA_HOST", "http://127.0.0.1:9")
+        .stdin(Stdio::null())
+        .output()
+        .expect("approvals approve runs");
+    assert_eq!(approved.status.code(), Some(0), "{}", stderr_of(&approved));
+    let mut client = launch(&["--mode", "ask"]);
+    let id = client.call("write_file", args.clone());
+    let ran = client.response(id);
+    assert_eq!(ran["result"]["isError"], false, "{ran}");
+    assert!(root.join("held.txt").exists());
+    std::fs::remove_file(root.join("held.txt")).unwrap();
+    // The approval was used up: the same call is held again, not run.
+    let id = client.call("write_file", args);
+    assert_eq!(client.response(id)["result"]["isError"], true);
+    assert!(!root.join("held.txt").exists(), "an approval ran twice");
 }
 
 /// D26 on background agents: a worker whose call was held by an ask rule and

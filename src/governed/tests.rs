@@ -3273,3 +3273,41 @@ async fn a_refused_write_at_the_root_fails_the_command_on_seatbelt() {
         );
     }
 }
+
+/// A denial covers the call however its path is spelled (D28): the tool and
+/// the files it acts on, resolved and case-folded; the shell by its words.
+#[test]
+fn spellings_of_one_call_act_on_the_same_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("sub")).unwrap();
+    std::fs::write(root.join("notes.md"), "").unwrap();
+    let acts_on = |tool: &str, args: Value| held::acts_on(tool, &args, &root);
+    let write = |path: &str| acts_on("write_file", json!({ "path": path, "content": "x" }));
+    let named = write("notes.md");
+    assert!(named.is_some());
+    let absolute = root.join("notes.md").display().to_string();
+    for path in [
+        "./notes.md",
+        "sub/../notes.md",
+        absolute.as_str(),
+        "NOTES.md",
+    ] {
+        assert_eq!(write(path), named, "{path}");
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("notes.md", root.join("link.md")).unwrap();
+        assert_eq!(write("link.md"), named);
+    }
+    assert_ne!(write("other.md"), named);
+    assert_ne!(acts_on("edit_file", json!({ "path": "notes.md" })), named);
+    assert_eq!(
+        acts_on("bash", json!({ "command": "rm  notes.md" })),
+        acts_on("bash", json!({ "command": " rm notes.md" }))
+    );
+    assert_eq!(
+        acts_on("web_fetch", json!({ "url": "https://example.com" })),
+        None
+    );
+}

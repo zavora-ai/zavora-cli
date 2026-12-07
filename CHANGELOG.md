@@ -278,11 +278,14 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
 - A decision answers its held call in every mode. A call the person denied is
   never run, even when the session continues in AUTO, with `--approve-tool`
   naming the tool or `--always-approve`, through `server serve`, `mcp serve` or
-  a background agent; the same call made again later in that run is refused.
-  A call waiting for a decision runs only on it: `approvals resume` and a new
-  `ask` exit 20, and the server answers `409`, whatever the flags. An approval
-  ends with its hold, so a leftover one no longer answers a later identical
-  call.
+  a background agent; the same call made again later in that run is refused,
+  and so is the call under another spelling of its path (`./notes.md`,
+  `sub/../notes.md`, absolute, a case variant) or, for `bash`, its words
+  (D28). A call waiting for a decision runs only on it: `approvals resume` and
+  a new `ask` exit 20, the server answers `409`, and every `mcp serve` process
+  of the session refuses it, with `--mode auto`, `--approve-tool` or
+  `--always-approve` too (D27), whatever the flags. An approval ends with its
+  hold, so a leftover one no longer answers a later identical call.
 - A deny or ask rule on a path matches every spelling of every path a call
   acts on: as written, with `.` and `..` resolved, absolute, through symlinks
   (a link to a file not yet created included), and case-folded. So
