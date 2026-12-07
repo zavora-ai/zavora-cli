@@ -181,7 +181,9 @@ pub enum AgentCommands {
         run_id: String,
         message: Vec<String>,
     },
-    #[command(about = "Wait for a durable subagent run to finish")]
+    #[command(
+        about = "Wait for a durable subagent run to finish or to wait for approval (governed core)"
+    )]
     Wait {
         run_id: String,
         #[arg(long, default_value_t = 300)]
@@ -191,12 +193,18 @@ pub enum AgentCommands {
     },
     #[command(about = "Cancel a durable subagent run")]
     Cancel { run_id: String },
-    #[command(about = "Retry a durable subagent run as a new linked run")]
+    #[command(
+        about = "Start a durable subagent run over as a new linked run (`resume` continues a run waiting for approval)"
+    )]
     Retry {
         run_id: String,
         #[arg(long, default_value_t = false)]
         worktree: bool,
     },
+    #[command(
+        about = "Continue a run waiting for approval once a person has decided every held call (governed core)"
+    )]
+    Resume { run_id: String },
     #[command(about = "Read the structured event stream for a subagent run")]
     Events {
         run_id: String,
@@ -529,18 +537,31 @@ pub enum PluginCommands {
 }
 
 /// `zavora-cli approvals`: the calls held for approval in this session by a
-/// headless `ask`, `server serve` or `mcp serve`.
+/// headless `ask`, `server serve` or `mcp serve`, or by a background agent
+/// (`--run`).
 #[derive(Debug, Clone, Subcommand)]
 pub enum ApprovalCommands {
-    /// List the held calls of the session (`--session-id` picks another)
-    List,
+    /// List the held calls of the session (`--session-id` picks another, `--run` a background agent's)
+    List {
+        /// A background agent run whose held calls to list instead of the session's
+        #[arg(long, value_name = "RUN_ID")]
+        run: Option<String>,
+    },
     /// Approve held call N (a number from `list`, its id, or its fingerprint)
-    Approve { call: String },
+    Approve {
+        call: String,
+        /// The background agent run that holds the call
+        #[arg(long, value_name = "RUN_ID")]
+        run: Option<String>,
+    },
     /// Deny held call N (number, id or fingerprint), with an optional reason the model sees
     Deny {
         call: String,
         #[arg(long)]
         reason: Option<String>,
+        /// The background agent run that holds the call
+        #[arg(long, value_name = "RUN_ID")]
+        run: Option<String>,
     },
     /// Continue the session: decided calls run or are refused, then the model goes on
     Resume,
@@ -1064,7 +1085,7 @@ pub enum Commands {
         command: PluginCommands,
     },
     #[command(
-        about = "List, approve, deny and resume calls held for approval by ask, server serve or mcp serve (governed core)"
+        about = "List, approve, deny and resume calls held for approval by ask, server serve, mcp serve or a background agent (governed core)"
     )]
     Approvals {
         #[command(subcommand)]
@@ -1152,7 +1173,7 @@ pub fn command_label(command: &Commands) -> String {
         Commands::Migrate => "migrate".to_string(),
         Commands::HookShim { .. } => "hook-shim".to_string(),
         Commands::Approvals { command } => match command {
-            ApprovalCommands::List => "approvals.list".to_string(),
+            ApprovalCommands::List { .. } => "approvals.list".to_string(),
             ApprovalCommands::Approve { .. } => "approvals.approve".to_string(),
             ApprovalCommands::Deny { .. } => "approvals.deny".to_string(),
             ApprovalCommands::Resume => "approvals.resume".to_string(),
@@ -1180,6 +1201,7 @@ pub fn command_label(command: &Commands) -> String {
             AgentCommands::Wait { .. } => "agents.wait".to_string(),
             AgentCommands::Cancel { .. } => "agents.cancel".to_string(),
             AgentCommands::Retry { .. } => "agents.retry".to_string(),
+            AgentCommands::Resume { .. } => "agents.resume".to_string(),
             AgentCommands::Events { .. } => "agents.events".to_string(),
             AgentCommands::WorktreeRemove { .. } => "agents.worktree-remove".to_string(),
             AgentCommands::Worker { .. } => "agents.worker".to_string(),

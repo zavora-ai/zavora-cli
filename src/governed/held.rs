@@ -6,6 +6,7 @@
 //! | `zavora-cli ask` | Always, unless `--always-approve` | `zavora-cli approvals approve N` or `deny N` | `zavora-cli approvals resume` |
 //! | `server serve` | Always | `POST /v1/approvals/{id}/approve` or `/deny` | `POST /v1/sessions/{id}/resume` |
 //! | `mcp serve` | The client cannot answer an elicitation | `zavora-cli approvals approve N --session-id S` | The client calls the tool again |
+//! | Background agent (`agents spawn`) | Always, unless `--always-approve` | `zavora-cli approvals approve N --run RUN`, or `/runs decide RUN` | `zavora-cli agents resume RUN`; the Workspace resumes it once every call is decided |
 //!
 //! Each run decides for itself: [`hold_calls`] marks its run config, and the
 //! governed worker reads the mark when the run starts ([`holds`]). Held calls
@@ -334,10 +335,32 @@ pub async fn decide(
     approve: bool,
     reason: Option<&str>,
 ) -> Result<String> {
+    let call = decide_listed(cfg, which, approve, reason, "list").await?;
+    Ok(format!(
+        "{} {}. Continue the run with `zavora-cli approvals resume`.",
+        if approve { "Approved" } else { "Denied" },
+        call.request.tool_name
+    ))
+}
+
+/// Decides the held call `which` names in `cfg`'s session — its number in
+/// the list, its id or its fingerprint — and returns it. `listing` is the
+/// `approvals` arguments that list the session's calls, for the error.
+///
+/// # Errors
+///
+/// Returns an error for an unknown call or when the store refuses the decision.
+pub async fn decide_listed(
+    cfg: &RuntimeConfig,
+    which: &str,
+    approve: bool,
+    reason: Option<&str>,
+    listing: &str,
+) -> Result<PendingApproval> {
     let pending = pending(cfg).await?;
     let call = select(&pending, which, true).ok_or_else(|| {
         anyhow!(
-            "no held call '{}' in this session; `zavora-cli approvals list` shows them",
+            "no held call '{}' in this session; `zavora-cli approvals {listing}` shows them",
             which.trim()
         )
     })?;
@@ -349,11 +372,38 @@ pub async fn decide(
         "denied with zavora-cli approvals deny",
     )
     .await?;
-    Ok(format!(
-        "{} {}. Continue the run with `zavora-cli approvals resume`.",
-        if approve { "Approved" } else { "Denied" },
-        call.request.tool_name
-    ))
+    Ok(call.clone())
+}
+
+/// Closes every call held in one session as denied and consumes the
+/// decisions, so nothing is left held and nothing can authorize or refuse a
+/// later call there. Returns how many there were. For a cancelled agent run.
+///
+/// # Errors
+///
+/// Returns an error when the store cannot be read or written.
+pub async fn clear(app_name: &str, user_id: &str, session_id: &str, reason: &str) -> Result<usize> {
+    let store = init().await?;
+    let scope = ApprovalScope::new(app_name, user_id, session_id);
+    let pending = store
+        .pending(&scope)
+        .await
+        .map_err(|error| anyhow!("failed to read held calls: {error}"))?;
+    for call in &pending {
+        store
+            .decide(
+                &scope,
+                &call.fingerprint,
+                ToolApproval::deny().with_message(reason),
+            )
+            .await
+            .map_err(|error| anyhow!("failed to clear a held call: {error}"))?;
+        store
+            .take_approval(&scope, &call.fingerprint)
+            .await
+            .map_err(|error| anyhow!("failed to clear a held call: {error}"))?;
+    }
+    Ok(pending.len())
 }
 
 /// Decides the call of `cfg`'s session whose id or fingerprint is `which`.

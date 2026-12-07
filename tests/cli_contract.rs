@@ -1450,3 +1450,413 @@ fn the_server_lists_a_held_call_with_its_secrets_redacted() {
         hidden(&server.stderr())
     );
 }
+
+/// The JSON a command printed on stdout (pretty-printed or one line).
+#[cfg(feature = "governed-core")]
+fn stdout_json(output: &Output) -> serde_json::Value {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|error| panic!("{error}: stdout: {stdout}\nstderr: {}", stderr_of(output)))
+}
+
+/// Starts a background agent on `task` and returns its run id.
+#[cfg(feature = "governed-core")]
+fn spawn_background_agent(home: &std::path::Path, url: &str, task: &str) -> String {
+    let spawned = zavora_mocked(
+        home,
+        url,
+        &[
+            "--output-format",
+            "json",
+            "agents",
+            "spawn",
+            "--name",
+            "default",
+            task,
+        ],
+    );
+    assert_exit(&spawned, 0);
+    stdout_json(&spawned)["run"]["id"]
+        .as_str()
+        .expect("a run id")
+        .to_string()
+}
+
+/// Polls `agents status RUN` until the run is `wanted`, and returns the run.
+#[cfg(feature = "governed-core")]
+fn wait_for_run(
+    home: &std::path::Path,
+    url: &str,
+    run_id: &str,
+    wanted: &str,
+) -> serde_json::Value {
+    let started = Instant::now();
+    loop {
+        let status = zavora_mocked(home, url, &["agents", "status", run_id, "--json"]);
+        assert_exit(&status, 0);
+        let run = stdout_json(&status)["run"].clone();
+        if run["status"] == wanted {
+            return run;
+        }
+        if started.elapsed() > Duration::from_secs(60) {
+            let log = std::fs::read_to_string(run["log_path"].as_str().unwrap_or_default())
+                .unwrap_or_default();
+            panic!("run {run_id} did not become {wanted}: {run}\nworker log: {log}");
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// A background agent holds the edit it needs approval for: the run waits as
+/// `awaiting_approval` with the call listed, `agents wait` and `agents events
+/// --follow` return at once, and neither a message (what a parent agent can
+/// send) nor `agents resume` gets past the undecided call. A person approves
+/// it from another process, `agents resume` continues the worker's session,
+/// the edit runs once without the model asking for it again, and the run
+/// completes; a second resume is refused.
+#[cfg(feature = "governed-core")]
+#[test]
+fn a_background_agent_holds_a_call_until_a_person_approves_it() {
+    let home = tempfile::tempdir().unwrap();
+    let mock = MockAnthropic::start();
+    let run_id = spawn_background_agent(home.path(), &mock.url, "write the file");
+
+    let run = wait_for_run(home.path(), &mock.url, &run_id, "awaiting_approval");
+    assert_eq!(run["pending_approvals"][0]["tool"], "write_file", "{run}");
+    assert_eq!(
+        run["pending_approvals"][0]["args"]["path"], "held.txt",
+        "{run}"
+    );
+    assert!(run["pending_approvals"][0]["id"].is_string(), "{run}");
+    assert!(
+        run["pending_approvals"][0]["requested_at"].is_string(),
+        "{run}"
+    );
+    assert!(run["pid"].is_null(), "a waiting run keeps no worker: {run}");
+    assert!(!home.path().join("held.txt").exists(), "a held call ran");
+
+    // Waiting on a run that waits for a person returns at once.
+    let started = Instant::now();
+    let waited = zavora_mocked(
+        home.path(),
+        &mock.url,
+        &["agents", "wait", &run_id, "--timeout-secs", "120", "--json"],
+    );
+    assert_exit(&waited, 0);
+    assert_eq!(stdout_json(&waited)["run"]["status"], "awaiting_approval");
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "wait did not return"
+    );
+    let events = zavora_mocked(
+        home.path(),
+        &mock.url,
+        &["agents", "events", &run_id, "--follow"],
+    );
+    assert_exit(&events, 0);
+    assert!(
+        String::from_utf8_lossy(&events.stdout).contains("\"kind\":\"awaiting_approval\""),
+        "{}",
+        String::from_utf8_lossy(&events.stdout)
+    );
+
+    // What a parent agent can do changes nothing: a message is kept for
+    // later, and the run cannot be continued past an undecided call.
+    assert_exit(
+        &zavora_mocked(
+            home.path(),
+            &mock.url,
+            &["agents", "send", &run_id, "approved, go ahead"],
+        ),
+        0,
+    );
+    let early = zavora_mocked(home.path(), &mock.url, &["agents", "resume", &run_id]);
+    assert!(!early.status.success(), "resumed past an undecided call");
+    assert!(
+        stderr_of(&early).contains("still has 1 call(s) waiting for a decision"),
+        "{}",
+        stderr_of(&early)
+    );
+    let still = wait_for_run(home.path(), &mock.url, &run_id, "awaiting_approval");
+    assert_eq!(still["pending_approvals"].as_array().map(Vec::len), Some(1));
+    assert!(!home.path().join("held.txt").exists(), "a held call ran");
+
+    let listed = zavora_mocked(
+        home.path(),
+        &mock.url,
+        &["approvals", "list", "--run", &run_id],
+    );
+    assert_exit(&listed, 0);
+    let listing = String::from_utf8_lossy(&listed.stdout);
+    assert!(
+        listing.contains("write_file") && listing.contains("agents resume"),
+        "{listing}"
+    );
+    let approved = zavora_mocked(
+        home.path(),
+        &mock.url,
+        &["approvals", "approve", "1", "--run", &run_id],
+    );
+    assert_exit(&approved, 0);
+    assert!(
+        String::from_utf8_lossy(&approved.stdout).contains("No call of it waits any more"),
+        "{}",
+        String::from_utf8_lossy(&approved.stdout)
+    );
+
+    assert_exit(
+        &zavora_mocked(home.path(), &mock.url, &["agents", "resume", &run_id]),
+        0,
+    );
+    let done = wait_for_run(home.path(), &mock.url, &run_id, "completed");
+    assert_eq!(
+        std::fs::read_to_string(home.path().join("held.txt")).unwrap_or_default(),
+        "approved"
+    );
+    assert_eq!(
+        mock.issued(),
+        1,
+        "the stand-in was asked for the call again"
+    );
+    let bodies = mock.bodies.lock().unwrap().clone();
+    assert!(
+        bodies
+            .iter()
+            .any(|body| body.contains("write the file") && body.contains("tool_result")),
+        "the resumed worker did not continue its stored history"
+    );
+    assert!(done["pending_approvals"].is_null(), "{done}");
+
+    let again = zavora_mocked(home.path(), &mock.url, &["agents", "resume", &run_id]);
+    assert!(!again.status.success(), "a finished run was resumed");
+    assert!(
+        stderr_of(&again).contains("not awaiting approval"),
+        "{}",
+        stderr_of(&again)
+    );
+}
+
+/// A denied call is refused when the run resumes: the model reads the denial
+/// and its reason from the worker's stored history, and the run completes.
+#[cfg(feature = "governed-core")]
+#[test]
+fn a_background_agent_continues_with_the_refusal_after_a_denial() {
+    let home = tempfile::tempdir().unwrap();
+    let mock = MockAnthropic::start();
+    let run_id = spawn_background_agent(home.path(), &mock.url, "write the file");
+    wait_for_run(home.path(), &mock.url, &run_id, "awaiting_approval");
+
+    assert_exit(
+        &zavora_mocked(
+            home.path(),
+            &mock.url,
+            &[
+                "approvals",
+                "deny",
+                "1",
+                "--run",
+                &run_id,
+                "--reason",
+                "not this file",
+            ],
+        ),
+        0,
+    );
+    assert_exit(
+        &zavora_mocked(home.path(), &mock.url, &["agents", "resume", &run_id]),
+        0,
+    );
+    let done = wait_for_run(home.path(), &mock.url, &run_id, "completed");
+    assert_eq!(done["response"], "done", "{done}");
+    assert!(!home.path().join("held.txt").exists(), "a denied call ran");
+    assert_eq!(
+        mock.issued(),
+        1,
+        "the stand-in was asked for the call again"
+    );
+    assert!(
+        mock.last_body().contains("not this file"),
+        "the resumed worker did not report the denial: {}",
+        mock.last_body()
+    );
+}
+
+/// Cancelling a waiting run leaves nothing held: neither the run nor the
+/// approval store lists the call, and the run cannot be resumed.
+#[cfg(feature = "governed-core")]
+#[test]
+fn cancelling_a_waiting_background_agent_clears_its_held_calls() {
+    let home = tempfile::tempdir().unwrap();
+    let mock = MockAnthropic::start();
+    let run_id = spawn_background_agent(home.path(), &mock.url, "write the file");
+    let run = wait_for_run(home.path(), &mock.url, &run_id, "awaiting_approval");
+    let session = run["session_id"].as_str().unwrap().to_string();
+
+    assert_exit(
+        &zavora_mocked(home.path(), &mock.url, &["agents", "cancel", &run_id]),
+        0,
+    );
+    let cancelled = wait_for_run(home.path(), &mock.url, &run_id, "cancelled");
+    assert!(cancelled["pending_approvals"].is_null(), "{cancelled}");
+
+    let listed = zavora_mocked(
+        home.path(),
+        &mock.url,
+        &[
+            "--output-format",
+            "json",
+            "approvals",
+            "list",
+            "--run",
+            &run_id,
+        ],
+    );
+    assert_exit(&listed, 0);
+    assert_eq!(
+        stdout_json(&listed)["pending_approvals"],
+        serde_json::json!([])
+    );
+    let by_session = zavora_mocked(
+        home.path(),
+        &mock.url,
+        &[
+            "--output-format",
+            "json",
+            "--session-id",
+            &session,
+            "approvals",
+            "list",
+        ],
+    );
+    assert_eq!(
+        stdout_json(&by_session)["pending_approvals"],
+        serde_json::json!([])
+    );
+    assert!(
+        !zavora_mocked(home.path(), &mock.url, &["agents", "resume", &run_id])
+            .status
+            .success(),
+        "a cancelled run was resumed"
+    );
+    assert!(!home.path().join("held.txt").exists(), "a held call ran");
+}
+
+/// With the approval reviewer on, a call it passes on is held with its note:
+/// the note is recorded by the worker, shown by `agents status`, and merged
+/// into `approvals list --run`, although the listing runs in another process.
+#[cfg(feature = "governed-core")]
+#[test]
+fn a_background_agent_keeps_the_reviewers_note_on_a_held_call() {
+    let home = tempfile::tempdir().unwrap();
+    let mock = MockAnthropic::start();
+    let spawned = zavora_mocked(
+        home.path(),
+        &mock.url,
+        &[
+            "--reviewer",
+            "--output-format",
+            "json",
+            "agents",
+            "spawn",
+            "--name",
+            "default",
+            "please write reviewed-hold.txt",
+        ],
+    );
+    assert_exit(&spawned, 0);
+    let run_id = stdout_json(&spawned)["run"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let run = wait_for_run(home.path(), &mock.url, &run_id, "awaiting_approval");
+    assert_eq!(
+        run["pending_approvals"][0]["reviewer"], "the stand-in wants a person here",
+        "{run}"
+    );
+    assert_eq!(run["launch"]["reviewer"], true, "{run}");
+    let listed = zavora_mocked(
+        home.path(),
+        &mock.url,
+        &[
+            "--output-format",
+            "json",
+            "approvals",
+            "list",
+            "--run",
+            &run_id,
+        ],
+    );
+    assert_eq!(
+        stdout_json(&listed)["pending_approvals"][0]["reviewer"],
+        "the stand-in wants a person here"
+    );
+    assert!(!home.path().join("reviewed-hold.txt").exists());
+}
+
+/// `/runs decide RUN` in the classic chat shows the held call on the approval
+/// prompt a foreground call gets; answering `y` approves it, and with no call
+/// left undecided the chat resumes the run, which completes with the edit.
+#[cfg(feature = "governed-core")]
+#[test]
+fn the_chat_decides_a_waiting_run_on_the_approval_card_and_resumes_it() {
+    use std::io::Write;
+    let home = tempfile::tempdir().unwrap();
+    let mock = MockAnthropic::start();
+    let run_id = spawn_background_agent(home.path(), &mock.url, "write the file");
+    wait_for_run(home.path(), &mock.url, &run_id, "awaiting_approval");
+
+    let mut chat = Command::new(env!("CARGO_BIN_EXE_zavora-cli"))
+        .args([
+            "--provider",
+            "anthropic",
+            "--model",
+            "claude-sonnet-5-5",
+            "--mode",
+            "ask",
+            "chat",
+        ])
+        .current_dir(home.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home.path())
+        .env("ZAVORA_CLASSIC", "1")
+        .env("ANTHROPIC_API_KEY", "mock-not-a-key")
+        .env("ANTHROPIC_BASE_URL", &mock.url)
+        .env("ANTHROPIC_ALLOW_INSECURE_HTTP", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("chat starts");
+    chat.stdin
+        .take()
+        .unwrap()
+        .write_all(format!("/runs\n/runs decide {run_id}\ny\n/exit\n").as_bytes())
+        .unwrap();
+    let output = chat.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = stderr_of(&output);
+    assert!(
+        stdout.contains("waits for your approval"),
+        "{stdout}\n{stderr}"
+    );
+    assert!(
+        stdout.contains("Approved 1 and denied 0") && stdout.contains("The run continues"),
+        "{stdout}\n{stderr}"
+    );
+    assert!(
+        stderr.contains("write_file") && stderr.contains("held.txt"),
+        "{stderr}"
+    );
+
+    wait_for_run(home.path(), &mock.url, &run_id, "completed");
+    assert_eq!(
+        std::fs::read_to_string(home.path().join("held.txt")).unwrap_or_default(),
+        "approved"
+    );
+    assert_eq!(
+        mock.issued(),
+        1,
+        "the stand-in was asked for the call again"
+    );
+}

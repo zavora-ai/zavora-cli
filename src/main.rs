@@ -121,8 +121,21 @@ async fn run_approvals(
     {
         use zavora_cli::cli::ApprovalCommands;
         use zavora_cli::governed::held;
+        // A background agent's calls are held in its own session.
+        let run = match &command {
+            ApprovalCommands::List { run: Some(run) }
+            | ApprovalCommands::Approve { run: Some(run), .. }
+            | ApprovalCommands::Deny { run: Some(run), .. } => {
+                let store = AgentRunStore::open_default().await?;
+                Some(required_agent_run(&store, run).await?)
+            }
+            _ => None,
+        };
+        if let Some(run) = run {
+            return run_approvals_for_run(command, cfg, &run, headless_options).await;
+        }
         match command {
-            ApprovalCommands::List => {
+            ApprovalCommands::List { .. } => {
                 let pending = held::pending(cfg).await?;
                 if headless_options.output_format == OutputFormat::Text {
                     if pending.is_empty() {
@@ -141,11 +154,11 @@ async fn run_approvals(
                 }
                 Ok(())
             }
-            ApprovalCommands::Approve { call } => {
+            ApprovalCommands::Approve { call, .. } => {
                 println!("{}", held::decide(cfg, &call, true, None).await?);
                 Ok(())
             }
-            ApprovalCommands::Deny { call, reason } => {
+            ApprovalCommands::Deny { call, reason, .. } => {
                 println!(
                     "{}",
                     held::decide(cfg, &call, false, reason.as_deref()).await?
@@ -198,6 +211,85 @@ async fn run_approvals(
              build refuses calls that need approval in headless runs"
         )
     }
+}
+
+/// `approvals list|approve|deny --run RUN`: a background agent's held calls,
+/// in its own session, with the reviewer's notes its worker recorded.
+#[cfg(feature = "governed-core")]
+async fn run_approvals_for_run(
+    command: zavora_cli::cli::ApprovalCommands,
+    cfg: &RuntimeConfig,
+    run: &AgentRun,
+    headless_options: &HeadlessOptions,
+) -> Result<()> {
+    use zavora_cli::cli::ApprovalCommands;
+    use zavora_cli::governed::held;
+    let worker = worker_config(cfg, run);
+    let decision = match command {
+        ApprovalCommands::Approve { call, .. } => Some((call, true, None)),
+        ApprovalCommands::Deny { call, reason, .. } => Some((call, false, reason)),
+        ApprovalCommands::List { .. } | ApprovalCommands::Resume => None,
+    };
+    if let Some((call, approve, reason)) = decision {
+        let decided = held::decide_listed(
+            &worker,
+            &call,
+            approve,
+            reason.as_deref(),
+            &format!("list --run {}", run.id),
+        )
+        .await?;
+        let left = held::pending(&worker).await?.len();
+        let next = if left == 0 {
+            format!(
+                "No call of it waits any more: continue it with `zavora-cli agents resume {}`.",
+                run.id
+            )
+        } else {
+            format!("{left} call(s) still wait for a decision.")
+        };
+        println!(
+            "{} {} for run {}. {next}",
+            if approve { "Approved" } else { "Denied" },
+            decided.request.tool_name,
+            run.id
+        );
+        return Ok(());
+    }
+    let pending = with_recorded_notes(held::pending_json(&held::pending(&worker).await?), run);
+    if headless_options.output_format != OutputFormat::Text {
+        println!(
+            "{}",
+            json!({
+                "run_id": run.id,
+                "status": run.status.label(),
+                "session_id": run.session_id,
+                "pending_approvals": pending,
+            })
+        );
+    } else if pending.is_empty() {
+        let next = if run.status == AgentRunStatus::AwaitingApproval {
+            format!(" Continue it with `zavora-cli agents resume {}`.", run.id)
+        } else {
+            String::new()
+        };
+        println!(
+            "Run '{}' ({}) holds no call waiting for a decision.{next}",
+            run.id,
+            run.status.label()
+        );
+    } else {
+        println!(
+            "Run '{id}' ({agent}) waits for approval ({count}):\n{lines}Decide with `zavora-cli \
+             approvals approve N --run {id}` or `zavora-cli approvals deny N --run {id}`; when \
+             every call is decided, continue with `zavora-cli agents resume {id}`.",
+            id = run.id,
+            agent = run.agent,
+            count = pending.len(),
+            lines = pending_lines(&pending),
+        );
+    }
+    Ok(())
 }
 
 async fn run_hook_shim(point: &str, command: &str) -> Result<()> {
@@ -383,6 +475,9 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
         cli.command,
         Some(Commands::Ask { .. })
             | Some(Commands::Approvals { .. })
+            | Some(Commands::Agents {
+                command: AgentCommands::Worker { .. }
+            })
             | Some(Commands::Server {
                 command: ServerCommands::Serve { .. }
             })
@@ -836,7 +931,7 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
             } => {
                 let store = AgentRunStore::open_default().await?;
                 let run = store
-                    .wait_terminal(&run_id, Duration::from_secs(timeout_secs))
+                    .wait_settled(&run_id, Duration::from_secs(timeout_secs))
                     .await?;
                 render_agent_run(
                     &run,
@@ -881,6 +976,14 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
                     &required_agent_run(&store, &run.id).await?,
                     headless_options.output_format != OutputFormat::Text,
                 )?;
+                Ok(())
+            }
+            AgentCommands::Resume { run_id } => {
+                let store = AgentRunStore::open_default().await?;
+                let run = required_agent_run(&store, &run_id).await?;
+                ensure_spawnable_agent(&resolved_agents, &run.agent)?;
+                let run = resume_run(&store, &run_id, &cfg).await?;
+                render_agent_run(&run, headless_options.output_format != OutputFormat::Text)?;
                 Ok(())
             }
             AgentCommands::Events {
@@ -1575,6 +1678,16 @@ fn render_agent_run(run: &AgentRun, json_output: bool) -> Result<()> {
             println!("  worktree: {}", path.display());
         }
         println!("  log: {}", run.log_path.display());
+        if run.status == AgentRunStatus::AwaitingApproval {
+            println!(
+                "\nWaiting for your approval ({}):\n{}Decide with `zavora-cli approvals approve N \
+                 --run {id}` or `zavora-cli approvals deny N --run {id}`, then continue with \
+                 `zavora-cli agents resume {id}`.",
+                run.pending_approvals.len(),
+                pending_lines(&run.pending_approvals),
+                id = run.id
+            );
+        }
         if let Some(response) = &run.response {
             println!("\n{response}");
         }
@@ -1605,9 +1718,19 @@ fn render_agent_runs(runs: &[AgentRun], json_output: bool) -> Result<()> {
         println!(
             "{:<30} {:<17} {:<21} {}",
             run.id,
-            run.status.label(),
+            status_text(run),
             run.agent,
             run.depth
+        );
+    }
+    let waiting = runs
+        .iter()
+        .filter(|run| run.status == AgentRunStatus::AwaitingApproval)
+        .count();
+    if waiting > 0 {
+        println!(
+            "\n{waiting} run(s) wait for your approval: `zavora-cli approvals list --run RUN_ID` \
+             shows the calls."
         );
     }
     Ok(())
@@ -1630,7 +1753,9 @@ async fn run_agent_events(run_id: &str, mut after: i64, follow: bool) -> Result<
             );
         }
         let run = required_agent_run(&store, run_id).await?;
-        if !follow || run.status.is_terminal() {
+        // A run waiting for approval does nothing until a person acts; its last
+        // event lists the held calls.
+        if !follow || run.status.is_settled() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -1680,11 +1805,20 @@ async fn run_supervised_worker(
     cfg.session_db_url = default_agent_session_url();
     cfg.session_id = run.session_id.clone();
     apply_agent_overrides(cfg, selected);
+    // Where this worker's held calls are kept, so a person's decision and a
+    // cancel find them.
+    #[cfg(feature = "governed-core")]
+    store
+        .record_identity(run_id, &cfg.app_name, &cfg.user_id)
+        .await?;
 
     let result: Result<()> = async {
         let runtime_tools = resolve_runtime_tools(cfg).await;
         approve_runtime_tools(&runtime_tools, always_approve);
-        let confirmation = resolve_tool_confirmation_settings(cfg, &runtime_tools);
+        let mut confirmation = resolve_tool_confirmation_settings(cfg, &runtime_tools);
+        // Nobody is at a worker's terminal: a call that needs approval is held
+        // for a person instead of refused, unless --always-approve answers it.
+        confirmation.run_config = holding_run_config(confirmation.run_config, always_approve);
         let session_service = build_session_service(cfg).await?;
         ensure_session_exists(&session_service, cfg).await?;
         let (runner, provider, model) = build_single_runner_for_chat(
@@ -1706,6 +1840,32 @@ async fn run_supervised_worker(
                 store.mark_cancelled(run_id).await?;
                 return Ok(());
             }
+            // Resumed after a person decided the held calls: continue the
+            // session with no new message, so the decided calls run or are
+            // refused first; messages sent while it waited follow.
+            if store.take_resume(run_id).await? {
+                let metadata = RunMetadata {
+                    command: format!("agents.worker.{run_id}"),
+                    session_id: cfg.session_id.clone(),
+                    provider: provider.clone(),
+                    model: model.clone(),
+                };
+                let outcome = run_headless(
+                    &runner,
+                    cfg,
+                    "",
+                    &zavora_cli::retrieval::DisabledRetrievalService,
+                    telemetry,
+                    &metadata,
+                    OutputFormat::StreamJson,
+                )
+                .await;
+                match settle_turn(&store, run_id, cfg, outcome).await? {
+                    Some(answer) => last_response = answer,
+                    None => return Ok(()),
+                }
+                continue;
+            }
             let messages = store.drain_messages(run_id).await?;
             if messages.is_empty() {
                 store
@@ -1719,17 +1879,25 @@ async fn run_supervised_worker(
                 }
                 store.set_process(run_id, std::process::id()).await?;
                 let prompt = late_messages.join("\n\n--- follow-up ---\n\n");
-                last_response = run_supervised_turn(
+                let outcome = run_supervised_turn(
                     &runner, cfg, &prompt, retrieval, telemetry, run_id, &provider, &model,
                 )
-                .await?;
+                .await;
+                match settle_turn(&store, run_id, cfg, outcome).await? {
+                    Some(answer) => last_response = answer,
+                    None => return Ok(()),
+                }
                 continue;
             }
             let prompt = messages.join("\n\n--- follow-up ---\n\n");
-            last_response = run_supervised_turn(
+            let outcome = run_supervised_turn(
                 &runner, cfg, &prompt, retrieval, telemetry, run_id, &provider, &model,
             )
-            .await?;
+            .await;
+            match settle_turn(&store, run_id, cfg, outcome).await? {
+                Some(answer) => last_response = answer,
+                None => return Ok(()),
+            }
         }
     }
     .await;
@@ -1738,6 +1906,52 @@ async fn run_supervised_worker(
         store.fail(run_id, &error.to_string()).await?;
     }
     result
+}
+
+/// What a worker's turn leaves: its answer, or `None` when the turn held
+/// calls for approval. A held turn parks the run as `awaiting_approval` with
+/// the calls (listed here, so the approval reviewer's notes are kept) and the
+/// worker exits; its session stays in the supervisor's session database. A
+/// cancel that arrived while the turn ran clears the calls instead.
+async fn settle_turn(
+    store: &AgentRunStore,
+    run_id: &str,
+    cfg: &RuntimeConfig,
+    outcome: Result<String>,
+) -> Result<Option<String>> {
+    match outcome {
+        Ok(answer) => Ok(Some(answer)),
+        #[cfg(feature = "governed-core")]
+        Err(error)
+            if error
+                .to_string()
+                .starts_with(zavora_cli::governed::held::HELD_MESSAGE) =>
+        {
+            use zavora_cli::governed::held;
+            let pending = held::pending(cfg).await?;
+            if pending.is_empty() {
+                return Err(error);
+            }
+            if !store
+                .await_approval(run_id, &held::pending_json(&pending))
+                .await?
+            {
+                held::clear(
+                    &cfg.app_name,
+                    &cfg.user_id,
+                    &cfg.session_id,
+                    "the agent run was cancelled",
+                )
+                .await?;
+                store.mark_cancelled(run_id).await?;
+            }
+            Ok(None)
+        }
+        Err(error) => {
+            let _ = (store, run_id, cfg);
+            Err(error)
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1822,8 +2036,9 @@ fn load_run_profiles(config_path: &str) -> Result<ProfilesFile> {
     Ok(effective.profiles)
 }
 
-/// The run config of `ask` and `approvals resume`: with the governed core the
-/// run holds what needs approval, unless `--always-approve` answers it.
+/// The run config of `ask`, `approvals resume` and a background agent's
+/// worker: with the governed core the run holds what needs approval, unless
+/// `--always-approve` answers it.
 fn holding_run_config(
     run_config: adk_rust::RunConfig,
     always_approve: bool,

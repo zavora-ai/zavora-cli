@@ -270,6 +270,10 @@ pub(super) async fn dispatch_tui_command(
             app.push_system(crate::governance::SANDBOX_NEEDS_GOVERNED_CORE);
         }
         ChatCommand::Permissions(argument) => {
+            if let Some(run_id) = crate::agent_supervisor::decide_target(&argument) {
+                decide_run_in_background(run_id, cfg, tx);
+                return false;
+            }
             #[cfg(feature = "governed-core")]
             app.push_system(crate::governed::rules::command(cfg, &argument).await);
             #[cfg(not(feature = "governed-core"))]
@@ -668,13 +672,21 @@ pub(super) async fn dispatch_tui_command(
                 Err(error) => app.push_system(format!("Agent supervisor unavailable: {error}")),
             }
         }
-        ChatCommand::Runs => match crate::agent_supervisor::AgentRunStore::open_default().await {
-            Ok(store) => match store.list(50).await {
-                Ok(runs) => app.push_system(crate::agent_supervisor::format_runs_markdown(&runs)),
-                Err(error) => app.push_system(format!("Agent run inspection failed: {error}")),
-            },
-            Err(error) => app.push_system(format!("Agent supervisor unavailable: {error}")),
-        },
+        ChatCommand::Runs(argument) => {
+            if let Some(run_id) = crate::agent_supervisor::decide_target(&argument) {
+                decide_run_in_background(run_id, cfg, tx);
+                return false;
+            }
+            match crate::agent_supervisor::AgentRunStore::open_default().await {
+                Ok(store) => match store.list(50).await {
+                    Ok(runs) => {
+                        app.push_system(crate::agent_supervisor::format_runs_markdown(&runs))
+                    }
+                    Err(error) => app.push_system(format!("Agent run inspection failed: {error}")),
+                },
+                Err(error) => app.push_system(format!("Agent supervisor unavailable: {error}")),
+            }
+        }
         ChatCommand::AgentSend(request) => {
             let Some((run_id, message)) = request.split_once(char::is_whitespace) else {
                 app.push_system("Usage: `/send RUN_ID <message>`.");
@@ -728,6 +740,25 @@ pub(super) async fn dispatch_tui_command(
         }
     }
     false
+}
+
+/// `/runs decide RUN`: the cards are answered while the Workspace keeps
+/// drawing, so the decisions run beside the event loop and report back.
+fn decide_run_in_background(
+    run_id: &str,
+    cfg: &RuntimeConfig,
+    tx: &tokio::sync::mpsc::UnboundedSender<UiEvent>,
+) {
+    let (run_id, cfg, tx) = (run_id.to_string(), cfg.clone(), tx.clone());
+    tokio::spawn(async move {
+        let message = match crate::agent_supervisor::AgentRunStore::open_default().await {
+            Ok(store) => {
+                crate::agent_supervisor::decide_run_interactively(&store, &run_id, &cfg).await
+            }
+            Err(error) => format!("Agent supervisor unavailable: {error}"),
+        };
+        let _ = tx.send(UiEvent::System(message));
+    });
 }
 
 #[allow(clippy::too_many_arguments)]

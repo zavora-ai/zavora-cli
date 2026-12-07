@@ -171,7 +171,7 @@ done; `/undo` reverts the most recent tracked file edit.
 
 ## Runtime commands
 
-The palette exposes runtime inspection (`/status`, `/tools`, `/capabilities`, `/mcp`, `/skills`, `/agents`, `/inspect`, `/doctor`), context and state controls (`/usage`, `/compact`, `/checkpoint`, `/tangent`, `/undo`), model routes (`/models`, `/provider`, `/model`, `/planner-provider`, `/planner`), work commands (`/todos`, `/delegate`, `/parallel`, `/spawn`, `/runs`, `/ralph`), and safety commands (`/allow`, `/deny`, `/agent`, `/freeze`, `/unfreeze`, `/trust`). [`REFERENCE.md`](REFERENCE.md#slash-commands) lists every command.
+The palette exposes runtime inspection (`/status`, `/tools`, `/capabilities`, `/mcp`, `/skills`, `/agents`, `/inspect`, `/doctor`), context and state controls (`/usage`, `/compact`, `/checkpoint`, `/tangent`, `/undo`), model routes (`/models`, `/provider`, `/model`, `/planner-provider`, `/planner`), work commands (`/todos`, `/delegate`, `/parallel`, `/spawn`, `/runs`, `/ralph`; with the governed core, `/runs decide RUN_ID` shows each call a waiting background run holds on the approval card, `y` or `t` approving that one call and `n` denying it, and continues the run once every call is decided), and safety commands (`/allow`, `/deny`, `/agent`, `/freeze`, `/unfreeze`, `/trust`). [`REFERENCE.md`](REFERENCE.md#slash-commands) lists every command.
 
 `/sessions` lists persisted conversations, `/sessions switch ID` loads one into the workspace, and `/new [ID]` creates a clean session. `/export [path.md]` writes the visible transcript as Markdown. Shell output is bounded in the display and added to the active ADK session so follow-up agent prompts can refer to it.
 

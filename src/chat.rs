@@ -55,7 +55,7 @@ pub enum ChatCommand {
     Delegate(String),
     Parallel(String),
     Spawn(String),
-    Runs,
+    Runs(String),
     AgentSend(String),
     AgentCancel(String),
     Provider(String),
@@ -147,7 +147,7 @@ pub fn parse_chat_command(input: &str) -> ParsedChatCommand {
         Kind::Delegate => ParsedChatCommand::Command(ChatCommand::Delegate(arg.to_string())),
         Kind::Parallel => ParsedChatCommand::Command(ChatCommand::Parallel(arg.to_string())),
         Kind::Spawn => required_argument(spec, arg, |value| ChatCommand::Spawn(value.to_string())),
-        Kind::Runs => ParsedChatCommand::Command(ChatCommand::Runs),
+        Kind::Runs => ParsedChatCommand::Command(ChatCommand::Runs(arg.to_string())),
         Kind::AgentSend => {
             required_argument(spec, arg, |value| ChatCommand::AgentSend(value.to_string()))
         }
@@ -1052,12 +1052,18 @@ pub async fn dispatch_chat_command(
             );
             Ok(ChatCommandAction::Continue)
         }
-        ChatCommand::Runs => {
+        ChatCommand::Runs(argument) => {
             let store = crate::agent_supervisor::AgentRunStore::open_default().await?;
-            println!(
-                "{}",
-                crate::agent_supervisor::format_runs_markdown(&store.list(50).await?)
-            );
+            match crate::agent_supervisor::decide_target(&argument) {
+                Some(run_id) => println!(
+                    "{}",
+                    crate::agent_supervisor::decide_run_interactively(&store, run_id, cfg).await
+                ),
+                None => println!(
+                    "{}",
+                    crate::agent_supervisor::format_runs_markdown(&store.list(50).await?)
+                ),
+            }
             Ok(ChatCommandAction::Continue)
         }
         ChatCommand::AgentSend(request) => {
@@ -1588,6 +1594,14 @@ pub async fn dispatch_chat_command(
             Ok(ChatCommandAction::Continue)
         }
         ChatCommand::Permissions(argument) => {
+            if let Some(run_id) = crate::agent_supervisor::decide_target(&argument) {
+                let store = crate::agent_supervisor::AgentRunStore::open_default().await?;
+                println!(
+                    "{}",
+                    crate::agent_supervisor::decide_run_interactively(&store, run_id, cfg).await
+                );
+                return Ok(ChatCommandAction::Continue);
+            }
             #[cfg(feature = "governed-core")]
             println!("{}", crate::governed::rules::command(cfg, &argument).await);
             #[cfg(not(feature = "governed-core"))]

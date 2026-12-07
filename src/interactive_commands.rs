@@ -211,7 +211,7 @@ define_interactive_commands! {
     shared(Delegate, "delegate", [], "/delegate [@agent|--agent NAME] <task>", "Run a named agent in an isolated retained session", "Work", "");
     shared(Parallel, "parallel", [], "/parallel @AGENT @AGENT <task>", "Run named agents concurrently with live child status", "Work", "/parallel @AGENT [@AGENT ...] <task>");
     shared(Spawn, "spawn", [], "/spawn @AGENT [--worktree] <task>", "Start a durable background agent", "Work", "/spawn @AGENT [--worktree] <task>");
-    shared(Runs, "runs", [], "/runs", "Inspect durable background agent runs", "Work", "");
+    shared(Runs, "runs", [], "/runs [decide RUN_ID]", "Inspect background agent runs; decide a waiting run's held calls (governed core)", "Work", "");
     shared(AgentSend, "send", [], "/send RUN_ID <message>", "Send a follow-up to a background agent", "Work", "/send RUN_ID <message>");
     shared(AgentCancel, "cancel", [], "/cancel RUN_ID", "Cancel a background agent run", "Work", "/cancel RUN_ID");
     shared(Ralph, "ralph", [], "/ralph <goal>", "Run the autonomous development pipeline", "Work", "");
@@ -231,7 +231,7 @@ define_interactive_commands! {
     shared(Freeze, "freeze", [], "/freeze [reason]", "Kill switch: stop every tool and model call in this process", "Safety", "");
     shared(Unfreeze, "unfreeze", [], "/unfreeze", "Lift the kill switch", "Safety", "");
     shared(Sandbox, "sandbox", [], "/sandbox", "Show the OS sandbox: enforcer, network, granted paths (governed core)", "Safety", "");
-    shared(Permissions, "permissions", [], "/permissions [list|allow P|deny P|revoke N]", "Standing approvals and the approval reviewer (governed core)", "Safety", "");
+    shared(Permissions, "permissions", [], "/permissions [list|allow P|deny P|revoke N|decide RUN_ID]", "Standing approvals, the approval reviewer, and background runs waiting for approval (governed core)", "Safety", "");
     shared(Trust, "trust", [], "/trust [grant|revoke]", "Show this folder's trust and what its project configuration would activate", "Safety", "");
     shared(Memory, "memory", [], "/memory <recall|remember|forget> <text>", "Use the durable memory service", "Utilities", "");
     shared(Time, "time", [], "/time [relative expression]", "Show or resolve date and time", "Utilities", "");
