@@ -29,7 +29,8 @@ the workspace, so the sandbox cannot read or write them.
 
 The same paths are guarded when the model edits files: an edit to `.zavora/`,
 `.agents/`, `.mcp.json` or `.adk/` asks every time, and an edit inside
-`~/.zavora` is refused. No standing rule, mode or project configuration lifts
+`~/.zavora` or `.zavora/rag/` (the search index `zavora-cli rag ingest` writes;
+the model reads it only through `rag_search`) is refused. No standing rule, mode or project configuration lifts
 either.
 
 **Known limits, as ADK-Rust 3.0 documents them:** git runs code from a writable
