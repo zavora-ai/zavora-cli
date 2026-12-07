@@ -68,7 +68,7 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
   `.gemini/`, `.grok/`, `.kiro/`, `GEMINI.md`, `AGENTS.override.md`,
   `CLAUDE.local.md`) and the harness's read-only, and on macOS not creatable
   when missing; no network unless allowed. An edit of a protected path asks whatever
-  the case of its name (`.Agents/` is `.agents/` on a case-insensitive volume) and
+  the case of its name, by Unicode case folding (`.Agents/` is `.agents/` on a case-insensitive volume) and
   when a symlink leads to it. Sandboxed commands run without asking in
   BUILD (on Linux once the project has every top-level protected path, which
   `/sandbox` and `doctor` name; until then every command asks) and run read-only in PLAN; 2.1's read-only

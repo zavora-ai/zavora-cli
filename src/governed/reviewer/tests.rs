@@ -943,6 +943,14 @@ async fn destructive_commands_always_go_to_the_person() {
         "sh -c 'rm -rf build'",
         "bash -c \"cd out && rm -rf .\"",
         "find build -type d -exec rm -rf {} +",
+        "find build -type d -exec /bin/rm -rf {} +",
+        "find build -type f -exec unlink {} ;",
+        "sh -o errexit -c 'rm -rf build'",
+        "env -u HOME rm -rf build",
+        "ls | xargs -I X rm -rf X",
+        "\\rm -rf build",
+        "'r'm -rf build",
+        "timeout -s KILL 10 rm -rf build",
     ] {
         let review = review_of(
             &cfg,

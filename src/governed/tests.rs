@@ -1520,6 +1520,13 @@ fn protected_paths_ignore_case_and_follow_symlinks() {
         ".GEMINI/skills/x/SKILL.md",
         "claude.LOCAL.md",
         "Gemini.md",
+        // The long s, which APFS folds to `s` and lowercasing does not.
+        ".agent\u{17f}/skills/planted/SKILL.md",
+        ".mcp.j\u{17f}on",
+        "AGENT\u{17f}.override.md",
+        "AGENT\u{17f}.md",
+        ".\u{17f}kills/planted/SKILL.md",
+        ".\u{212a}iro/settings/mcp.json",
     ] {
         assert!(
             matches!(

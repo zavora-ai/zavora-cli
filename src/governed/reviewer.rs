@@ -378,6 +378,34 @@ pub fn never_reviewed(command: &str) -> Option<&'static str> {
     command
         .split([';', '|', '&', '\n', '(', ')', '`', '{', '}'])
         .find_map(|segment| {
+            // A recursive `rm` anywhere in the command, however it is spelled
+            // (`/bin/rm`, `\rm`, `'r'm`) or wrapped (`xargs -I X rm -rf X`).
+            let plain = |word: &str| -> String {
+                let word: String = word
+                    .chars()
+                    .filter(|c| !matches!(c, '"' | '\'' | '\\'))
+                    .collect();
+                word.rsplit('/').next().unwrap_or_default().to_string()
+            };
+            let all: Vec<String> = segment.split_whitespace().map(plain).collect();
+            if let Some(at) = all.iter().position(|word| word == "rm")
+                && all[at + 1..].iter().any(|word| {
+                    word == "--recursive"
+                        || (word.starts_with('-')
+                            && !word.starts_with("--")
+                            && word.contains(['r', 'R']))
+                })
+            {
+                return Some("deletes recursively");
+            }
+            if all.first().is_some_and(|word| word == "find")
+                && all
+                    .iter()
+                    .any(|word| word.starts_with("-exec") || word == "-ok")
+                && all.iter().any(|word| word == "rm" || word == "unlink")
+            {
+                return Some("deletes what it finds");
+            }
             let mut words = segment
                 .split_whitespace()
                 .map(|word| word.trim_matches(|c| c == '"' || c == '\''))

@@ -369,15 +369,39 @@ impl ProtectedPaths {
                  agents, hooks, MCP servers, plugins); every edit asks"
             ));
         }
+        // The harness matches its own names (`AGENTS.md`, `.skills/`) by
+        // lowercasing, which misses what only case folding finds.
+        if targets.iter().zip(&roots).any(|(target, root)| {
+            target.strip_prefix(root).is_ok_and(|inside| {
+                adk_harness::approvals::matcher::is_protected_target(
+                    &self.root,
+                    &inside.to_string_lossy(),
+                )
+            })
+        }) && !adk_harness::approvals::matcher::is_protected_target(&self.root, path)
+        {
+            return PolicyDecision::require_approval(format!(
+                "'{path}' names project configuration the harness protects, spelled in another \
+                 case; every edit asks"
+            ));
+        }
         PolicyDecision::Allow
     }
 }
 
-/// `path` with every name lowercased.
+/// `path` with every name case-folded the Unicode way (compatibility
+/// caseless matching), so `.agent\u{17f}` is `.agents` as it is to APFS;
+/// lowercasing alone leaves the long s.
 fn fold(path: &Path) -> PathBuf {
+    use unicode_normalization::UnicodeNormalization;
+    let fold_name = |name: &str| {
+        let folded = caseless::default_case_fold_str(&name.nfd().collect::<String>());
+        let folded = caseless::default_case_fold_str(&folded.nfkc().collect::<String>());
+        folded.nfkc().collect::<String>()
+    };
     path.components()
         .map(|component| match component {
-            Component::Normal(name) => name.to_string_lossy().to_lowercase().into(),
+            Component::Normal(name) => fold_name(&name.to_string_lossy()).into(),
             other => other.as_os_str().to_os_string(),
         })
         .collect()
