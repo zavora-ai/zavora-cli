@@ -300,6 +300,7 @@ pub async fn run_prompt(
         .context("failed to start runner stream")?;
 
     let mut tracker = AuthorTextTracker::default();
+    let mut last_error = None;
 
     while let Some(event_result) = stream.next().await {
         let event = match event_result {
@@ -315,6 +316,7 @@ pub async fn run_prompt(
             }
             Err(e) => {
                 tracing::warn!("Runner event error: {e:#}");
+                last_error = Some(e);
                 continue;
             }
         };
@@ -342,9 +344,12 @@ pub async fn run_prompt(
         );
     }
 
-    let answer = tracker
-        .resolve_text()
-        .unwrap_or_else(|| NO_TEXTUAL_RESPONSE.to_string());
+    // A run that failed before answering reports why, not an empty answer.
+    let answer = match (tracker.resolve_text(), last_error) {
+        (Some(answer), _) => answer,
+        (None, Some(error)) => anyhow::bail!("the run failed before answering: {error}"),
+        (None, None) => NO_TEXTUAL_RESPONSE.to_string(),
+    };
     telemetry.emit_content(
         "chat.response",
         serde_json::json!({

@@ -12,7 +12,10 @@
 //! `--approve-tool` never answers a call an ask rule covers (`always_ask`,
 //! `require_confirm_tool`, `tool_confirmation_mode = "always"`), which only a
 //! person or `--always-approve` does, as in a run that holds calls; a retry on
-//! the host (`unsandboxed: true`) is never answered by a flag alone. `A` remembers the rule the harness offers
+//! the host (`unsandboxed: true`) is never answered by a flag alone. A content
+//! pattern (`bash:cargo test*`, `write_file:docs/*`) answers only as
+//! [`allow_matches`] reads it: one simple command of plain words, or every
+//! path the call writes in its normalised form. `A` remembers the rule the harness offers
 //! for the call, with the harness's scope (every session for commands and
 //! tools; this session for edits); `T` remembers the same rule for this
 //! session only ([`super::rules`]). A rule never answers a deny or a permission
@@ -37,7 +40,7 @@ use adk_rust::principal::SubjectRef;
 use serde_json::Value;
 
 use crate::approval_card::{self, ApprovalDecision, CardOptions};
-use crate::governance::rules::{PermissionPolicy, legacy_tool_name, policy_content};
+use crate::governance::rules::{PermissionPolicy, allow_matches};
 use crate::guardrail::secrets::{self, SecretKind};
 use crate::tool_policy::ToolPattern;
 
@@ -149,18 +152,6 @@ impl ZavoraPrompter {
 
     /// The answer the flags give without asking, if any.
     fn flag_answer(&self, tool: &str, args: &Value) -> Option<PromptAnswer> {
-        let mut names = vec![tool];
-        if let Some(legacy) = legacy_tool_name(tool) {
-            names.push(legacy);
-        }
-        let content = names.iter().find_map(|name| policy_content(name, args));
-        let matches = |patterns: &[ToolPattern]| {
-            patterns.iter().any(|pattern| {
-                names
-                    .iter()
-                    .any(|name| pattern.matches(name, content.as_deref()))
-            })
-        };
         if self.always_approve() {
             return Some(PromptAnswer::ApproveOnce);
         }
@@ -172,7 +163,11 @@ impl ZavoraPrompter {
         }
         // 2.1's read-only command shortcut is gone: in the sandbox such
         // commands run unasked anyway, and on the host every command asks.
-        matches(&self.approve_tools).then_some(PromptAnswer::ApproveOnce)
+        let root = self
+            .protected
+            .as_ref()
+            .map(super::sandbox::ProtectedPaths::root);
+        allow_matches(&self.approve_tools, tool, args, root).then_some(PromptAnswer::ApproveOnce)
     }
 
     /// Why only a person (or `--always-approve`) answers the call, if so: an
@@ -186,6 +181,10 @@ impl ZavoraPrompter {
                 .decide(&adk_rust::ToolPolicyRequest::new(tool, args.clone())),
         ) {
             return Some("matches an ask rule");
+        }
+        // A patch whose files cannot be read could touch any of them.
+        if super::sandbox::unreadable_patch(tool, args).is_some() {
+            return Some("edits files its patch does not let Zavora read");
         }
         let protected = self.protected.as_ref()?;
         super::sandbox::edit_paths(tool, args)

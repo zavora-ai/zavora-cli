@@ -181,17 +181,29 @@ async fn run_headless_to<W: Write>(
     } = run;
     let started = Instant::now();
     let mut tool_calls = 0usize;
-    // A new prompt waits until the session's held calls are decided: the
-    // model is not called, so nothing is billed or stored after the held turn.
-    if !prompt.is_empty() && crate::governed::held::holds(runner.run_config()) {
+    // A call held in another directory: the session continues only there.
+    crate::governed::held::runs_here(cfg, runner.session_service().as_ref()).await?;
+    // A new prompt, or a resume, waits until the session's held calls are
+    // decided: the model is not called, so nothing is billed or stored after
+    // the held turn, and a held call runs only on its own decision.
+    // `--always-approve` answers the run's new calls, never a held one.
+    if crate::governed::held::holds(runner.run_config()) || crate::governed::held::store_open() {
         let waiting = crate::governed::held::pending(cfg).await?;
         if !waiting.is_empty() {
             let pending = crate::governed::held::pending_json(&waiting);
-            eprintln!(
-                "note: session '{}' has calls waiting for a decision, so this prompt was not \
-                 sent; decide them, resume the session, then ask again",
-                cfg.session_id
-            );
+            if prompt.is_empty() {
+                eprintln!(
+                    "note: session '{}' has calls waiting for a decision, so it was not \
+                     resumed; decide each of them, then resume",
+                    cfg.session_id
+                );
+            } else {
+                eprintln!(
+                    "note: session '{}' has calls waiting for a decision, so this prompt was not \
+                     sent; decide them, resume the session, then ask again",
+                    cfg.session_id
+                );
+            }
             let elapsed = started.elapsed().as_millis();
             match format {
                 OutputFormat::Text => writeln!(
@@ -211,8 +223,6 @@ async fn run_headless_to<W: Write>(
         }
     }
     restore_held_session(runner, cfg).await?;
-    // A call the history holds from another directory runs only there.
-    crate::governed::held::runs_here(cfg, runner.session_service().as_ref()).await?;
     // The calls this run resumes: an approved one must complete.
     let resumed =
         crate::governed::held::held_call_ids(cfg, runner.session_service().as_ref()).await;

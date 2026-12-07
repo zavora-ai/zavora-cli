@@ -271,6 +271,9 @@ impl GovernedMcpServer {
     ///
     /// Returns an error when the harness refuses the configuration.
     pub fn new(cfg: &RuntimeConfig, always_approve: bool) -> Result<Self> {
+        // The process serves one client: a call a person denied stays refused
+        // for as long as it runs.
+        super::held::denials_last_for_the_process();
         let mut cfg = cfg.clone();
         cfg.session_id = session_id(&cfg);
         let mut server = Self::new_in(&cfg, std::env::current_dir()?, always_approve)?;
@@ -314,6 +317,7 @@ impl GovernedMcpServer {
         let rules = crate::tool_surface::effective_permission_rules(&cfg);
         let policy = Arc::new(
             PermissionPolicy::from_rules(&rules)
+                .map(|policy| policy.with_workspace(&workspace))
                 .unwrap_or_else(|error| PermissionPolicy::fail_closed(error.to_string())),
         );
         let eliciting = (!always_approve).then(|| Arc::new(ElicitingPrompter::default()));

@@ -163,6 +163,13 @@ zavora-cli --mode plan ask "Review src/ and propose a refactoring order"
 zavora-cli --mode auto --approve-tool "bash:cargo test*" ask "Fix the failing test"
 ```
 
+`--approve-tool "bash:cargo test*"` answers one simple command starting with
+`cargo test`; `cargo test && cargo clippy`, a pipe, a redirection or a quoted
+argument asks instead, which `ask` holds. A path pattern such as
+`write_file:docs/*` answers a path inside `docs` however it is spelled
+(`./docs/a.md`), never one that only starts like it (`docs/../.env`)
+([`PERMISSIONS.md`](PERMISSIONS.md#patterns-in-always_allow-and-permissions-allow)).
+
 A refusal names the tool, `--approve-tool TOOL`, `--always-approve`, and a mode
 that allows it. A mode change during a run (an approved `exit_plan_mode`)
 appears in `stream-json` as a `system` event (`mode is now ask`). `bash` runs
@@ -210,8 +217,8 @@ only from `repo/sub`:
 | From another directory of the project | What happens |
 |---|---|
 | `approvals list`, `approve`, `deny` | Work as usual. Each call shows `held in <directory>; acts on <paths>` (`"directory"` and `"paths"` in JSON), and the hint names the directory to resume from |
-| `approvals resume`, or a new `ask` of the session | Refused with exit `42` before any model call, when an approved or undecided call was held elsewhere: `Resume it from <directory>`. A denied call runs nothing, so it does not count |
-| Any other path to the call's decision | The store does not hand it over: the call fails with the same message, and the decision stays for the directory it was held in |
+| `approvals resume`, or a new `ask` of the session | Refused with exit `42` before any model call, whatever the call's decision (denied included) and whether it is still waiting: `Resume it from <directory>`. Nothing about the session changes |
+| Any other path to the call's decision | The store does not hand it over: the call is refused (`tool.forbidden`) with the same message, and the decision stays for the directory it was held in |
 
 Zavora refuses rather than resuming the call in its recorded directory because
 the run's instructions, sandbox, protected paths and `bash` all derive from the
@@ -221,9 +228,13 @@ project, so a `read_file notes.md` in `repo/sub` never licenses an edit of
 `repo/notes.md` from the root.
 
 A project moved or renamed while it holds calls lists them in neither place.
-`approvals list` then reports, on stderr, each call held in a directory that no
-longer exists, with its session; move the project back to decide and resume
-them. A call held by a 2.2.0 release candidate before directories were recorded
+`approvals list` in the moved project then reports, on stderr, each call held
+while it was at its old path, with its session; move the project back to decide
+and resume them. Another project's listing does not report them: a call names
+its project by the identity of the project's directory, which a move or rename
+keeps (on Unix). A call held in a subdirectory of the project since deleted or
+renamed is listed as usual, and the same note says it resumes only from that
+directory: recreate it or rename it back. A call held by a 2.2.0 release candidate before directories were recorded
 shows no directory and resolves its paths against the directory it is resumed
 from: resume it from the directory it was held in.
 
@@ -234,8 +245,17 @@ its number or `id`: its listed fingerprint is redacted and names nothing.
 
 `approve` and `deny` take the call's number from `list`, its `id` or its
 fingerprint. `resume` continues the session without a new message: approved calls run,
-denied ones return the reason to the model, and the model carries on. It exits
-with `20` again if the model's next calls are held. An approved call that does
+denied ones return the reason to the model, and the model carries on.
+
+A decision answers its call in every mode. A denied call is never run, whatever
+the session continues with — `--mode auto`, `--approve-tool` naming the tool,
+`--always-approve`, a server or worker in AUTO — and the same call made again
+later in the resumed run is refused with the person's denial, so the model
+cannot get it past them by asking again; the next run decides it afresh under
+its mode. An approval lasts only as long as the hold it was given for: when the
+session no longer holds the call (its kept history is gone, or the call was
+answered), the approval is dropped, and a later identical call is held again.
+`resume` exits with `20` again if the model's next calls are held. An approved call that does
 not complete when resumed — an `edit_file` whose file changed after the run read
 it, or whose path has become a link out of the workspace, for example — fails
 the resume with exit code `12`, naming the call and why. Nothing was done for
@@ -263,16 +283,19 @@ recorded in `~/.zavora/read-records.db`, so an `edit_file` held after a
 | `--session-backend sqlite` | The configured database (`--session-db-url`), as every session |
 | `memory` (the default) | A copy in `~/.zavora/held-sessions/<project>.db` (one file per project, named by the SHA-256 of the project root), written when the run stops with held calls; the session and its read records are removed once none of its calls is left, and the file once it keeps no session. The run says so on stderr |
 
-`resume`, and the next `ask` of the session, continue from the kept copy. A new
-`ask` while a call of the session waits for a decision is not sent: it lists the
-waiting calls and exits with `20` without a model call. A
+`resume`, and the next `ask` of the session, continue from the kept copy. While
+a call of the session waits for a decision, neither a new `ask` nor `resume`
+continues it, with `--always-approve`, `--approve-tool` or `--mode auto` too: a
+held call runs only on its own decision. Each lists the waiting calls and exits
+with `20` without a model call. A
 `resume` whose session holds nothing to resume — no stored history in this
 project, or no held call left in it — fails before any model call with exit
 code `11` and says which.
 
-`--always-approve` still answers every call (a retry outside the sandbox
+`--always-approve` still answers every new call (a retry outside the sandbox
 excepted, see [`SANDBOX.md`](SANDBOX.md)), and `--approve-tool PATTERN` answers
-the calls the mode holds, so a run with either holds less. A call held by an
+the new calls the mode holds, so a run with either holds less; neither answers a
+call already held. A call held by an
 `always_ask` rule, or an edit of a protected path, is held even with
 `--approve-tool`, for an explicit decision.
 

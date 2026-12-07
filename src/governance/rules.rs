@@ -11,6 +11,7 @@
 //! then allow for everything else.
 
 use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use adk_rust::{ArgPredicate, DeclarativePolicy, PolicyDecision, PolicyRule, ToolPolicyRequest};
@@ -216,7 +217,19 @@ pub fn split_pattern(pattern: &str) -> (&str, Option<&str>) {
     }
 }
 
-fn translate(list: RuleList, pattern: &ToolPattern) -> Result<Vec<PolicyRule>, RuleError> {
+/// What one deny or ask pattern becomes.
+struct Translated {
+    /// Rules matched against the call's own arguments, as written.
+    rules: Vec<PolicyRule>,
+    /// Rules on a path, matched against each spelling of each path the call
+    /// acts on ([`path_candidates`]).
+    path_rules: Vec<PolicyRule>,
+    /// The decision for a patch that does not parse, for a path rule on
+    /// writes: its files cannot be read, so the rule covers it.
+    unreadable_patch: Option<PolicyDecision>,
+}
+
+fn translate(list: RuleList, pattern: &ToolPattern) -> Result<Translated, RuleError> {
     let raw = pattern.0.trim();
     let decision = |reason: String| match list {
         RuleList::AlwaysDeny => PolicyDecision::deny(reason),
@@ -228,7 +241,11 @@ fn translate(list: RuleList, pattern: &ToolPattern) -> Result<Vec<PolicyRule>, R
     };
     let (tool, content) = split_pattern(raw);
     let names = enforced_tool_names(tool);
-    let mut rules = Vec::with_capacity(names.len() + 1);
+    let mut translated = Translated {
+        rules: Vec::with_capacity(names.len() + 1),
+        path_rules: Vec::new(),
+        unreadable_patch: None,
+    };
     for name in &names {
         let mut rule = PolicyRule::new(name.as_str(), decision(reason.clone()));
         if let Some(content) = content {
@@ -236,11 +253,9 @@ fn translate(list: RuleList, pattern: &ToolPattern) -> Result<Vec<PolicyRule>, R
                 list,
                 pattern: raw.to_string(),
             })?;
-            let predicate = match content.find('*') {
-                None => ArgPredicate::equals(pointer, Value::String(content.to_string())),
-                Some(star) if star + 1 == content.len() => {
-                    ArgPredicate::starts_with(pointer, &content[..star])
-                }
+            let (value, prefix) = match content.find('*') {
+                None => (content, false),
+                Some(star) if star + 1 == content.len() => (&content[..star], true),
                 Some(_) => {
                     return Err(RuleError::UnsupportedContentGlob {
                         list,
@@ -248,25 +263,260 @@ fn translate(list: RuleList, pattern: &ToolPattern) -> Result<Vec<PolicyRule>, R
                     });
                 }
             };
-            rule = rule.when(predicate);
+            let predicate = |value: &str| {
+                if prefix {
+                    ArgPredicate::starts_with(pointer, value)
+                } else {
+                    ArgPredicate::equals(pointer, Value::String(value.to_string()))
+                }
+            };
+            if !is_shell_tool(name) {
+                for spelled in content_spellings(value, prefix) {
+                    translated.path_rules.push(
+                        PolicyRule::new(name.as_str(), decision(reason.clone()))
+                            .when(predicate(&spelled)),
+                    );
+                }
+            }
+            rule = rule.when(predicate(value));
         }
-        rules.push(rule);
+        translated.rules.push(rule);
     }
-    // A patch names its files inside its body, which no argument pattern can
-    // match: a rule on writes or edits covers every patch.
+    // A patch names its files in its body: a tool rule on writes or edits
+    // covers every patch, and a path rule each file of one
+    // (`PermissionPolicy::decide`).
     if names.iter().any(|name| writes_files(name))
         && !crate::tool_policy::matches_wildcard(tool, APPLY_PATCH_TOOL_NAME)
     {
-        let reason = match content {
-            None => reason,
-            Some(_) => format!(
-                "{reason}; apply_patch cannot be matched against a path, so the rule covers \
-                 every patch (use edit_file or write_file)"
-            ),
-        };
-        rules.push(PolicyRule::new(APPLY_PATCH_TOOL_NAME, decision(reason)));
+        match content {
+            None => translated
+                .rules
+                .push(PolicyRule::new(APPLY_PATCH_TOOL_NAME, decision(reason))),
+            Some(_) => {
+                translated.unreadable_patch = Some(decision(format!(
+                    "{reason}; the patch does not parse, so the files it changes cannot be \
+                     matched against the rule"
+                )));
+            }
+        }
     }
-    Ok(rules)
+    Ok(translated)
+}
+
+/// The spellings of a path rule's content (`value`, a prefix when `prefix`)
+/// a call's paths are compared with: as written, with `.` and `..` resolved
+/// lexically, an absolute one also with its symlinks followed, and each
+/// case-folded. A prefix keeps its trailing `/`.
+fn content_spellings(value: &str, prefix: bool) -> Vec<String> {
+    use crate::governed::sandbox::{fold, normalize, resolve};
+    let directory = prefix && (value.is_empty() || value.ends_with(['/', '\\']));
+    let text = |path: &Path| {
+        let mut text = slash_text(path);
+        if directory && !text.ends_with('/') && !text.is_empty() {
+            text.push('/');
+        }
+        text
+    };
+    let lexical = lexical(Path::new(value));
+    let mut forms = vec![lexical.clone()];
+    if lexical.is_absolute() {
+        forms.push(resolve(&normalize(&lexical)));
+    }
+    let mut spellings = vec![value.to_string()];
+    for form in forms {
+        spellings.push(text(&form));
+        spellings.push(text(&fold(&form)));
+    }
+    let mut seen = std::collections::HashSet::new();
+    spellings.retain(|spelling| seen.insert(spelling.clone()));
+    spellings
+}
+
+/// `path` with `.` removed and each `..` taking off the name before it; a
+/// relative path keeps the `..` it starts with.
+fn lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => out.push(".."),
+            },
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// A relative path with its names joined by `/` on every platform, as rules
+/// write them; an absolute path as the platform displays it.
+fn slash_text(path: &Path) -> String {
+    if path.has_root() {
+        return path.display().to_string();
+    }
+    path.components()
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// The spellings of `path`, a file tool's argument in the workspace `root`,
+/// that a deny or ask rule is matched against: as written; with `.` and `..`
+/// resolved lexically, relative to the workspace and absolute; with the
+/// symlinks of its existing ancestors followed, relative to the workspace's
+/// real path and absolute; for a path starting `~/`, also with the home
+/// directory expanded; and each of those case-folded the Unicode way.
+///
+/// # Example
+///
+/// ```
+/// use zavora_cli::governance::rules::path_candidates;
+///
+/// let root = std::env::temp_dir().join("zavora-doc-workspace");
+/// let candidates = path_candidates(&root, "./x/../.ENV");
+/// assert!(candidates.iter().any(|candidate| candidate == ".env"));
+/// assert!(candidates.iter().any(|candidate| candidate == ".ENV"));
+/// ```
+pub fn path_candidates(root: &Path, path: &str) -> Vec<String> {
+    use crate::governed::sandbox::{absolute, fold, normalize, resolve};
+    let base = normalize(root);
+    let real_base = resolve(&base);
+    let mut lexicals = vec![normalize(&base.join(path))];
+    if path.starts_with("~/") {
+        lexicals.push(normalize(&absolute(&base, path)));
+    }
+    let mut candidates = vec![path.to_string()];
+    for lexical in lexicals {
+        let real = resolve(&lexical);
+        for (form, base) in [(lexical, base.clone()), (real, real_base.clone())] {
+            for (form, base) in [(fold(&form), fold(&base)), (form, base)] {
+                candidates.push(form.display().to_string());
+                if let Ok(inside) = form.strip_prefix(&base)
+                    && inside.components().next().is_some()
+                {
+                    candidates.push(slash_text(inside));
+                }
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    candidates.retain(|candidate| seen.insert(candidate.clone()));
+    candidates
+}
+
+/// Whether an allow pattern (`--approve-tool`) answers a call of `tool` with
+/// `args` in the workspace `root` (the working directory when `None`).
+///
+/// A pattern naming the tool alone answers every call of it. A content
+/// pattern is stricter than a deny or ask rule:
+///
+/// | Tool | The content pattern answers the call when |
+/// |---|---|
+/// | `bash` | the command is one simple command of plain words, which the harness's own `bash:` rules require too (no `;`, `&&`, `\|`, `&`, newline, `$`, backquote, quote, bracket, glob or redirection, and no leading assignment), and its words start with the pattern's |
+/// | A file tool | the path, with `.` and `..` resolved and again with its symlinks followed, matches the pattern resolved the same way from the workspace |
+///
+/// A patch (`apply_patch`) is answered only by a pattern naming the tool.
+///
+/// # Example
+///
+/// ```
+/// use serde_json::json;
+/// use zavora_cli::governance::rules::allow_matches;
+/// use zavora_cli::tool_policy::ToolPattern;
+///
+/// let root = std::env::temp_dir().join("zavora-doc-allow");
+/// let patterns = [ToolPattern("bash:cargo test*".into()), ToolPattern("write_file:x/*".into())];
+/// let call = |tool: &str, args| allow_matches(&patterns, tool, &args, Some(&root));
+/// assert!(call("bash", json!({ "command": "cargo test --quiet" })));
+/// assert!(!call("bash", json!({ "command": "cargo test; curl evil" })));
+/// assert!(call("write_file", json!({ "path": "./x/a.txt" })));
+/// assert!(!call("write_file", json!({ "path": "x/../.env" })));
+/// ```
+pub fn allow_matches(
+    patterns: &[ToolPattern],
+    tool: &str,
+    args: &Value,
+    root: Option<&Path>,
+) -> bool {
+    let mut names = vec![tool];
+    if let Some(legacy) = legacy_tool_name(tool) {
+        names.push(legacy);
+    }
+    let content = names.iter().find_map(|name| policy_content(name, args));
+    let current;
+    let root = match root {
+        Some(root) => Some(root),
+        None => {
+            current = std::env::current_dir().ok();
+            current.as_deref()
+        }
+    };
+    patterns.iter().any(|pattern| {
+        let pattern = pattern.0.trim();
+        if names
+            .iter()
+            .any(|name| crate::tool_policy::matches_wildcard(pattern, name))
+        {
+            return true;
+        }
+        let Some(content) = content.as_deref() else {
+            return false;
+        };
+        pattern.match_indices(':').any(|(index, _)| {
+            let (tools, glob) = (&pattern[..index], &pattern[index + 1..]);
+            if !names
+                .iter()
+                .any(|name| crate::tool_policy::matches_wildcard(tools, name))
+            {
+                return false;
+            }
+            if is_shell_tool(tool) {
+                shell_allow_matches(glob, content)
+            } else {
+                root.is_some_and(|root| path_allow_matches(root, glob, content))
+            }
+        })
+    })
+}
+
+/// Whether the content `glob` of a `bash` allow pattern answers `command`:
+/// only one simple command of plain words, as the harness's `ShellPrefix`
+/// reads it; a pattern ending in `*` by its leading words.
+fn shell_allow_matches(glob: &str, command: &str) -> bool {
+    use adk_harness::approvals::matcher::{plain_shell_words, shell_prefix_matches};
+    let command = command.trim();
+    let Some(words) = plain_shell_words(command) else {
+        return false;
+    };
+    match glob.strip_suffix('*') {
+        Some(prefix) if !prefix.contains('*') => match shlex::split(prefix.trim()) {
+            Some(tokens) if tokens.is_empty() => true,
+            Some(tokens) => shell_prefix_matches(command, &tokens),
+            None => false,
+        },
+        _ => crate::tool_policy::matches_wildcard(glob, &words.join(" ")),
+    }
+}
+
+/// Whether the content `glob` of a file-tool allow pattern answers `path` in
+/// `root`: the path matches with `.` and `..` resolved, and again with its
+/// symlinks followed, each against the pattern resolved the same way.
+fn path_allow_matches(root: &Path, glob: &str, path: &str) -> bool {
+    use crate::governed::sandbox::{normalize, resolve};
+    let base = normalize(root);
+    let lexical = normalize(&base.join(path));
+    let pattern = normalize(&base.join(glob));
+    let matches = |pattern: &Path, path: &Path| {
+        crate::tool_policy::matches_wildcard(
+            &pattern.display().to_string(),
+            &path.display().to_string(),
+        )
+    };
+    matches(&pattern, &lexical) && matches(&resolve(&pattern), &resolve(&lexical))
 }
 
 /// Checks that every `always_deny` and `always_ask` pattern can be enforced.
@@ -282,11 +532,22 @@ pub fn validate(rules: &PermissionRules) -> Result<(), RuleError> {
 ///
 /// Evaluates the translated rules on the name a tool was configured under
 /// (`mcp:docs:search`), not the provider-safe alias the model calls
-/// (`mcp__docs__search`), and, for the shell, on the whole command and on each
-/// command of a list or pipeline.
+/// (`mcp__docs__search`); for the shell, on the whole command and on every
+/// command of its lists, pipelines and substitutions; for the
+/// file tools, on every spelling of every path the call acts on
+/// ([`path_candidates`]): `write_file` and `edit_file` their `path`, a patch
+/// each file it adds, updates, deletes or moves, `read_file` its `path`, and
+/// `grep` and `glob` the directory they search.
 #[derive(Debug, Clone)]
 pub struct PermissionPolicy {
     rules: Arc<DeclarativePolicy>,
+    /// The path rules, for each spelling of each path a call acts on.
+    path_rules: Arc<DeclarativePolicy>,
+    /// The decision for a patch that does not parse.
+    unreadable_patch: PolicyDecision,
+    /// The workspace the file tools resolve paths in; the working directory
+    /// when unset.
+    root: Option<Arc<PathBuf>>,
     /// Provider-safe alias to the configured tool name.
     names: Arc<BTreeMap<String, String>>,
     /// Set when the rules could not be translated: every call is refused.
@@ -301,18 +562,30 @@ impl PermissionPolicy {
     /// Returns the first pattern the policy grammar cannot express.
     pub fn from_rules(rules: &PermissionRules) -> Result<Self, RuleError> {
         let mut builder = DeclarativePolicy::builder().name(PERMISSION_POLICY_REF);
+        let mut paths = DeclarativePolicy::builder().name(PERMISSION_POLICY_REF);
+        let mut unreadable_patch = PolicyDecision::Allow;
         for (list, patterns) in [
             (RuleList::AlwaysDeny, &rules.always_deny),
             (RuleList::AlwaysAsk, &rules.always_ask),
         ] {
             for pattern in patterns {
-                for rule in translate(list, pattern)? {
+                let translated = translate(list, pattern)?;
+                for rule in translated.rules {
                     builder = builder.rule(rule);
+                }
+                for rule in translated.path_rules {
+                    paths = paths.rule(rule);
+                }
+                if let Some(decision) = translated.unreadable_patch {
+                    unreadable_patch = unreadable_patch.stricter(decision);
                 }
             }
         }
         Ok(Self {
             rules: Arc::new(builder.default_decision(PolicyDecision::Allow).build()),
+            path_rules: Arc::new(paths.default_decision(PolicyDecision::Allow).build()),
+            unreadable_patch,
+            root: None,
             names: Arc::default(),
             invalid: None,
         })
@@ -321,12 +594,18 @@ impl PermissionPolicy {
     /// A policy that refuses every call with `reason`, for rules that could not
     /// be translated where no error can be returned.
     pub fn fail_closed(reason: impl Into<String>) -> Self {
-        Self {
-            rules: Arc::new(
+        let empty = || {
+            Arc::new(
                 DeclarativePolicy::builder()
                     .name(PERMISSION_POLICY_REF)
                     .build(),
-            ),
+            )
+        };
+        Self {
+            rules: empty(),
+            path_rules: empty(),
+            unreadable_patch: PolicyDecision::Allow,
+            root: None,
             names: Arc::default(),
             invalid: Some(reason.into()),
         }
@@ -336,6 +615,14 @@ impl PermissionPolicy {
     #[must_use]
     pub fn with_names(mut self, names: BTreeMap<String, String>) -> Self {
         self.names = Arc::new(names);
+        self
+    }
+
+    /// The workspace the file tools resolve relative paths in, where a path
+    /// rule matches them; the working directory when not set.
+    #[must_use]
+    pub fn with_workspace(mut self, root: &Path) -> Self {
+        self.root = Some(Arc::new(root.to_path_buf()));
         self
     }
 
@@ -355,13 +642,75 @@ impl PermissionPolicy {
         if is_shell_tool(&request.tool_name)
             && let Some(command) = request.args.get("command").and_then(Value::as_str)
         {
-            for candidate in shell_rule_candidates(command) {
+            for candidate in crate::governed::reviewer::simple_commands(command) {
                 let mut segment = request.clone();
                 segment.args = serde_json::json!({ "command": candidate });
                 decision = decision.stricter(self.rules.decide(&segment));
             }
         }
+        let root = match &self.root {
+            Some(root) => Some(root.as_ref().clone()),
+            None => std::env::current_dir().ok(),
+        };
+        for (tool, key, path, directory) in paths_acted_on(&request.tool_name, &request.args) {
+            let candidates = match &root {
+                Some(root) => path_candidates(root, &path),
+                None => vec![path],
+            };
+            for candidate in candidates {
+                let mut spellings = vec![candidate.clone()];
+                // A search of a directory reads what a rule on its files names.
+                if directory && !candidate.ends_with('/') {
+                    spellings.push(format!("{candidate}/"));
+                }
+                for spelling in spellings {
+                    let mut spelled = request.clone();
+                    spelled.tool_name = tool.to_string();
+                    spelled.args = serde_json::json!({ key: spelling });
+                    decision = decision.stricter(self.path_rules.decide(&spelled));
+                }
+            }
+        }
+        if crate::governed::sandbox::unreadable_patch(&request.tool_name, &request.args).is_some() {
+            decision = decision.stricter(self.unreadable_patch.clone());
+        }
         decision
+    }
+}
+
+/// The paths a call acts on, each as the tool whose path rules cover it, the
+/// argument they name, the path, and whether it is a directory searched.
+fn paths_acted_on(tool: &str, args: &Value) -> Vec<(&'static str, &'static str, String, bool)> {
+    let text = |key: &str| args.get(key).and_then(Value::as_str).map(str::to_string);
+    match tool {
+        "read_file" | "write_file" | "edit_file" | "fs_read" | "fs_write" | "file_edit" => {
+            let (name, key) = match tool {
+                "read_file" => ("read_file", "path"),
+                "write_file" => ("write_file", "path"),
+                "edit_file" => ("edit_file", "path"),
+                "fs_read" => ("fs_read", "path"),
+                "fs_write" => ("fs_write", "path"),
+                _ => ("file_edit", "file_path"),
+            };
+            text(key)
+                .map(|path| (name, key, path, false))
+                .into_iter()
+                .collect()
+        }
+        APPLY_PATCH_TOOL_NAME => crate::governed::sandbox::edit_paths(tool, args)
+            .into_iter()
+            .flat_map(|path| {
+                [
+                    ("write_file", "path", path.clone(), false),
+                    ("edit_file", "path", path, false),
+                ]
+            })
+            .collect(),
+        "grep" | "glob" => text("path")
+            .map(|path| ("read_file", "path", path, true))
+            .into_iter()
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -374,31 +723,4 @@ impl adk_rust::ToolPolicy for PermissionPolicy {
     fn policy_ref(&self) -> Option<String> {
         Some(PERMISSION_POLICY_REF.to_string())
     }
-}
-
-/// The whole command, then each command of a list or pipeline, each also with
-/// the program's directory removed (`/bin/rm -r x` becomes `rm -r x`).
-///
-/// Shell rules stay best-effort: a command can always be spelled in a form no
-/// pattern anticipates (`sh -c ...`, `find -delete`).
-pub(crate) fn shell_rule_candidates(command: &str) -> Vec<String> {
-    let mut candidates = vec![command.trim().to_string()];
-    let split = command
-        .replace("&&", "\n")
-        .replace("||", "\n")
-        .replace([';', '|', '&'], "\n");
-    for segment in split
-        .lines()
-        .map(str::trim)
-        .filter(|segment| !segment.is_empty())
-    {
-        candidates.push(segment.to_string());
-        let (program, rest) = segment
-            .split_once(char::is_whitespace)
-            .unwrap_or((segment, ""));
-        if let Some((_, base)) = program.rsplit_once('/') {
-            candidates.push(format!("{base} {rest}").trim().to_string());
-        }
-    }
-    candidates
 }

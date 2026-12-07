@@ -175,10 +175,19 @@ zavora-cli --session-id mcp-ci approvals approve 1
 The approval is bound to the exact call (agent, tool, publisher, arguments), to
 the session and to the project `mcp serve` runs in (its git root, or its
 directory), which the tool error names; it is spent by the call it approves.
-It is also bound to the directory `mcp serve` works in, where the call's
-relative paths resolve: the repeated call through an `mcp serve` started in
-another directory of the project fails with an error naming the directory to
-run from, and the approval stays for it. No session history is
+`approvals approve` and `deny` name the directory the client calls again
+through. The decision is also bound to the directory `mcp serve` works in,
+where the call's relative paths resolve: the repeated call through an `mcp
+serve` started in another directory of the project is refused with a
+`tool.forbidden` error naming the directory to run from, and the decision stays
+for it.
+
+A denial answers the client's next identical call in every mode: an `mcp serve`
+started with `--mode auto`, or with `--approve-tool` naming the tool, refuses it
+with the person's denial instead of running it, and refuses the same call again
+for as long as that process runs. A later `mcp serve` process decides an
+identical call afresh, under its mode.
+No session history is
 involved: the client's repeated call takes the decision from
 `~/.zavora/approvals.db`. A session made for the process (`mcp-<time>-<pid>`)
 ends with it, and the tool error says so; start `mcp serve` with `--session-id`

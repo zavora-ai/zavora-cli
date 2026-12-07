@@ -250,15 +250,63 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
   `\git`, `sh -o errexit -c '...'`), nor a command whose program or `rm`
   operands the shell spells (`$x`, `$(...)`, `${IFS}`, a glob), and
   `--approve-tool` never answers an `always_ask` rule or an edit of a
-  protected path. Dry runs (`git clean -n`, `git push --dry-run`, `npm`,
-  `pnpm`, `yarn` or `cargo publish --dry-run`) reach the reviewer unless
-  another part of the command counts. `docs/APPROVAL_REVIEWER.md` lists every
-  category.
+  protected path. A forced `git checkout` or `git switch`, a forced, moved or
+  copied-over branch, `git worktree remove --force`, `git reflog expire`, `git
+  gc --prune`, `git update-ref -d` and `git tag -d` go to the person too. Dry
+  runs (`git clean -n`, `git push --dry-run`, `npm` or `pnpm publish
+  --dry-run`, `cargo publish --dry-run`) reach the reviewer unless another part
+  of the command counts; their options are read as the program parses them
+  (`git clean -e -n`, `-fdxen`, `--dry-run --no-dry-run` and `npm publish
+  --dry-run=false` are not dry runs), and `yarn publish --dry-run` is not
+  excepted. `docs/APPROVAL_REVIEWER.md` lists every category.
+- An `apply_patch` whose file header is indented (a space, a tab or a no-break
+  space) is judged on the file it writes: protected paths are read from the
+  patch by the parser `apply_patch` itself uses, so such a patch of
+  `.mcp.json`, `.zavora/config.toml`, `.agents/` or `GEMINI.md` asks, in AUTO
+  and with `--approve-tool apply_patch` too, and its listing names the file. A
+  patch the parser cannot read is refused before anything runs. A path
+  starting with `~/` is judged both in the workspace and in your home
+  directory.
 - An approved held call acts only on the files it was held for: a call held
   in a subdirectory is resumed only from that directory, by `approvals
   resume`, `server serve`, `mcp serve` and background agents alike, so an
   approved write of `notes.md` in `repo/sub` can no longer land on
-  `repo/notes.md` when resumed from the root.
+  `repo/notes.md` when resumed from the root. A denied or undecided call is
+  held to its directory the same way.
+- A decision answers its held call in every mode. A call the person denied is
+  never run, even when the session continues in AUTO, with `--approve-tool`
+  naming the tool or `--always-approve`, through `server serve`, `mcp serve` or
+  a background agent; the same call made again later in that run is refused.
+  A call waiting for a decision runs only on it: `approvals resume` and a new
+  `ask` exit 20, and the server answers `409`, whatever the flags. An approval
+  ends with its hold, so a leftover one no longer answers a later identical
+  call.
+- A deny or ask rule on a path matches every spelling of every path a call
+  acts on: as written, with `.` and `..` resolved, absolute, through symlinks
+  (a link to a file not yet created included), and case-folded. So
+  `always_deny = ["write_file:.env"]` and `/permissions deny write_file:.env`
+  refuse `./.env`, `src/../.env`, the absolute path and `.ENV`; a rule on
+  `read_file` covers `grep` and `glob` searching that directory; and a path
+  rule covers each file of an `apply_patch`, a move's destination included,
+  instead of every patch. Shell deny and ask rules match every command of a
+  list, pipeline, subshell, group and substitution (`$(...)`, backquotes,
+  `<(...)`), and the program a wrapper or `sh -c` runs. Session `/deny` rules
+  are matched the same way, beyond the harness's single-spelling match.
+- An allow answers only what it names. `--approve-tool bash:PREFIX*` (and a
+  `bash:` content pattern in `always_allow` or `/permissions allow`) answers
+  one simple command of plain words starting with the prefix, as the harness's
+  standing rules do: a list, pipeline, substitution, redirection, quote or `$`
+  falls through to asking. A path pattern in `--approve-tool` answers only when
+  the path, with `.` and `..` resolved and again through its symlinks, matches;
+  a standing path prefix that is not a directory needs the path inside the
+  workspace without `..`; a multi-file patch is answered only by a pattern
+  naming `apply_patch` or a standing directory rule covering every file.
+- Zavora's protected names (`.zavora/`, `.agents/`, `.mcp.json`, `GEMINI.md`,
+  and the rest of `docs/SANDBOX.md`'s list) are protected in every directory of
+  the workspace, not only at its root: Zavora reads them from the directory it
+  starts in. Edits of a subdirectory's `.zavora/` ask, its `.zavora/rag/` is
+  refused, the sandbox keeps existing ones read-only four directories deep, and
+  on macOS a command cannot create one at any depth or in any case.
 - A trusted project's `[sandbox] extra_read` may name only paths inside the
   project; a path outside it (`~/`, absolute, `..`, or a link that leads out)
   is ignored and named, so a cloned repository cannot grant reads of your
@@ -331,6 +379,23 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
 - `T` in classic chat remembers its rule for the session.
 - `capability_enable` runs once its call is approved.
 - The classic banner and team receipts report ADK-Rust 3.0.0.
+- `/v1/ask` through a server in another directory of the project than the one a
+  session's call was held in answers `400` naming it, like the resume, and
+  changes nothing; before, it answered `200` "No textual response", dropped the
+  prompt and the session's kept copy and read records. A run that fails before
+  answering reports the failure instead of "No textual response".
+- A new `ask` from another directory while a call waits for a decision exits
+  `42` naming the directory, as for a decided call, and the hint after it says
+  to run from that directory. `mcp serve` labels the refusal `tool.forbidden`,
+  and `approvals approve` and `deny` of an `mcp serve` call name the directory
+  the client calls again through.
+- `approvals list` reports calls held while the project was at another path
+  only in the moved project, and a call held in a renamed subdirectory with a
+  note that does not contradict the listing.
+- `approvals approve`, `deny` and a refused `approvals resume` create nothing
+  in the working directory.
+- The background-agent depth and active-children limits are input errors (exit
+  `42`) saying how to free a slot or raise the limit, not internal errors.
 
 ### Changed
 

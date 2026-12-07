@@ -89,6 +89,15 @@ approval for ([`GOVERNED_CORE.md`](GOVERNED_CORE.md)), instead of refusing it. T
    carries on. A run that holds calls again answers `409` again, and an approved
    call that does not complete answers `422`.
 
+A decision answers its call in every mode: a denied call is never run, even by a
+server started with `--mode auto` or `--approve-tool` naming the tool, and the
+same call made again later in the resumed run is refused with the person's
+denial. A call still waiting for a decision is never answered by the server's
+mode or flags either: while one waits, `/v1/ask` and the resume answer `409`.
+An approval lasts only as long as the hold it was given for: a session that no
+longer holds the call (its history gone, or the call answered) drops it, so a
+later identical call is asked about again.
+
 With the [approval reviewer](APPROVAL_REVIEWER.md) on (`--reviewer` when the
 server starts, or `[reviewer]` in its profile), the reviewer answers a held call
 before step 1: an approval runs it within the request, a denial is reported to
@@ -114,9 +123,11 @@ arguments — and to the session it was held in.
 
 A held call also records the server's working directory, against which its
 relative paths resolve, and only a server (or `zavora-cli approvals resume`)
-working in that directory resumes it: a server started in another directory of
-the project answers `400` naming the directory, for a resume or for a new
-prompt that would resume the call, before any model call. Each listed call
+working in that directory resumes it, whatever its decision (a denied call
+included): a server started in another directory of the project answers `400`
+naming the directory, for a resume or for a new prompt to the session, before
+any model call and without changing the session, its kept copy, its read records
+or the call's decision. Each listed call
 carries `directory` and, for a file tool, `paths`
 ([`HEADLESS.md`](HEADLESS.md#held-calls)).
 
@@ -182,8 +193,9 @@ entry that held one names the kinds in `redacted`
 `GET /v1/approvals` lists them the same way. `id`, the SHA-256 of the real
 fingerprint, names the call in a URL. A fingerprint carries
 the call's whole arguments, so it is not used in paths. A new prompt to a
-session whose calls wait for a decision answers `409` before any model call,
-with an empty `answer`, as a headless `ask` exits with `20`.
+session whose calls wait for a decision, or its resume, answers `409` before
+any model call, with an empty `answer`, as a headless `ask` exits with `20`; a
+call held in another directory answers `400` first.
 
 ### `GET /v1/approvals?session_id=S&user_id=U`
 
@@ -207,8 +219,9 @@ An approval is refused while the kill switch is on; a denial is recorded.
 Continues session `{id}`; the optional body names the user (`{"user_id": "…"}`).
 Response: the `/v1/ask` response, or `409` when calls are held again, including
 a call an earlier 2.2.0 build held, which the resume holds again under the
-project. A server working in another directory than the one an approved or
-undecided call was held in answers `400`, naming that directory. A session
+project, and while a call of the session waits for a decision. A server
+working in another directory than the one a call was held in (approved, denied
+or undecided) answers `400`, naming that directory. A session
 with nothing to resume answers `404` without a model call: one the server has
 neither in its sessions nor in a kept copy, or one with no held call left; its
 `error` names no file on the server. An approved call that does not complete
@@ -226,7 +239,7 @@ approval is used up.
 | `401` | A token is configured and the request does not present it |
 | `403` | A decision on a server without `ZAVORA_SERVER_AUTH_TOKEN`; an output guardrail refusal |
 | `404` | No such held call in the named session; resuming a session with nothing to resume |
-| `409` | The run held calls for approval |
+| `409` | The run held calls for approval; a prompt or resume while a call of the session waits for a decision |
 | `422` | A resumed approved call did not complete |
 | `500` | The run or the approval store failed |
 | `503` | The kill switch is on (asks, resumes and approvals) |

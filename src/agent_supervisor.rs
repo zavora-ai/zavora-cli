@@ -527,18 +527,22 @@ impl AgentRunStore {
             None => None,
         };
         let depth = parent.as_ref().map_or(0, |run| run.depth + 1);
+        // Limits the person set, not failures: exit 42 with what to do.
         if depth > policy.max_depth {
-            bail!(
-                "agent depth {depth} exceeds configured maximum {}",
+            return Err(crate::error::input_error(format!(
+                "agent depth {depth} exceeds configured maximum {}; spawn from a shallower run, \
+                 or raise ZAVORA_AGENT_MAX_DEPTH",
                 policy.max_depth
-            );
+            )));
         }
         let active = self.active_count(request.parent_run_id.as_deref()).await?;
         if active >= policy.max_active_children {
-            bail!(
-                "active child limit reached ({active}/{})",
+            return Err(crate::error::input_error(format!(
+                "active child limit reached ({active}/{}): a running or waiting run holds each \
+                 slot. Let one finish, resume or cancel one (`zavora-cli agents list` shows \
+                 them), or raise ZAVORA_AGENT_MAX_ACTIVE",
                 policy.max_active_children
-            );
+            )));
         }
 
         let now = now_i64();
@@ -1936,11 +1940,16 @@ mod tests {
                 &policy,
             )
             .await;
+        // A limit the person set: an input error (exit 42) saying what to do.
+        let error = second.unwrap_err();
         assert!(
-            second
-                .unwrap_err()
-                .to_string()
-                .contains("active child limit")
+            error.to_string().contains("active child limit")
+                && error.to_string().contains("ZAVORA_AGENT_MAX_ACTIVE"),
+            "{error}"
+        );
+        assert_eq!(
+            crate::error::categorize_error(&error),
+            crate::error::ErrorCategory::Input
         );
         store.mark_cancelled(&first.id).await.unwrap();
     }
