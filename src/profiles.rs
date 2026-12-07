@@ -94,9 +94,10 @@ pub fn run_profiles_show(cfg: &RuntimeConfig) -> Result<()> {
     println!("Telemetry enabled: {}", cfg.telemetry_enabled);
     println!("Telemetry path: {}", cfg.telemetry_path);
     println!(
-        "Guardrails: input_mode={:?} output_mode={:?} terms={} redact_replacement={}",
+        "Guardrails: input_mode={:?} output_mode={:?} tool_result_mode={:?} terms={} redact_replacement={}",
         cfg.guardrail_input_mode,
         cfg.guardrail_output_mode,
+        cfg.guardrail_tool_result_mode,
         cfg.guardrail_terms.len(),
         cfg.guardrail_redact_replacement
     );

@@ -401,7 +401,8 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
             "retrieval_backend": format!("{:?}", cfg.retrieval_backend),
             "telemetry_enabled": cfg.telemetry_enabled,
             "guardrail_input_mode": guardrail_mode_label(cfg.guardrail_input_mode),
-            "guardrail_output_mode": guardrail_mode_label(cfg.guardrail_output_mode)
+            "guardrail_output_mode": guardrail_mode_label(cfg.guardrail_output_mode),
+            "guardrail_tool_result_mode": guardrail_mode_label(cfg.guardrail_tool_result_mode)
         }),
     );
 

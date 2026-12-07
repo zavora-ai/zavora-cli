@@ -79,6 +79,9 @@ pub struct RuntimeConfig {
     pub telemetry_path: String,
     pub guardrail_input_mode: GuardrailMode,
     pub guardrail_output_mode: GuardrailMode,
+    /// How secrets in tool results are handled (`redact` by default); see
+    /// [`crate::guardrail::secrets::SecretGuard`].
+    pub guardrail_tool_result_mode: GuardrailMode,
     pub guardrail_terms: Vec<String>,
     pub guardrail_redact_replacement: String,
     pub mcp_servers: Vec<McpServerConfig>,
@@ -148,6 +151,9 @@ pub struct ProfileConfig {
     pub telemetry_path: Option<String>,
     pub guardrail_input_mode: Option<GuardrailMode>,
     pub guardrail_output_mode: Option<GuardrailMode>,
+    /// Secrets in tool results: `redact` (default), `block`, `observe` or
+    /// `disabled`. A project profile may only make it stricter.
+    pub guardrail_tool_result_mode: Option<GuardrailMode>,
     #[serde(default)]
     pub guardrail_terms: Vec<String>,
     pub guardrail_redact_replacement: Option<String>,
@@ -825,6 +831,7 @@ fn sqlite_url_stays_inside(url: &str, workspace: &Path) -> bool {
 /// | `mcp_servers[].auth_bearer_env`, `mcp_servers[].oauth` | Ignored; the server itself is kept |
 /// | An MCP server with the name of a user server | Ignored; the user's definition stays |
 /// | `tool_confirmation_mode`, `mode`, `guardrail_input_mode`, `guardrail_output_mode` | Only when stricter than the user's |
+/// | `guardrail_tool_result_mode` | Only when stricter than the user's, whose default is `redact` (`block` > `redact` > `observe` > `disabled`) |
 /// | `sandbox` | Only to restrict (`crate::governance::sandbox::tighten`) |
 /// | `session_db_url`, `telemetry_path`, `retrieval_doc_path` | Only when the path stays inside the project |
 /// | `rag_store` | `project`, `user`, or a directory inside the project |
@@ -872,6 +879,7 @@ pub fn tighten_project_profile(
         telemetry_path,
         guardrail_input_mode,
         guardrail_output_mode,
+        guardrail_tool_result_mode,
         guardrail_terms,
         guardrail_redact_replacement,
         mcp_servers,
@@ -986,6 +994,18 @@ pub fn tighten_project_profile(
             } else {
                 ignored.push(key.to_string());
             }
+        }
+    }
+    // Tool results are screened by default, so a project's `observe` or
+    // `disabled` loosens the user's unset (`redact`) mode and is ignored.
+    if let Some(mode) = guardrail_tool_result_mode {
+        let current = base
+            .guardrail_tool_result_mode
+            .unwrap_or(GuardrailMode::Redact);
+        if guardrail_rank(mode) >= guardrail_rank(current) {
+            base.guardrail_tool_result_mode = Some(mode);
+        } else {
+            ignored.push("guardrail_tool_result_mode".to_string());
         }
     }
 
@@ -1661,6 +1681,10 @@ pub fn resolve_runtime_config_with_agents(
             .guardrail_output_mode
             .or(profile.guardrail_output_mode)
             .unwrap_or(GuardrailMode::Disabled),
+        guardrail_tool_result_mode: cli
+            .guardrail_tool_result_mode
+            .or(profile.guardrail_tool_result_mode)
+            .unwrap_or(GuardrailMode::Redact),
         guardrail_terms,
         guardrail_redact_replacement: cli
             .guardrail_redact_replacement

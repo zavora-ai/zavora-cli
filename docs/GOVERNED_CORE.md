@@ -129,6 +129,12 @@ allow the call.
 [`MODES.md`](MODES.md#standing-approvals) covers standing approvals, the card
 and `/permissions`.
 
+Listings of held calls, the approval card and the `mcp serve` elicitation show a
+call's arguments with secrets redacted and say so; `E` is off for such a call,
+and the decision binds to the real arguments. Every result the worker's tools
+return, and every result `mcp serve` sends a client, is screened for secrets
+first ([`GUARDRAIL_POLICY.md`](GUARDRAIL_POLICY.md#secrets-in-tool-results)).
+
 Team members (`zavora-cli teams run`) are plain agents, so standing rules do not
 apply to them; their approval card offers `Y`, `T` and `N`, and `E` for a
 governed team relationship ([`TEAMS.md`](TEAMS.md)).

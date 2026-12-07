@@ -14,18 +14,24 @@
 //! tools; this session for edits); `T` remembers the same rule for this
 //! session only ([`super::rules`]). A rule never answers a deny or a permission
 //! rule's ask.
+//!
+//! The card shows the call's arguments with secrets redacted ([`redacted_view`])
+//! and says so; the call still runs with, and the decision binds to, the real
+//! arguments. Editing (`E`) is off for such a call, since the person would edit
+//! placeholders rather than the values.
 
 use std::sync::Arc;
 
 use adk_harness::{
-    ApprovalPrompt, ApprovalPrompter, PromptAnswer, RuleOwner, StandingDecision, StandingRuleStore,
-    SuggestedScope,
+    ApprovalPrompt, ApprovalPrompter, PromptAnswer, RENDERED_CALL_MAX_BYTES, RenderedCall,
+    RuleOwner, StandingDecision, StandingRuleStore, SuggestedScope,
 };
 use adk_rust::SubjectKind;
 use adk_rust::principal::SubjectRef;
 use serde_json::Value;
 
 use crate::governance::rules::{PermissionPolicy, legacy_tool_name};
+use crate::guardrail::secrets::{self, SecretKind};
 use crate::tool_policy::ToolPattern;
 use crate::tools::confirming::{self, ApprovalDecision, CardOptions};
 
@@ -134,14 +140,17 @@ impl ZavoraPrompter {
     /// never a flag alone. A person sees it on its own card; a run with nobody
     /// to ask needs `--allow-unsandboxed` and an approval flag together.
     async fn unsandboxed_answer(&self, prompt: &ApprovalPrompt, tool: &str) -> PromptAnswer {
-        let args = &prompt.request.args;
+        // Flags decide on the real arguments; people and messages see them redacted.
+        let real = &prompt.request.args;
+        let view = redacted_view(prompt);
+        let args = &view.args;
         let reason = args
             .get("reason")
             .and_then(Value::as_str)
             .unwrap_or("(no reason given)");
         let command = args.get("command").and_then(Value::as_str).unwrap_or("");
         if !self.can_ask() {
-            if self.allow_unsandboxed && self.flag_answer(tool, args).is_some() {
+            if self.allow_unsandboxed && self.flag_answer(tool, real).is_some() {
                 return PromptAnswer::ApproveOnce;
             }
             return PromptAnswer::Deny {
@@ -153,10 +162,13 @@ impl ZavoraPrompter {
             };
         }
         let agent = crate::governance::approvals::agent_label(&prompt.request);
-        let detail = format!(
+        let mut detail = format!(
             "OUTSIDE THE SANDBOX: runs on the host with your full permissions and network.\n\
              $ {command}\nWhy: {reason}"
         );
+        if !view.kinds.is_empty() {
+            detail.push_str(&format!("\n{}", secrets::card_note(&view.kinds)));
+        }
         let options = CardOptions {
             full_detail: true,
             ..CardOptions::default()
@@ -173,6 +185,48 @@ impl ZavoraPrompter {
                 message: Some("the retry on the host was not approved".to_string()),
             },
         }
+    }
+}
+
+/// A held call as a person sees it: arguments with secrets redacted, and the
+/// harness's rendering redone from them.
+#[derive(Debug, Clone)]
+pub struct CallView {
+    /// The rendering's title line.
+    pub title: String,
+    /// The whole rendered body.
+    pub body: String,
+    /// The redacted arguments.
+    pub args: Value,
+    /// The kinds of secret that were redacted; empty when none.
+    pub kinds: Vec<SecretKind>,
+}
+
+/// The call of `prompt` with secrets redacted, for a card or an elicitation.
+///
+/// The harness's own rendering is marked as shown in full: the person sees
+/// every argument, each secret replaced by `[REDACTED:<kind>]`. The rendering
+/// is redone from the redacted arguments, so a secret inside a string (a
+/// `KEY=value` line in a file's content) is found before escaping hides its
+/// line breaks; the text is screened once more after.
+pub fn redacted_view(prompt: &ApprovalPrompt) -> CallView {
+    let shown = prompt.rendered.expand().to_string();
+    let (args, mut kinds) = secrets::redact_json(&prompt.request.args);
+    let (title, body) = if kinds.is_empty() {
+        (prompt.rendered.title.clone(), shown)
+    } else {
+        let mut request = prompt.request.clone();
+        request.args = args.clone();
+        let rendered = RenderedCall::render(&request, &prompt.isolation, RENDERED_CALL_MAX_BYTES);
+        (rendered.title.clone(), rendered.expand().to_string())
+    };
+    let (body, more) = secrets::redact(&body);
+    kinds.extend(more);
+    CallView {
+        title,
+        body,
+        args,
+        kinds,
     }
 }
 
@@ -236,16 +290,20 @@ impl ApprovalPrompter for ZavoraPrompter {
         let agent = crate::governance::approvals::agent_label(&prompt.request);
         let plan = tool == "exit_plan_mode";
         // The whole body is shown, which is what lets a truncated call be approved.
-        let body = prompt.rendered.expand().to_string();
-        let detail = if plan {
-            plan_view(&args)
+        let view = redacted_view(&prompt);
+        let mut detail = if plan {
+            plan_view(&view.args)
         } else {
-            format!("{}\n{body}", prompt.rendered.title)
+            format!("{}\n{}", view.title, view.body)
         };
+        let redacted = !view.kinds.is_empty();
+        if redacted {
+            detail.push_str(&format!("\n\n{}", secrets::card_note(&view.kinds)));
+        }
         let suggestion = prompt.suggestions.first();
         let options = CardOptions {
             remember: suggestion.is_some() && !plan,
-            edit_args: (!plan)
+            edit_args: (!plan && !redacted)
                 .then(|| serde_json::to_string_pretty(&args).unwrap_or_else(|_| args.to_string())),
             full_detail: plan,
         };

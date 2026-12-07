@@ -1333,3 +1333,296 @@ async fn rag_search_is_read_only_in_every_mode() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Secrets in tool results, listings and cards
+// ---------------------------------------------------------------------------
+
+/// A key-shaped value made at run time, so no key-shaped literal sits in the
+/// repository.
+fn generated_key(prefix: &str, len: usize, seed: u64) -> String {
+    const ALNUM: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let body: String = (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ALNUM[(state % ALNUM.len() as u64) as usize] as char
+        })
+        .collect();
+    // Real keys have both; a fixed tail guarantees it.
+    format!("{prefix}{body}Q7")
+}
+
+/// `text` with the fixture secrets replaced: a failing test prints no secret.
+fn masked(text: &str, secrets: &[&str]) -> String {
+    secrets.iter().fold(text.to_string(), |text, secret| {
+        text.replace(secret, "<secret>")
+    })
+}
+
+/// What the model was sent in its `index`th request.
+fn sent(model: &ScriptedLlm, index: usize) -> String {
+    serde_json::to_string(&model.requests()[index].contents).unwrap()
+}
+
+#[tokio::test]
+async fn secrets_a_file_holds_are_redacted_before_the_next_model_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = generated_key("sk-", 46, 1);
+    let password = "Tr0ub4dor&3x";
+    std::fs::create_dir_all(dir.path().join("config")).unwrap();
+    std::fs::write(
+        dir.path().join("config/settings.yaml"),
+        format!("openai_api_key: {key}\ndatabase:\n  password: {password}\n  host: localhost\n"),
+    )
+    .unwrap();
+    std::fs::write(dir.path().join(".env"), format!("OPENAI_API_KEY={key}\n")).unwrap();
+    let cfg = cfg_in(WorkMode::Ask, "secrets-read");
+    let model = Arc::new(ScriptedLlm::new(
+        "scripted",
+        vec![
+            ScriptedResponse::function_call("read_file", json!({ "path": "config/settings.yaml" })),
+            ScriptedResponse::function_call("read_file", json!({ "path": ".env" })),
+            ScriptedResponse::text("done"),
+        ],
+    ));
+    let agent = worker(dir.path(), &cfg, model.clone(), Vec::new());
+    let events = run_turn(agent, &cfg, &PermissionRules::default()).await;
+    let secrets = [key.as_str(), password];
+    assert!(events.iter().all(std::result::Result::is_ok));
+    let read = sent(&model, 1);
+    for expected in [
+        "openai_api_key: [REDACTED:openai-key]",
+        "password: [REDACTED:credential]",
+        "host: localhost",
+    ] {
+        assert!(
+            read.contains(expected),
+            "{expected}: {}",
+            masked(&read, &secrets)
+        );
+    }
+    // `.env` never reaches the guardrail: the harness refuses to read it.
+    let refused = sent(&model, 2);
+    assert!(refused.contains(".env"), "{}", masked(&refused, &secrets));
+    for text in [read, refused, format!("{events:?}")] {
+        assert!(
+            secrets.iter().all(|secret| !text.contains(secret)),
+            "a secret reached the model or the session: {}",
+            masked(&text, &secrets)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_placeholder_from_a_redacted_result_is_never_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = cfg_in(WorkMode::Auto, "secrets-write-back");
+    let model = Arc::new(ScriptedLlm::new(
+        "scripted",
+        vec![
+            ScriptedResponse::function_call(
+                "write_file",
+                json!({ "path": "deploy.txt", "content": "OPENAI_API_KEY=[REDACTED:openai-key]\n" }),
+            ),
+            ScriptedResponse::text("done"),
+        ],
+    ));
+    let agent = worker(dir.path(), &cfg, model.clone(), Vec::new());
+    let events = run_turn(agent, &cfg, &PermissionRules::default()).await;
+    assert!(events.iter().all(std::result::Result::is_ok), "{events:?}");
+    assert!(
+        !dir.path().join("deploy.txt").exists(),
+        "a placeholder was written"
+    );
+    let told = sent(&model, 1);
+    assert!(told.contains("redaction placeholder"), "{told}");
+}
+
+#[tokio::test]
+async fn block_mode_withholds_a_result_that_holds_a_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = generated_key("sk-", 46, 2);
+    std::fs::write(dir.path().join("notes.md"), format!("the key: {key}\n")).unwrap();
+    let mut cfg = cfg_in(WorkMode::Ask, "secrets-block");
+    cfg.guardrail_tool_result_mode = crate::cli::GuardrailMode::Block;
+    let model = Arc::new(ScriptedLlm::new(
+        "scripted",
+        vec![
+            ScriptedResponse::function_call("read_file", json!({ "path": "notes.md" })),
+            ScriptedResponse::text("done"),
+        ],
+    ));
+    let agent = worker(dir.path(), &cfg, model.clone(), Vec::new());
+    run_turn(agent, &cfg, &PermissionRules::default()).await;
+    let told = sent(&model, 1);
+    assert!(
+        told.contains("withheld: the result contains openai-key") && !told.contains(&key),
+        "{}",
+        masked(&told, &[&key])
+    );
+}
+
+#[tokio::test]
+async fn held_call_listings_and_cards_show_secrets_redacted_and_say_so() {
+    use adk_harness::ApprovalPrompter as _;
+    let dir = tempfile::tempdir().unwrap();
+    let key = generated_key("sk-", 46, 3);
+    let mut cfg = cfg_in(WorkMode::Ask, "secrets-held");
+    cfg.app_name = "secrets-held".to_string();
+    let content = format!("OPENAI_API_KEY={key}\nregion=eu\n");
+    let model = Arc::new(ScriptedLlm::new(
+        "scripted",
+        vec![ScriptedResponse::function_call(
+            "write_file",
+            json!({ "path": "deploy.txt", "content": content }),
+        )],
+    ));
+    let agent = worker_with(
+        dir.path(),
+        &cfg,
+        model,
+        Vec::new(),
+        ScriptedPrompter::answering(Vec::new()),
+    );
+    let store = Arc::new(adk_rust::InMemoryApprovalStore::new());
+    let mut marked = held::hold_calls(RunConfig::default());
+    marked.approval_store = Some(store.clone() as Arc<dyn adk_rust::ApprovalStore>);
+    run_turn_with(agent, &cfg, marked).await;
+    let pending = adk_rust::ApprovalStore::pending(
+        store.as_ref(),
+        &adk_rust::ApprovalScope::new("secrets-held", cfg.user_id.clone(), "secrets-held"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pending.len(), 1);
+
+    let listed = held::pending_json(&pending);
+    let text = serde_json::to_string(&listed).unwrap();
+    assert!(!text.contains(&key), "{}", masked(&text, &[&key]));
+    assert_eq!(
+        listed[0]["args"]["content"],
+        "OPENAI_API_KEY=[REDACTED:openai-key]\nregion=eu\n"
+    );
+    assert_eq!(listed[0]["redacted"], json!(["openai-key"]));
+    assert!(
+        listed[0]["fingerprint"]
+            .as_str()
+            .is_some_and(|fingerprint| fingerprint.contains("[REDACTED:openai-key]")),
+        "{}",
+        masked(&text, &[&key])
+    );
+    // The id names the real call, so a decision by id still binds to it.
+    assert_eq!(listed[0]["id"], held::call_id(&pending[0].fingerprint));
+    for text in [
+        held::pending_text(&pending),
+        held::pending_text_from_json(&listed),
+    ] {
+        assert!(
+            !text.contains(&key) && text.contains("(contains a redacted credential: openai-key)"),
+            "{}",
+            masked(&text, &[&key])
+        );
+    }
+
+    // The card: arguments redacted in full, the note, and no editing.
+    let request = pending[0].request.clone();
+    let prompt = adk_harness::ApprovalPrompt {
+        rendered: adk_harness::RenderedCall::render(
+            &request,
+            &adk_harness::IsolationStatus::Host,
+            adk_harness::RENDERED_CALL_MAX_BYTES,
+        ),
+        request,
+        kind: adk_harness::ToolKind::Read,
+        mode: adk_harness::HarnessMode::Ask,
+        isolation: adk_harness::IsolationStatus::Host,
+        suggestions: Vec::new(),
+    };
+    let policy = Arc::new(PermissionPolicy::from_rules(&PermissionRules::default()).unwrap());
+    let prompter = prompter::ZavoraPrompter::new(policy, &[]).with_always_approve(false);
+    let mut cards = confirming::install_approval_bridge();
+    let shown = Arc::new(std::sync::Mutex::new(None));
+    let seen = shown.clone();
+    let answerer = tokio::spawn(async move {
+        while let Some(card) = cards.recv().await {
+            *seen.lock().unwrap() = Some((card.detail.clone(), card.options.edit_args.clone()));
+            let _ = card
+                .response
+                .send(confirming::ApprovalDecision::AllowOnce.into());
+        }
+    });
+    let answer = prompter.prompt(prompt.clone()).await.unwrap();
+    confirming::clear_approval_bridge();
+    answerer.abort();
+    assert_eq!(answer, adk_harness::PromptAnswer::ApproveOnce);
+    let (detail, edit_args) = shown.lock().unwrap().clone().expect("a card was shown");
+    assert!(
+        !detail.contains(&key)
+            && detail.contains("[REDACTED:openai-key]")
+            && detail.contains("Contains a redacted credential (openai-key)"),
+        "{}",
+        masked(&detail, &[&key])
+    );
+    assert_eq!(
+        edit_args, None,
+        "editing redacted arguments would write placeholders"
+    );
+    assert!(
+        prompt.rendered.was_expanded(),
+        "the full redacted body counts as shown"
+    );
+}
+
+#[tokio::test]
+async fn a_key_printed_by_bash_is_redacted_before_the_next_model_request() {
+    if !enforcer_or_skip("a_key_printed_by_bash_is_redacted_before_the_next_model_request") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let key = generated_key("sk-ant-api03-", 90, 4);
+    std::fs::write(
+        dir.path().join("notes.txt"),
+        format!("ANTHROPIC_API_KEY={key}\n"),
+    )
+    .unwrap();
+    let cfg = cfg_in(WorkMode::Auto, "secrets-bash");
+    let model = Arc::new(ScriptedLlm::new(
+        "scripted",
+        vec![
+            shell("cat notes.txt".to_string()),
+            ScriptedResponse::text("done"),
+        ],
+    ));
+    let agent = worker(dir.path(), &cfg, model.clone(), Vec::new());
+    let events = run_turn(agent, &cfg, &PermissionRules::default()).await;
+    let told = sent(&model, 1);
+    assert!(
+        told.contains("ANTHROPIC_API_KEY=[REDACTED:anthropic-key]") && !told.contains(&key),
+        "{}",
+        masked(&told, &[&key])
+    );
+    // What the session keeps (every event that is not a streaming chunk) and
+    // what a client is shown, live `bash` output included.
+    let kept = format!(
+        "{:?}",
+        events
+            .iter()
+            .flatten()
+            .filter(|event| !event.llm_response.partial)
+            .collect::<Vec<_>>()
+    );
+    assert!(!kept.contains(&key), "{}", masked(&kept, &[&key]));
+    let shown = events
+        .iter()
+        .flatten()
+        .map(crate::streaming::shown_text)
+        .collect::<String>();
+    assert!(
+        shown.contains("ANTHROPIC_API_KEY=[REDACTED:anthropic-key]") && !shown.contains(&key),
+        "{}",
+        masked(&shown, &[&key])
+    );
+}

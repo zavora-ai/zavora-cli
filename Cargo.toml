@@ -119,6 +119,9 @@ ignore = "0.4"
 rmcp = { version = "3.12", features = ["client", "server", "transport-io"] }
 schemars = "1"
 tempfile = "3.25.0"
+# Secret redaction in tool results (src/guardrail/secrets.rs); already in the
+# graph through adk-guardrail, so the lock file is unchanged.
+regex = "1"
 
 [dev-dependencies]
 

@@ -37,6 +37,14 @@ Approvals come from your own configuration and the command line.
 A call that runs then passes through `pre_tool` hooks (exit code `2` blocks it),
 executes, and passes through `post_tool` hooks.
 
+Two guardrails sit on the governed path as well
+([`GUARDRAIL_POLICY.md`](GUARDRAIL_POLICY.md#secrets-in-tool-results)):
+
+| When | Check | Result |
+|---|---|---|
+| After the policy, before any approval | A write (`write_file`, `edit_file`, `apply_patch`, `fs_write`, `file_edit`) whose new content holds a `[REDACTED:<kind>]` placeholder copied from a redacted result | Refused like a deny rule: no prompter, flag or standing rule sees it |
+| After the tool and its `post_tool` hooks | The result, by `guardrail_tool_result_mode` | Secrets redacted (default), the result withheld (`block`), or reported (`observe`) |
+
 A refusal from steps 1–3 reaches the model as the call's result, for example
 `Tool 'execute_bash' denied by policy: denied by permission rule 'execute_bash:rm *'`.
 
@@ -116,6 +124,8 @@ above: the harness's mode table. The order becomes:
    without elicitation. A decision recorded with `zavora-cli approvals` or the
    server's approval endpoints answers the held call, once, in the session it
    was held in. Arguments from the model or an MCP client never approve a call.
+   Listings and cards show the call's arguments with secrets redacted; the
+   decision still binds to the real arguments.
 
 Rules, approvals, session rules and agent tool lists may name a tool by Zavora's
 name or the harness's (`execute_bash` or `bash`); each is enforced on both. A

@@ -573,6 +573,9 @@ fn assemble(
     let workspace = adk_devtools::Workspace::new(&root)
         .allow_bash(shell)
         .bash_timeout(parts.tool_timeout);
+    let secret_guard = Arc::new(crate::guardrail::secrets::SecretGuard::for_config(
+        cfg, None,
+    ));
     let mut builder = HarnessAgent::builder(parts.name.clone())
         .description(parts.description.clone())
         .base_prompt(parts.prompt.clone())
@@ -594,8 +597,13 @@ fn assemble(
         .approval_store(held::store().unwrap_or_else(|| {
             Arc::new(adk_rust::InMemoryApprovalStore::new()) as Arc<dyn adk_rust::ApprovalStore>
         }))
-        .customize_llm(|builder| {
-            builder.tool_execution_strategy(adk_rust::ToolExecutionStrategy::Auto)
+        // The harness keeps one customisation, so everything Zavora changes on
+        // the inner agent is here: tool results are screened for secrets after
+        // every after-tool stage, before the model and the session see them.
+        .customize_llm(move |builder| {
+            builder
+                .tool_execution_strategy(adk_rust::ToolExecutionStrategy::Auto)
+                .tool_guardrails(crate::guardrail::secrets::guardrail_set(&secret_guard))
         });
     match plan {
         sandbox::ShellPlan::Sandbox { auto_allow } => {

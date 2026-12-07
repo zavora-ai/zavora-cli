@@ -142,8 +142,12 @@ outside the sandbox; without a token, any local process could give it.
 }
 ```
 
-`pending_approvals` has the shape of the headless result's list. `id`, the
-SHA-256 of the fingerprint, names the call in a URL. A fingerprint carries
+`pending_approvals` has the shape of the headless result's list. Each call's
+`args` and `fingerprint` have secrets replaced by `[REDACTED:<kind>]`, and an
+entry that held one names the kinds in `redacted`
+([`GUARDRAIL_POLICY.md`](GUARDRAIL_POLICY.md#outside-the-model));
+`GET /v1/approvals` lists them the same way. `id`, the SHA-256 of the real
+fingerprint, names the call in a URL. A fingerprint carries
 the call's whole arguments, so it is not used in paths. A run answers `409`
 while any call of its session waits for a decision, including one an earlier
 request held, as a headless `ask` exits with `20`.

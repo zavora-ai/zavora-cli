@@ -91,9 +91,11 @@ pub fn specialist_skill_patterns(name: &str) -> Option<&'static [&'static str]> 
         .map(|spec| spec.skills)
 }
 
+/// The specialists, each screening its tools' results with `secret_guard`.
 pub fn build_specialist_agents(
     model: Arc<dyn Llm>,
     tools: &[Arc<dyn Tool>],
+    secret_guard: &Arc<crate::guardrail::secrets::SecretGuard>,
 ) -> Result<Vec<Arc<dyn Agent>>> {
     let workspace = crate::skills::resolve_workspace_instructions()
         .ok()
@@ -113,6 +115,7 @@ pub fn build_specialist_agents(
                 .instruction(format!("{}{}", spec.instruction, workspace))
                 .model(model.clone())
                 .tool_execution_strategy(ToolExecutionStrategy::Auto)
+                .tool_guardrails(crate::guardrail::secrets::guardrail_set(secret_guard))
                 .max_iterations(12);
             for tool in crate::capabilities::specialist_tools(spec.category, tools) {
                 builder = builder.tool(tool);

@@ -182,6 +182,12 @@ involved: the client's repeated call takes the decision from
 ends with it, and the tool error says so; start `mcp serve` with `--session-id`
 to keep held calls across restarts.
 
+Results reach the client screened for secrets by `guardrail_tool_result_mode`,
+as a model's results are (with or without the governed core), and a write that
+would store a `[REDACTED:<kind>]` placeholder is refused. The elicitation
+message shows the call's arguments with secrets redacted and says so. See
+[`GUARDRAIL_POLICY.md`](GUARDRAIL_POLICY.md#secrets-in-tool-results).
+
 ## Failure Handling
 
 Failure cases covered:

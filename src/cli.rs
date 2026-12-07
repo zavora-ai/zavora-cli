@@ -935,6 +935,13 @@ pub struct Cli {
     #[arg(long, env = "ZAVORA_GUARDRAIL_OUTPUT_MODE", value_enum)]
     pub guardrail_output_mode: Option<GuardrailMode>,
 
+    /// Secrets in tool results: `redact` (default) replaces each with
+    /// `[REDACTED:<kind>]` before the model sees it, `block` withholds the
+    /// result, `observe` only reports, `disabled` turns screening off. A
+    /// project configuration may only make it stricter.
+    #[arg(long, env = "ZAVORA_GUARDRAIL_TOOL_RESULT_MODE", value_enum)]
+    pub guardrail_tool_result_mode: Option<GuardrailMode>,
+
     /// Term the guardrails match, case-insensitively. May be repeated.
     #[arg(long, env = "ZAVORA_GUARDRAIL_TERM")]
     pub guardrail_term: Vec<String>,

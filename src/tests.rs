@@ -143,6 +143,7 @@ fn test_cli(config_path: &str, profile: &str) -> Cli {
         telemetry_path: None,
         guardrail_input_mode: None,
         guardrail_output_mode: None,
+        guardrail_tool_result_mode: None,
         guardrail_term: Vec::new(),
         guardrail_redact_replacement: None,
         max_prompt_chars: None,

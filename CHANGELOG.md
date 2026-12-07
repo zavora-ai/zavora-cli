@@ -99,6 +99,16 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
 
 ### Security
 
+- Secrets in tool results are redacted before the model and the session see
+  them, in every build: provider, AWS, GitHub, Slack, Google and Stripe keys,
+  bearer tokens, PEM private keys, credential assignments (`.env`, shell, YAML,
+  TOML, JSON, URL query) and connection-string passwords become
+  `[REDACTED:<kind>]`. `guardrail_tool_result_mode` (`--guardrail-tool-result-mode`,
+  `ZAVORA_GUARDRAIL_TOOL_RESULT_MODE`) chooses `redact` (default), `block`,
+  `observe` or `disabled`; a project may only make it stricter. Held-call
+  listings, approval cards, the `mcp serve` elicitation, `stream-json` tool
+  details, telemetry and logs show secrets redacted, and a write that would store
+  a placeholder is refused. See `docs/GUARDRAIL_POLICY.md`.
 - Folder trust: a folder's own configuration — `.zavora/config.toml`, project
   agents and their hooks (`.zavora/agents.toml`, `.zavora/agent-selection.toml`,
   Markdown agents in every ecosystem directory), skills, plugins, MCP servers,

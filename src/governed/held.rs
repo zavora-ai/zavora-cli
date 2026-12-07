@@ -15,6 +15,10 @@
 //! approving `rm -rf build` never approves `rm -rf /`, and a decision recorded
 //! in one session never answers a call of another.
 //!
+//! Listings show a call's arguments and fingerprint with secrets redacted
+//! (`[REDACTED:<kind>]`) and name the kinds under `redacted`; the decision
+//! still binds to the exact arguments, so a listed call is named by its `id`.
+//!
 //! Resuming continues the session's history, where the held call is. With
 //! `--session-backend sqlite` the history is in the configured database. With
 //! the default `memory` backend it would end with the process, so a session
@@ -32,6 +36,7 @@ use sha2::{Digest, Sha256};
 
 use crate::cli::SessionBackend;
 use crate::config::RuntimeConfig;
+use crate::guardrail::secrets::{self, SecretKind};
 
 /// The error text a held run ends with; mapped to exit code 20.
 pub const HELD_MESSAGE: &str = "held for approval";
@@ -141,33 +146,85 @@ pub async fn pending(cfg: &RuntimeConfig) -> Result<Vec<PendingApproval>> {
         .map_err(|error| anyhow!("failed to read held calls: {error}"))
 }
 
-/// The held calls as the headless output and the server carry them.
+/// A held call as a listing shows it: its arguments and fingerprint with
+/// secrets redacted, and the kinds that were.
+///
+/// The fingerprint ends with the canonical arguments, so it is rebuilt from the
+/// redacted ones; one of another shape is not shown at all.
+fn listed(call: &PendingApproval) -> (Value, String, Vec<SecretKind>) {
+    let (args, kinds) = secrets::redact_json(&call.request.args);
+    if kinds.is_empty() {
+        return (args, call.fingerprint.clone(), kinds);
+    }
+    let tool = &call.request.tool_name;
+    let original = adk_rust::tool_call_fingerprint(tool, &call.request.args);
+    let fingerprint = match call.fingerprint.strip_suffix(&original) {
+        Some(prefix) => {
+            let rebuilt = format!("{prefix}{}", adk_rust::tool_call_fingerprint(tool, &args));
+            secrets::redact(&rebuilt).0
+        }
+        None => "(not shown: it holds a redacted credential; name the call by its id)".to_string(),
+    };
+    (args, fingerprint, kinds)
+}
+
+/// The held calls as the headless output and the server carry them, secrets
+/// redacted. An entry whose arguments held one names the kinds in `redacted`.
 pub fn pending_json(pending: &[PendingApproval]) -> Vec<Value> {
     pending
         .iter()
         .enumerate()
         .map(|(index, call)| {
-            json!({
+            let (args, fingerprint, kinds) = listed(call);
+            let mut entry = json!({
                 "number": index + 1,
                 "id": call_id(&call.fingerprint),
                 "tool": call.request.tool_name,
-                "args": call.request.args,
-                "fingerprint": call.fingerprint,
+                "args": args,
+                "fingerprint": fingerprint,
                 "requested_at": call.requested_at.to_rfc3339(),
-            })
+            });
+            if !kinds.is_empty() {
+                entry["redacted"] = json!(
+                    secrets::distinct(&kinds)
+                        .iter()
+                        .map(|kind| kind.as_str())
+                        .collect::<Vec<_>>()
+                );
+            }
+            entry
         })
         .collect()
+}
+
+/// One line of a text listing: the arguments redacted before they are cut, so
+/// a cut never leaves part of a secret.
+fn listed_line(number: &Value, tool: &str, args: &Value, kinds: &[SecretKind]) -> String {
+    let (args, more) = secrets::redact_json(args);
+    let mut line = format!(
+        "  {number}. {tool} {}",
+        crate::text::truncate(&args.to_string(), 200, "…")
+    );
+    let kinds = kinds.iter().chain(&more).copied().collect::<Vec<_>>();
+    if !kinds.is_empty() {
+        line.push_str(&format!(
+            " (contains a redacted credential: {})",
+            secrets::kind_list(&kinds)
+        ));
+    }
+    line.push('\n');
+    line
 }
 
 /// The held calls as text, with the commands that continue the run.
 pub fn pending_text(pending: &[PendingApproval]) -> String {
     let mut out = format!("Held for approval ({}):\n", pending.len());
     for (index, call) in pending.iter().enumerate() {
-        out.push_str(&format!(
-            "  {}. {} {}\n",
-            index + 1,
-            call.request.tool_name,
-            crate::text::truncate(&call.request.args.to_string(), 200, "…")
+        out.push_str(&listed_line(
+            &json!(index + 1),
+            &call.request.tool_name,
+            &call.request.args,
+            &[],
         ));
     }
     out.push_str(
@@ -181,11 +238,22 @@ pub fn pending_text(pending: &[PendingApproval]) -> String {
 pub fn pending_text_from_json(pending: &[Value]) -> String {
     let mut out = format!("Held for approval ({}):\n", pending.len());
     for call in pending {
-        out.push_str(&format!(
-            "  {}. {} {}\n",
-            call["number"],
+        let kinds = call["redacted"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter_map(|name| {
+                SecretKind::ALL
+                    .into_iter()
+                    .find(|kind| kind.as_str() == name)
+            })
+            .collect::<Vec<_>>();
+        out.push_str(&listed_line(
+            &call["number"],
             call["tool"].as_str().unwrap_or("?"),
-            crate::text::truncate(&call["args"].to_string(), 200, "…")
+            &call["args"],
+            &kinds,
         ));
     }
     out.push_str(
