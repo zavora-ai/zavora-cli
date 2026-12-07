@@ -60,6 +60,19 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
   `POST /v1/sessions/{id}/resume` list, decide and continue the run, deciding
   through the same store as `zavora-cli approvals`. Decisions are scoped to the
   session they name; the decision endpoints need `ZAVORA_SERVER_AUTH_TOKEN`.
+- Background agents wait for approval (governed core): a worker started by
+  `agents spawn`, `/spawn` or `spawn_agent` holds a call that needs approval
+  instead of refusing it. The run waits as `awaiting_approval` with
+  `pending_approvals` (secrets redacted, the approval reviewer's note
+  included), shown by `agents status`, `agents runs`, `agents events`, `/runs`,
+  `/permissions` and the `list_agent_runs`, `agent_run_status` and `wait_agent`
+  tools; `agents wait` and `wait_agent` return at once. A person decides with
+  `zavora-cli approvals list|approve|deny --run RUN` or `/runs decide RUN` (the
+  approval card, one call at a time); `agents resume RUN` continues the same
+  session, agent, worktree, mode and model routes, and the Workspace resumes
+  the run once every call is decided. No tool decides or resumes a held call;
+  `agents cancel` clears a waiting run's held calls. `agents retry` still
+  starts a run over.
 - `mcp serve` on the governed path (governed core): each MCP session gets a
   harness worker with the harness's file tools, the sandboxed `bash`, the
   session's mode, standing rules, permission rules, protected paths and folder

@@ -75,7 +75,7 @@ For governed teams, Zavora registers local, plugin, and compatible imported agen
 
 Configured is not connected: a team member only receives tools already present in the sealed runtime tool surface. Agent tool/skill allow and deny policy is applied before ADK binds the member.
 
-With the governed core ([`GOVERNED_CORE.md`](GOVERNED_CORE.md)), team members stay plain agents under the team runner's permission rules and kill switch, and the harness's modes do not apply inside a team. A call that needs approval shows the approval card with `Y` (once), `T` (trust the tool for the session) and `N`, plus `E` (edit the arguments) for a governed team relationship; standing rules (`A`, `/permissions`) do not apply to team members.
+With the governed core ([`GOVERNED_CORE.md`](GOVERNED_CORE.md)), team members stay plain agents under the team runner's permission rules and kill switch, and the harness's modes do not apply inside a team. A call that needs approval shows the approval card with `Y` (once), `T` (trust the tool for the session) and `N`, plus `E` (edit the arguments) for a governed team relationship; standing rules (`A`, `/permissions`) do not apply to team members. A headless `teams run` does not hold calls for approval: a call that needs one is refused unless `--approve-tool` or `--always-approve` answers it, unlike `ask` and background agents, which hold.
 
 ## ADK-Rust dependency
 

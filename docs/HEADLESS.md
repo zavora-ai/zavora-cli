@@ -244,15 +244,31 @@ configuration, so one process can serve runs that hold beside runs that ask.
 | `ask`, `approvals resume` | Held; exit code `20` |
 | `server serve` | Held; the request answers `409` ([`SERVER_MODE.md`](SERVER_MODE.md#held-calls-governed-core)) |
 | `mcp serve` | Asked through MCP elicitation when the client supports it, otherwise held ([`MCP_TOOLSET_MANAGER.md`](MCP_TOOLSET_MANAGER.md#server-mode-mcp-serve)) |
+| Background agents (`agents spawn`, `/spawn`, `spawn_agent`) | Held; the run waits as `awaiting_approval` ([`SUBAGENTS.md`](SUBAGENTS.md#runs-waiting-for-approval)) |
 | `workflow`, `teams run`, `ralph`, `agents parallel` | Refused, with a message naming `--approve-tool` and `--always-approve` |
 | `agents run NAME` | Refused, as above |
+
+A background agent's held calls are decided with `--run`, and the run continues
+with `agents resume`, not `approvals resume`:
+
+```bash
+zavora-cli approvals list --run RUN_ID
+zavora-cli approvals approve 1 --run RUN_ID
+zavora-cli agents resume RUN_ID
+```
+
+`agents wait` returns at once with a run that waits for approval (`"status":
+"awaiting_approval"` and its `pending_approvals` in the JSON run), and `agents
+events --follow` stops at the run's `awaiting_approval` event. Workers inherit
+the parent's approval reviewer setting, so with the reviewer on they hold only
+what it passes on, with its reason under `reviewer`.
 
 `agents run` does not hold. A held call is bound to the agent that made it,
 and `approvals resume` continues the session as the workspace's agent (or the
 one `--agent` names); a resume that forgot `--agent NAME` would refuse the call
-and spend its approval. Durable workers (`agents spawn`) refuse as well until
-they can report a run waiting for approval; they inherit the parent's approval
-reviewer setting, so with the reviewer on they refuse only what it passes on.
+and spend its approval. `workflow` and `ralph` run several agents (or a pipeline
+of runs) in one command, which `approvals resume` cannot rebuild, so they refuse
+too.
 
 ## Logging
 

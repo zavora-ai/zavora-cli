@@ -66,6 +66,7 @@ zavora-cli agents events RUN_ID --follow
 zavora-cli agents wait RUN_ID --timeout-secs 900
 zavora-cli agents cancel RUN_ID
 zavora-cli agents retry RUN_ID
+zavora-cli agents resume RUN_ID
 zavora-cli agents worktree-remove RUN_ID --force
 ```
 
@@ -78,6 +79,7 @@ In classic chat and the TUI:
 /parallel --agent research_agent --agent reviewer_agent --max-concurrency 2 compare the evidence
 /spawn @developer_agent --worktree implement the change
 /runs
+/runs decide RUN_ID
 /send RUN_ID also run the integration tests
 /cancel RUN_ID
 /agents
@@ -102,7 +104,45 @@ The coordinator receives governed `spawn_agent`, `list_agent_runs`, `agent_run_s
 - `--worktree` creates a detached git worktree under `~/.zavora/worktrees/`; it persists for inspection and is removed only by the explicit destructive `worktree-remove --force` command.
 - Cancellation verifies that the recorded PID still belongs to the exact `agents worker --run-id ...` process before signaling it, preventing a stale PID from terminating an unrelated process.
 - A worker that exits without recording a result marks its run `failed` with the path of its log, the next time `agents runs`, `agents status`, or `agents wait` reads it, instead of leaving the run `running`.
-- Durable workers run unattended: a call that needs approval is refused unless the run was started with `--always-approve` or the tool is approved in the profile.
+- Durable workers run unattended. Without the governed core, a call that needs approval is refused unless the run was started with `--always-approve` or the tool is approved in the profile. With the governed core the call is held and the run waits for you; see [Runs waiting for approval](#runs-waiting-for-approval).
+
+## Runs waiting for approval
+
+With the governed core ([`GOVERNED_CORE.md`](GOVERNED_CORE.md)), a background agent holds a call that needs approval instead of refusing it: nobody is at its terminal to ask. The worker records the run as `awaiting_approval` with the calls it waits on and exits; its session stays in the supervisor's session database (`.zavora/agent-sessions.db`).
+
+| State | Meaning | Next |
+|---|---|---|
+| `running` | The worker is working | `awaiting_approval`, `completed`, `failed` or `cancelled` |
+| `awaiting_approval` | Calls wait for your decision; no worker process runs | You decide every call, then `agents resume` (`queued`, then `running`), or `agents cancel` |
+| `queued` | A worker is being started, after `spawn`, `send` or `resume` | `running`; back to `awaiting_approval` when a resumed worker cannot start |
+
+**What you see.** `agents status RUN_ID` and `agents runs` show the state and the number of held calls; `agents status` and the JSON run (`--json`) list each call under `pending_approvals`: number, `id`, tool, arguments with secrets redacted (`[REDACTED:<kind>]`, kinds under `redacted`), fingerprint, `requested_at`, and `reviewer` when the [approval reviewer](APPROVAL_REVIEWER.md) passed the call to you. `agents wait` returns at once with the waiting run, and `agents events --follow` stops at its `awaiting_approval` event, which carries the same list. `/runs` in the Workspace and classic chat lists the calls under each waiting run, and `/permissions` names the waiting runs.
+
+**Deciding.** Only you decide a held call:
+
+```bash
+zavora-cli approvals list --run RUN_ID
+zavora-cli approvals approve 1 --run RUN_ID
+zavora-cli approvals deny 2 --run RUN_ID --reason "not this file"
+zavora-cli agents resume RUN_ID
+```
+
+In the Workspace or classic chat, `/runs decide RUN_ID` (or `/permissions decide RUN_ID`) shows each held call on the approval card a foreground call gets, secrets redacted and the reviewer's note included: `y` (or `t`) approves that one call, `n` denies it. Once every call is decided the run continues by itself. `server serve`'s authenticated endpoints decide a worker's calls too: `POST /v1/approvals/{id}/approve` with `session_id` set to the run's session (`agents status` shows it), then `agents resume RUN_ID`.
+
+**The parent agent cannot decide.** A coordinator sees through `list_agent_runs`, `agent_run_status` and `wait_agent` that its child waits, with the pending calls and a note that only a person can decide them; `wait_agent` returns at once instead of waiting out its timeout. No tool approves, denies or resumes a held call. A message (`send_agent_message`, `agents send`, `/send`) to a waiting run is kept for after the decision and starts nothing. `agents resume` refuses while any call is undecided. The decisions live in `~/.zavora/approvals.db` and the run store in `.zavora/`, both read-only to sandboxed commands.
+
+**Resume and retry are different.** `agents resume RUN_ID` continues the same run: the same session, agent, workspace or worktree, mode, model and planner routes, and approval reviewer choice it held its calls under (recorded with the run at each launch), with folder trust as strict as the launch's and your current decision allow. The decided calls run or are refused first, without the model asking again; then messages sent while it waited are answered. `agents retry RUN_ID` starts the task over as a new linked run with a new session.
+
+**Guarantees.**
+
+- A decided call runs at most once: a decision is consumed when the call takes it, and of two `agents resume` commands only one moves the run out of `awaiting_approval`.
+- No decision is lost: a resumed worker that cannot start leaves the run `awaiting_approval`, so `agents resume` can be run again. A worker that crashes after starting marks the run `failed`, as before.
+- `agents cancel` on a waiting run closes its held calls as denied and consumes the decisions, so nothing is left held.
+- Sandbox grants come from the configuration's `[sandbox]` table, as for every worker; command-line grants (`--add-dir`, `--allow-host`, `--no-sandbox`) are not passed to workers, so a resumed worker has the grants it held its calls under.
+- A worker started with `--always-approve` never holds.
+- A waiting run counts toward `ZAVORA_AGENT_MAX_ACTIVE`; resume or cancel it to free its slot.
+
+`agents run` (foreground) does not hold: its run refuses a call that needs approval, as before, because `approvals resume` rebuilds the workspace's agent unless `--agent NAME` is given. `workflow` and `ralph` refuse too. Team members follow the team runner's rules ([`TEAMS.md`](TEAMS.md)).
 
 ## Remaining depth
 

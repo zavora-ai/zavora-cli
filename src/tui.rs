@@ -393,7 +393,7 @@ impl App {
                 .unwrap_or_default();
             let detail = format!(
                 "{} · {} · {}",
-                run.status.label(),
+                crate::agent_supervisor::status_text(run),
                 run.id,
                 run.workspace.display()
             );

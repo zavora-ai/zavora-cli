@@ -24,7 +24,7 @@ The output and input options (`-o`, `-f`, `--stdin`, `--no-stdin`,
 | `lsp-init` | Write `.zavora/lsp.json` (build feature `lsp`; other builds print how to enable it) |
 | `profiles list\|show` | Profiles in the configuration file; the resolved active profile |
 | `agents list\|show\|select\|run\|parallel` | Agent definitions; select the workspace agent; run one or several; see [`SUBAGENTS.md`](SUBAGENTS.md) |
-| `agents spawn\|runs\|status\|send\|wait\|cancel\|retry\|events\|worktree-remove` | Durable background agents |
+| `agents spawn\|runs\|status\|send\|wait\|cancel\|retry\|resume\|events\|worktree-remove` | Durable background agents. States: `queued`, `running`, `awaiting_approval` (governed core: calls wait for your decision; `resume` continues the run once every call is decided, `retry` starts it over as a new run), `completed`, `failed`, `cancel_requested`, `cancelled`; see [`SUBAGENTS.md`](SUBAGENTS.md#runs-waiting-for-approval) |
 | `teams list\|show\|validate\|topology\|run\|schema` | Governed teams; see [`TEAMS.md`](TEAMS.md) |
 | `capabilities list\|search\|info\|enable\|disable` | Capability packs |
 | `essentials status` | Prepackaged MCP servers and managed companions |
@@ -32,7 +32,7 @@ The output and input options (`-o`, `-f`, `--stdin`, `--no-stdin`,
 | `sessions list\|show\|delete\|prune` | Session lifecycle (`delete` and `prune` need `--force`; `prune --dry-run` previews) |
 | `skills search\|list\|info\|validate\|install\|link\|update\|enable\|disable\|uninstall` | Skills; `search` and registry installs read a local registry (`ZAVORA_SKILLS_REGISTRY`, `./skills-registry`, `../skills-registry`, `~/.zavora/registries/skills`) |
 | `plugins` (alias `extensions`) `list\|info\|validate\|install\|link\|update\|enable\|disable\|uninstall\|doctor` | Cross-CLI plugins; see [`PLUGINS.md`](PLUGINS.md) |
-| `approvals list\|approve N\|deny N [--reason R]\|resume` | Governed core: the calls held for approval in this session (`--session-id` picks another) by a headless `ask`, `server serve` or `mcp serve`, their decisions (`N` is a number from `list`, a call's `id` or its fingerprint), and continuing the run from the session's stored history (`resume` exits with `11` when the session holds nothing to resume); see [`HEADLESS.md`](HEADLESS.md#held-calls) |
+| `approvals list\|approve N\|deny N [--reason R]\|resume` | Governed core: the calls held for approval in this session (`--session-id` picks another, `--run RUN_ID` a background agent's) by a headless `ask`, `server serve`, `mcp serve` or a background agent, their decisions (`N` is a number from `list`, a call's `id` or its fingerprint), and continuing the run from the session's stored history (`resume` exits with `11` when the session holds nothing to resume); see [`HEADLESS.md`](HEADLESS.md#held-calls) |
 | `trust show\|grant\|revoke\|list` | Folder trust: what a folder's project configuration would activate, and the recorded decisions; see [`FOLDER_TRUST.md`](FOLDER_TRUST.md) |
 | `instructions list\|show` | AGENTS.md, GEMINI.md, and CLAUDE.md context; see [`PROJECT_INSTRUCTIONS.md`](PROJECT_INSTRUCTIONS.md) |
 | `rag ingest [PATH]...\|status\|list\|search QUERY\|clear` | The project RAG index the agent's `rag_search` tool searches; `ingest` without a path re-ingests the paths ingested before; see [`RAG.md`](RAG.md) |
@@ -50,9 +50,11 @@ The output and input options (`-o`, `-f`, `--stdin`, `--no-stdin`,
 | `agents parallel` | `--agent NAME` (repeatable, required), `--max-concurrency N` (4) |
 | `agents spawn` | `--name NAME`, `--parent-run-id ID`, `--worktree` |
 | `agents runs` | `--limit N` (50) |
-| `agents wait` | `--timeout-secs N` (300) |
+| `agents wait` | `--timeout-secs N` (300); returns at once when the run waits for approval |
 | `agents retry` | `--worktree` |
-| `agents events` | `--after SEQUENCE` (0), `--follow` |
+| `agents resume RUN_ID` | Governed core: continues a run waiting for approval once every held call is decided |
+| `approvals list`, `approvals approve N`, `approvals deny N` | `--run RUN_ID`: a background agent's held calls |
+| `agents events` | `--after SEQUENCE` (0), `--follow` (stops at a terminal state or when the run waits for approval) |
 | `agents worktree-remove` | `--force` |
 | `capabilities list` | `--category productivity\|development\|research\|operations\|platform`, `--enabled` |
 | `mcp discover`, `mcp doctor` | `--server NAME` |
@@ -217,10 +219,10 @@ Workspace) lists them with usage.
 | Workspace | `/help`, `/status`, `/clear`, `/mode build\|plan\|auto\|read-only` (`auto` and `read-only` with the [governed core](GOVERNED_CORE.md)), `/shell` (or `!command`), `/exit` |
 | Runtime | `/tools`, `/capabilities`, `/essentials`, `/mcp` (alias `/mcps`), `/skills`, `/plugins` (alias `/extensions`), `/instructions` (alias `/context`), `/agents`, `/inspect`, `/doctor` |
 | Session | `/usage`, `/sessions [list\|switch ID]` (aliases `/resume`, `/continue`), `/new [ID]`, `/copy [all]`, `/mouse [speed N]`, `/export [path.md]`, `/compact`, `/checkpoint save\|list\|restore`, `/tangent [tail]`, `/undo` |
-| Work | `/teams`, `/todos`, `/delegate`, `/parallel`, `/spawn`, `/runs`, `/send`, `/cancel`, `/ralph` |
+| Work | `/teams`, `/todos`, `/delegate`, `/parallel`, `/spawn`, `/runs [decide RUN_ID]` (`decide`, governed core: each held call of a waiting run on an approval card; the run continues once all are decided), `/send`, `/cancel`, `/ralph` |
 | Models | `/models`, `/provider`, `/model`, `/worker`, `/planner-provider`, `/planner` |
 | Settings | `/width`, `/activity`, `/keys`, `/autocompact` |
-| Safety | `/allow PATTERN`, `/deny PATTERN`, `/permissions [list\|allow P\|deny P\|revoke N]` (governed core; [`MODES.md`](MODES.md#standing-approvals); `list` also shows the [approval reviewer](APPROVAL_REVIEWER.md)), `/sandbox` (governed core; [`SANDBOX.md`](SANDBOX.md)), `/agent` (`/mode auto` with the governed core), `/freeze [reason]`, `/unfreeze` ([kill switch](KILL_SWITCH.md)), `/trust [grant\|revoke]` ([folder trust](FOLDER_TRUST.md)) |
+| Safety | `/allow PATTERN`, `/deny PATTERN`, `/permissions [list\|allow P\|deny P\|revoke N\|decide RUN_ID]` (governed core; [`MODES.md`](MODES.md#standing-approvals); `list` also shows the [approval reviewer](APPROVAL_REVIEWER.md) and background runs waiting for approval; `decide` as `/runs decide`), `/sandbox` (governed core; [`SANDBOX.md`](SANDBOX.md)), `/agent` (`/mode auto` with the governed core), `/freeze [reason]`, `/unfreeze` ([kill switch](KILL_SWITCH.md)), `/trust [grant\|revoke]` ([folder trust](FOLDER_TRUST.md)) |
 | Utilities | `/memory recall\|remember\|forget`, `/time [expression]` |
 
 `/clear`, `/shell`, `/copy`, `/mouse`, `/export`, `/width`, `/activity`,
@@ -236,6 +238,6 @@ governed core.
 | 10 | Provider or configuration failure |
 | 11 | Session or storage failure, including `approvals resume` on a session with nothing to resume |
 | 12 | Tool, MCP, or retrieval failure |
-| 20 | The run held calls for approval (governed core); `zavora-cli approvals` lists, decides and resumes them. `server serve` answers such a run with HTTP `409` instead |
+| 20 | The run held calls for approval (governed core); `zavora-cli approvals` lists, decides and resumes them. `server serve` answers such a run with HTTP `409` instead; a background agent's run waits as `awaiting_approval` |
 | 42 | Invalid or missing input, including a prompt over `--max-prompt-chars` |
 | 70 | Internal failure |

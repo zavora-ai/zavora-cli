@@ -3,6 +3,10 @@
 //! These tools use the same SQLite run graph and detached worker entry point as
 //! the CLI. Mutating operations remain subject to the sealed tool policy and
 //! confirmation wrapper; inspection and waiting are marked read-only.
+//!
+//! A child that holds calls for approval is shown as `awaiting_approval` with
+//! its pending calls and [`AWAITING_APPROVAL_NOTE`]. No tool here decides a
+//! held call or resumes a waiting run: approval comes only from a person.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,8 +16,8 @@ use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
 use crate::agent_supervisor::{
-    AGENT_RUN_SCHEMA_VERSION, AgentRunStore, LaunchOptions, NewAgentRun, SupervisorPolicy,
-    cancel_run, launch_worker,
+    AGENT_RUN_SCHEMA_VERSION, AWAITING_APPROVAL_NOTE, AgentRun, AgentRunStatus, AgentRunStore,
+    LaunchOptions, NewAgentRun, SupervisorPolicy, cancel_run, launch_worker,
 };
 use crate::config::RuntimeConfig;
 
@@ -25,11 +29,21 @@ fn string_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
         .ok_or_else(|| anyhow::anyhow!("'{key}' is required"))
 }
 
-fn run_json(run: &crate::agent_supervisor::AgentRun) -> Value {
-    json!({
+fn run_json(run: &AgentRun) -> Value {
+    let mut value = json!({
         "schema_version": AGENT_RUN_SCHEMA_VERSION,
         "run": run,
-    })
+    });
+    if let Some(note) = waiting_note(run) {
+        value["note"] = json!(note);
+    }
+    value
+}
+
+/// For a run waiting for approval: who decides, which is never an agent.
+fn waiting_note(run: &AgentRun) -> Option<String> {
+    (run.status == AgentRunStatus::AwaitingApproval)
+        .then(|| AWAITING_APPROVAL_NOTE.replace("RUN_ID", &run.id))
 }
 
 fn tool_result(result: Result<Value>) -> std::result::Result<Value, adk_rust::AdkError> {
@@ -97,7 +111,7 @@ pub fn build_tools(cfg: &RuntimeConfig) -> Vec<Arc<dyn Tool>> {
 
     let list = FunctionTool::new(
         "list_agent_runs",
-        "List durable local subagent runs and their current lifecycle states. Args: limit (optional, 1-200).",
+        "List durable local subagent runs and their current lifecycle states. A run in awaiting_approval holds calls only a person can decide; its pending_approvals lists them. Args: limit (optional, 1-200).",
         |_ctx, args| async move {
             tool_result(async {
                 let limit = args
@@ -106,10 +120,18 @@ pub fn build_tools(cfg: &RuntimeConfig) -> Vec<Arc<dyn Tool>> {
                     .unwrap_or(50)
                     .clamp(1, 200) as usize;
                 let store = AgentRunStore::open_default().await?;
-                Ok(json!({
+                let runs = store.list(limit).await?;
+                let mut value = json!({
                     "schema_version": AGENT_RUN_SCHEMA_VERSION,
-                    "runs": store.list(limit).await?,
-                }))
+                    "runs": runs,
+                });
+                if runs
+                    .iter()
+                    .any(|run| run.status == AgentRunStatus::AwaitingApproval)
+                {
+                    value["note"] = json!(AWAITING_APPROVAL_NOTE);
+                }
+                Ok(value)
             }
             .await)
         },
@@ -119,7 +141,7 @@ pub fn build_tools(cfg: &RuntimeConfig) -> Vec<Arc<dyn Tool>> {
 
     let status = FunctionTool::new(
         "agent_run_status",
-        "Inspect one durable subagent run, including its response, error, parent, session, workspace, and process metadata. Args: run_id (required).",
+        "Inspect one durable subagent run, including its response, error, parent, session, workspace, process metadata, and the calls it waits on when awaiting_approval. Args: run_id (required).",
         |_ctx, args| async move {
             tool_result(async {
                 let run_id = string_arg(&args, "run_id")?;
@@ -128,12 +150,16 @@ pub fn build_tools(cfg: &RuntimeConfig) -> Vec<Arc<dyn Tool>> {
                     .get(run_id)
                     .await?
                     .ok_or_else(|| anyhow::anyhow!("agent run '{run_id}' not found"))?;
-                Ok(json!({
+                let mut value = json!({
                     "schema_version": AGENT_RUN_SCHEMA_VERSION,
                     "run": run,
                     "children": store.children(run_id).await?,
                     "events": store.events(run_id, 0).await?,
-                }))
+                });
+                if let Some(note) = waiting_note(&run) {
+                    value["note"] = json!(note);
+                }
+                Ok(value)
             }
             .await)
         },
@@ -144,7 +170,7 @@ pub fn build_tools(cfg: &RuntimeConfig) -> Vec<Arc<dyn Tool>> {
     let send_cfg = cfg.clone();
     let send = FunctionTool::new(
         "send_agent_message",
-        "Queue a follow-up for a durable subagent. Active agents consume it on their next turn; completed or input-blocked agents resume with the same session. Args: run_id and message (required).",
+        "Queue a follow-up for a durable subagent. Active agents consume it on their next turn; completed or input-blocked agents resume with the same session; a run awaiting approval keeps it until a person decides its held calls. Args: run_id and message (required).",
         move |_ctx, args| {
             let cfg = send_cfg.clone();
             async move {
@@ -175,7 +201,7 @@ pub fn build_tools(cfg: &RuntimeConfig) -> Vec<Arc<dyn Tool>> {
 
     let wait = FunctionTool::new(
         "wait_agent",
-        "Wait for a durable subagent to reach a terminal state and return its response or error. Args: run_id (required), timeout_secs (optional, 1-3600).",
+        "Wait for a durable subagent to reach a terminal state and return its response or error. Returns at once when the run is awaiting_approval: a person must decide its held calls, which no agent can do. Args: run_id (required), timeout_secs (optional, 1-3600).",
         |_ctx, args| async move {
             tool_result(async {
                 let run_id = string_arg(&args, "run_id")?;
@@ -186,7 +212,7 @@ pub fn build_tools(cfg: &RuntimeConfig) -> Vec<Arc<dyn Tool>> {
                     .clamp(1, 3600);
                 let store = AgentRunStore::open_default().await?;
                 let run = store
-                    .wait_terminal(run_id, Duration::from_secs(timeout))
+                    .wait_settled(run_id, Duration::from_secs(timeout))
                     .await?;
                 Ok(run_json(&run))
             }
@@ -198,7 +224,7 @@ pub fn build_tools(cfg: &RuntimeConfig) -> Vec<Arc<dyn Tool>> {
 
     let cancel = FunctionTool::new(
         "cancel_agent",
-        "Cancel a queued or running durable subagent by exact run id. Args: run_id (required).",
+        "Cancel a queued, running or approval-waiting durable subagent by exact run id; a waiting run's held calls are cleared. Args: run_id (required).",
         |_ctx, args| async move {
             tool_result(
                 async {
@@ -260,5 +286,40 @@ mod tests {
         assert!(names.contains(&"send_agent_message".to_string()));
         assert!(names.contains(&"wait_agent".to_string()));
         assert!(names.contains(&"cancel_agent".to_string()));
+    }
+
+    /// A parent agent sees that its child waits, and is told it cannot
+    /// decide: no tool approves, denies or resumes a held call.
+    #[test]
+    fn no_supervisor_tool_decides_or_resumes_a_held_call() {
+        let cfg = crate::test_support::base_cfg();
+        for tool in build_tools(&cfg) {
+            let name = tool.name();
+            assert!(
+                !["approve", "deny", "decide", "resume"]
+                    .iter()
+                    .any(|verb| name.contains(verb)),
+                "{name}"
+            );
+        }
+        let mut run: AgentRun = serde_json::from_value(json!({
+            "id": "ar-1", "parent_run_id": null, "parent_session_id": "s",
+            "session_id": "agent-session-ar-1", "agent": "developer_agent", "task": "t",
+            "status": "awaiting_approval", "depth": 0, "workspace": "/w", "worktree_path": null,
+            "provider": null, "model": null, "pid": null, "log_path": "/w/log", "response": null,
+            "error": null, "retry_of": null, "created_at_ms": 1, "started_at_ms": 1,
+            "completed_at_ms": null, "updated_at_ms": 1,
+            "pending_approvals": [{"number": 1, "tool": "write_file"}]
+        }))
+        .unwrap();
+        let shown = run_json(&run);
+        assert_eq!(shown["run"]["pending_approvals"][0]["tool"], "write_file");
+        let note = shown["note"].as_str().unwrap();
+        assert!(
+            note.contains("Agents cannot decide them") && note.contains("ar-1"),
+            "{note}"
+        );
+        run.status = AgentRunStatus::Completed;
+        assert!(run_json(&run).get("note").is_none());
     }
 }

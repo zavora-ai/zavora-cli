@@ -119,6 +119,7 @@ the approval reviewer on, only what it passes on):
 | `ask`, `approvals resume` | Exit code 20 and the held calls in the output | `zavora-cli approvals`, from any process ([`HEADLESS.md`](HEADLESS.md#held-calls)) |
 | `server serve` | `409` with `pending_approvals` | `/v1/approvals/{id}/approve` or `/deny`, then `/v1/sessions/{id}/resume` ([`SERVER_MODE.md`](SERVER_MODE.md#held-calls-governed-core)) |
 | `mcp serve`, client without elicitation | A tool error naming the call | `zavora-cli --session-id S approvals approve N`, then the client calls again ([`MCP_TOOLSET_MANAGER.md`](MCP_TOOLSET_MANAGER.md#with-the-governed-core)) |
+| Background agents (`agents spawn`, `/spawn`, `spawn_agent`) | The run waits as `awaiting_approval` with `pending_approvals`; the worker exits | `zavora-cli approvals approve N --run RUN` then `agents resume RUN`, or `/runs decide RUN` in the Workspace ([`SUBAGENTS.md`](SUBAGENTS.md#runs-waiting-for-approval)). A parent agent sees the state but no tool decides or resumes |
 
 Holding is a mark on each run's configuration, not a process setting, so one
 process can serve runs that hold beside runs that ask (an `mcp serve` client

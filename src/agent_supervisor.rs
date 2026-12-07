@@ -4,6 +4,23 @@
 //! sessions own model conversation history; this store owns operational state:
 //! parent/child relationships, lifecycle, process identity, queued follow-ups,
 //! worktree ownership, and an inspectable event stream.
+//!
+//! # Held calls (governed core)
+//!
+//! A worker has nobody to ask, so a call that needs approval is held: the
+//! worker records the run as `awaiting_approval` with the calls it waits on
+//! and exits. Only a person decides them — `zavora-cli approvals --run RUN`,
+//! the Workspace's `/runs decide RUN`, or the server's authenticated
+//! endpoints; no tool an agent can call decides or resumes anything. Once no
+//! call is left undecided, [`resume_run`] starts the worker again on the same
+//! session, and the decided calls run or are refused before the model goes on.
+//!
+//! | From | To | When |
+//! |---|---|---|
+//! | `running` | `awaiting_approval` | The worker's turn stopped with held calls ([`AgentRunStore::await_approval`]) |
+//! | `awaiting_approval` | `queued` → `running` | [`resume_run`]: every held call decided; one caller wins ([`AgentRunStore::begin_resume`]) |
+//! | `awaiting_approval` | `cancelled` | [`cancel_run`]; the held calls are cleared |
+//! | `queued` | `awaiting_approval` | The resumed worker could not be started ([`AgentRunStore::restore_awaiting`]) |
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -28,6 +45,8 @@ pub enum AgentRunStatus {
     Queued,
     Running,
     NeedsInput,
+    /// Calls the worker made wait for a person's decision (governed core).
+    AwaitingApproval,
     Completed,
     Failed,
     CancelRequested,
@@ -40,6 +59,7 @@ impl AgentRunStatus {
             Self::Queued => "queued",
             Self::Running => "running",
             Self::NeedsInput => "needs_input",
+            Self::AwaitingApproval => "awaiting_approval",
             Self::Completed => "completed",
             Self::Failed => "failed",
             Self::CancelRequested => "cancel_requested",
@@ -51,11 +71,18 @@ impl AgentRunStatus {
         matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
     }
 
+    /// Terminal, or waiting for a person: nothing more happens until someone
+    /// acts, so waiting on the run returns.
+    pub fn is_settled(self) -> bool {
+        self.is_terminal() || self == Self::AwaitingApproval
+    }
+
     fn parse(value: &str) -> Result<Self> {
         match value {
             "queued" => Ok(Self::Queued),
             "running" => Ok(Self::Running),
             "needs_input" => Ok(Self::NeedsInput),
+            "awaiting_approval" => Ok(Self::AwaitingApproval),
             "completed" => Ok(Self::Completed),
             "failed" => Ok(Self::Failed),
             "cancel_requested" => Ok(Self::CancelRequested),
@@ -88,6 +115,90 @@ pub struct AgentRun {
     pub started_at_ms: Option<i64>,
     pub completed_at_ms: Option<i64>,
     pub updated_at_ms: i64,
+    /// The calls an `awaiting_approval` run waits on, as listings show them:
+    /// number, id, tool, arguments with secrets redacted, fingerprint,
+    /// `requested_at`, and `reviewer` when the approval reviewer passed the
+    /// call on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_approvals: Vec<Value>,
+    /// The app and user the worker keeps its session and held calls under.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+    /// What the worker was last started with; a resumed worker starts with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch: Option<LaunchContext>,
+}
+
+/// The settings a worker is started with that are not in its configuration
+/// files: its mode and model routes, the approval reviewer choice, and whether
+/// the folder was trusted. Recorded at every launch, so a run resumed after a
+/// decision continues with the settings it held its calls under, whichever
+/// process resumes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchContext {
+    /// The session mode (`read_only`, `plan`, `ask`, `auto`); governed core.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    pub worker_provider: String,
+    pub worker_model: String,
+    pub planner_provider: String,
+    pub planner_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_model: Option<String>,
+    /// Whether the launching process trusted the folder.
+    pub trusted: bool,
+}
+
+impl LaunchContext {
+    /// The context a worker started from `cfg`'s process gets.
+    pub async fn of(cfg: &RuntimeConfig) -> Self {
+        #[cfg(feature = "governed-core")]
+        let mode = Some(
+            crate::governed::session_mode(cfg)
+                .await
+                .as_str()
+                .to_string(),
+        );
+        #[cfg(not(feature = "governed-core"))]
+        let mode = None;
+        #[cfg(feature = "governed-core")]
+        let (reviewer, reviewer_provider, reviewer_model) = (
+            Some(cfg.reviewer.enabled()),
+            cfg.reviewer
+                .provider
+                .map(|provider| format!("{provider:?}").to_ascii_lowercase()),
+            cfg.reviewer.model.clone(),
+        );
+        #[cfg(not(feature = "governed-core"))]
+        let (reviewer, reviewer_provider, reviewer_model) = (None, None, None);
+        Self {
+            mode,
+            worker_provider: format!("{:?}", cfg.worker_provider).to_ascii_lowercase(),
+            worker_model: cfg.worker_model.clone(),
+            planner_provider: format!("{:?}", cfg.planner_provider).to_ascii_lowercase(),
+            planner_model: cfg.planner_model.clone(),
+            reviewer,
+            reviewer_provider,
+            reviewer_model,
+            trusted: process_trusts_folder(),
+        }
+    }
+}
+
+/// Whether this process trusts the folder it runs in.
+fn process_trusts_folder() -> bool {
+    crate::governance::trust::current().is_some_and(|trust| {
+        matches!(
+            trust.state,
+            crate::governance::trust::TrustState::Trusted(_)
+        )
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,15 +263,99 @@ pub fn format_runs_markdown(runs: &[AgentRun]) -> String {
         output.push_str(&format!(
             "| `{}` | {} | `{}` | {} | `{}` |\n",
             run.id,
-            run.status.label(),
+            status_text(run),
             run.agent,
             run.depth,
             run.workspace.display()
         ));
     }
+    for run in runs
+        .iter()
+        .filter(|run| run.status == AgentRunStatus::AwaitingApproval)
+    {
+        output.push_str(&format!(
+            "\n**`{}` waits for your approval:**\n\n```text\n{}```\n`/runs decide {}` shows each call as an approval card; when every call is decided the run continues.\n",
+            run.id,
+            pending_lines(&run.pending_approvals),
+            run.id
+        ));
+    }
     output.push_str("\nUse `/send RUN_ID MESSAGE` or `/cancel RUN_ID` to control a run.");
     output
 }
+
+/// A run's status for a listing: a waiting run says how many calls it holds.
+pub fn status_text(run: &AgentRun) -> String {
+    if run.status == AgentRunStatus::AwaitingApproval {
+        format!(
+            "{} ({} held)",
+            run.status.label(),
+            run.pending_approvals.len()
+        )
+    } else {
+        run.status.label().to_string()
+    }
+}
+
+/// The calls a run waits on, one numbered line each, arguments redacted and
+/// cut to 200 characters, with the approval reviewer's note when it passed
+/// the call on.
+pub fn pending_lines(calls: &[Value]) -> String {
+    let mut out = String::new();
+    for (index, call) in calls.iter().enumerate() {
+        let (args, _) = crate::guardrail::secrets::redact_json(&call["args"]);
+        let number = call["number"].as_u64().unwrap_or(index as u64 + 1);
+        out.push_str(&format!(
+            "  {number}. {} {}\n",
+            call["tool"].as_str().unwrap_or("?"),
+            crate::text::truncate(&args.to_string(), 200, "…")
+        ));
+        if let Some(kinds) = call["redacted"]
+            .as_array()
+            .filter(|kinds| !kinds.is_empty())
+        {
+            let kinds = kinds
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!("     contains a redacted credential: {kinds}\n"));
+        }
+        if let Some(note) = call["reviewer"].as_str() {
+            out.push_str(&format!(
+                "     the approval reviewer passed it to you: {}\n",
+                crate::text::truncate(note, 200, "…")
+            ));
+        }
+    }
+    out
+}
+
+/// `live` (the store's listing of the run's undecided calls) with the notes the
+/// approval reviewer left when the worker held them: the notes live in the
+/// worker's process, so the run record keeps them, matched here by call id.
+pub fn with_recorded_notes(mut live: Vec<Value>, run: &AgentRun) -> Vec<Value> {
+    for call in &mut live {
+        if call.get("reviewer").is_some() {
+            continue;
+        }
+        if let Some(note) = run
+            .pending_approvals
+            .iter()
+            .find(|recorded| recorded["id"] == call["id"])
+            .and_then(|recorded| recorded.get("reviewer"))
+        {
+            call["reviewer"] = note.clone();
+        }
+    }
+    live
+}
+
+/// What a waiting run needs, for the model-facing tools: who may decide.
+pub const AWAITING_APPROVAL_NOTE: &str = "This run is waiting for a person to approve or deny \
+     the calls in pending_approvals. Agents cannot decide them or continue the run: tell the \
+     user, who decides with `zavora-cli approvals list --run RUN_ID` (or `/runs decide RUN_ID` in \
+     the Workspace) and continues it with `zavora-cli agents resume RUN_ID`.";
 
 #[derive(Debug, Clone)]
 pub struct SupervisorPolicy {
@@ -249,6 +444,35 @@ impl AgentRunStore {
         .execute(&self.pool)
         .await
         .context("failed to migrate agent_runs")?;
+        // Columns added after the first release; older stores gain them.
+        let existing = sqlx::query("SELECT name FROM pragma_table_info('agent_runs')")
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(|row| row.try_get::<String, _>("name"))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for (column, statement) in [
+            (
+                "pending_approvals",
+                "ALTER TABLE agent_runs ADD COLUMN pending_approvals TEXT",
+            ),
+            (
+                "app_name",
+                "ALTER TABLE agent_runs ADD COLUMN app_name TEXT",
+            ),
+            ("user_id", "ALTER TABLE agent_runs ADD COLUMN user_id TEXT"),
+            (
+                "launch_context",
+                "ALTER TABLE agent_runs ADD COLUMN launch_context TEXT",
+            ),
+        ] {
+            if !existing.iter().any(|name| name == column) {
+                sqlx::query(statement)
+                    .execute(&self.pool)
+                    .await
+                    .with_context(|| format!("failed to add agent_runs.{column}"))?;
+            }
+        }
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_agent_runs_parent ON agent_runs(parent_run_id, created_at_ms)",
         )
@@ -349,6 +573,10 @@ impl AgentRunStore {
             started_at_ms: None,
             completed_at_ms: None,
             updated_at_ms: now,
+            pending_approvals: Vec::new(),
+            app_name: None,
+            user_id: None,
+            launch: None,
         };
 
         if request.worktree {
@@ -534,7 +762,7 @@ impl AgentRunStore {
         let mut transaction = self.pool.begin().await?;
         let rows = sqlx::query(
             "SELECT id, content FROM agent_run_messages
-             WHERE run_id = ? AND consumed_at_ms IS NULL ORDER BY id ASC",
+             WHERE run_id = ? AND consumed_at_ms IS NULL AND role != 'resume' ORDER BY id ASC",
         )
         .bind(run_id)
         .fetch_all(&mut *transaction)
@@ -556,6 +784,134 @@ impl AgentRunStore {
         }
         transaction.commit().await?;
         Ok(messages)
+    }
+
+    /// Takes the instruction [`begin_resume`](Self::begin_resume) leaves for
+    /// the worker: continue the session from its decided calls. Returns
+    /// whether there was one; taking it consumes it.
+    pub async fn take_resume(&self, run_id: &str) -> Result<bool> {
+        let taken = sqlx::query(
+            "UPDATE agent_run_messages SET consumed_at_ms = ?
+             WHERE run_id = ? AND role = 'resume' AND consumed_at_ms IS NULL",
+        )
+        .bind(now_i64())
+        .bind(run_id)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(taken > 0)
+    }
+
+    /// Records the app and user the worker keeps its session and held calls
+    /// under, so a decision or a cancel finds them.
+    pub async fn record_identity(&self, id: &str, app_name: &str, user_id: &str) -> Result<()> {
+        sqlx::query("UPDATE agent_runs SET app_name = ?, user_id = ? WHERE id = ?")
+            .bind(app_name)
+            .bind(user_id)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    #[cfg(feature = "governed-core")]
+    async fn record_launch(&self, id: &str, context: &LaunchContext) -> Result<()> {
+        sqlx::query("UPDATE agent_runs SET launch_context = ? WHERE id = ?")
+            .bind(serde_json::to_string(context)?)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The worker stopped with calls held for approval: the run waits for a
+    /// person with `calls` (as [`AgentRun::pending_approvals`] shows them).
+    ///
+    /// Returns `false`, changing nothing, when the run is no longer running —
+    /// a cancel arrived while the turn ran — so the caller clears the calls.
+    pub async fn await_approval(&self, id: &str, calls: &[Value]) -> Result<bool> {
+        let now = now_i64();
+        let changed = sqlx::query(
+            "UPDATE agent_runs SET status = 'awaiting_approval', pending_approvals = ?, pid = NULL,
+             updated_at_ms = ? WHERE id = ? AND status = 'running'",
+        )
+        .bind(serde_json::to_string(calls)?)
+        .bind(now)
+        .bind(id)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        if changed == 0 {
+            return Ok(false);
+        }
+        self.append_event(
+            id,
+            "awaiting_approval",
+            json!({ "count": calls.len(), "pending_approvals": calls }),
+        )
+        .await?;
+        Ok(true)
+    }
+
+    /// Moves a waiting run to `queued` and leaves the worker the instruction
+    /// to continue its session, in one transaction.
+    ///
+    /// Only one caller can win: a run that is not `awaiting_approval` (another
+    /// process resumed or cancelled it first) is refused, so a decided call is
+    /// never continued twice.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming the run's state when it is not waiting.
+    pub async fn begin_resume(&self, id: &str) -> Result<AgentRun> {
+        let now = now_i64();
+        let mut transaction = self.pool.begin().await?;
+        let changed = sqlx::query(
+            "UPDATE agent_runs SET status = 'queued', pending_approvals = NULL, error = NULL,
+             updated_at_ms = ? WHERE id = ? AND status = 'awaiting_approval'",
+        )
+        .bind(now)
+        .bind(id)
+        .execute(&mut *transaction)
+        .await?
+        .rows_affected();
+        if changed == 0 {
+            transaction.rollback().await?;
+            let run = self
+                .get(id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("agent run '{id}' not found"))?;
+            return Err(not_waiting(&run));
+        }
+        sqlx::query(
+            "INSERT INTO agent_run_messages (run_id, created_at_ms, role, content)
+             VALUES (?, ?, 'resume', 'continue after the held calls were decided')",
+        )
+        .bind(id)
+        .bind(now)
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        self.append_event(id, "resumed", json!({ "after": "approval" }))
+            .await?;
+        self.get(id).await?.context("resumed agent run disappeared")
+    }
+
+    /// The resumed worker could not be started: the run waits again, so
+    /// `agents resume` can be tried once more and no decision is lost.
+    pub async fn restore_awaiting(&self, id: &str, error: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE agent_runs SET status = 'awaiting_approval', error = ?, pid = NULL,
+             completed_at_ms = NULL, updated_at_ms = ? WHERE id = ? AND status IN ('queued', 'failed')",
+        )
+        .bind(error)
+        .bind(now_i64())
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        self.append_event(id, "awaiting_approval", json!({ "resume_failed": error }))
+            .await?;
+        Ok(())
     }
 
     pub async fn set_process(&self, id: &str, pid: u32) -> Result<()> {
@@ -648,7 +1004,7 @@ impl AgentRunStore {
     pub async fn mark_cancelled(&self, id: &str) -> Result<()> {
         let now = now_i64();
         sqlx::query(
-            "UPDATE agent_runs SET status = 'cancelled', pid = NULL,
+            "UPDATE agent_runs SET status = 'cancelled', pid = NULL, pending_approvals = NULL,
              completed_at_ms = ?, updated_at_ms = ? WHERE id = ?",
         )
         .bind(now)
@@ -673,6 +1029,8 @@ impl AgentRunStore {
             );
         }
         self.enqueue_message(id, "user", message).await?;
+        // A waiting run keeps the message for after its held calls: it is not
+        // started again until a person decides them and resumes it.
         let launch_required = run.status.is_terminal() || run.status == AgentRunStatus::NeedsInput;
         if launch_required {
             sqlx::query(
@@ -696,14 +1054,14 @@ impl AgentRunStore {
     pub async fn active_count(&self, parent_run_id: Option<&str>) -> Result<usize> {
         let row = if let Some(parent) = parent_run_id {
             sqlx::query(
-                "SELECT COUNT(*) AS count FROM agent_runs WHERE parent_run_id = ? AND status IN ('queued','running','needs_input','cancel_requested')",
+                "SELECT COUNT(*) AS count FROM agent_runs WHERE parent_run_id = ? AND status IN ('queued','running','needs_input','awaiting_approval','cancel_requested')",
             )
             .bind(parent)
             .fetch_one(&self.pool)
             .await?
         } else {
             sqlx::query(
-                "SELECT COUNT(*) AS count FROM agent_runs WHERE parent_run_id IS NULL AND status IN ('queued','running','needs_input','cancel_requested')",
+                "SELECT COUNT(*) AS count FROM agent_runs WHERE parent_run_id IS NULL AND status IN ('queued','running','needs_input','awaiting_approval','cancel_requested')",
             )
             .fetch_one(&self.pool)
             .await?
@@ -712,14 +1070,17 @@ impl AgentRunStore {
         Ok(usize::try_from(count).unwrap_or(usize::MAX))
     }
 
-    pub async fn wait_terminal(&self, id: &str, timeout: Duration) -> Result<AgentRun> {
+    /// Waits until the run is terminal or waits for a person
+    /// ([`AgentRunStatus::is_settled`]), so a run holding calls returns at
+    /// once with its pending list instead of waiting out `timeout`.
+    pub async fn wait_settled(&self, id: &str, timeout: Duration) -> Result<AgentRun> {
         let started = std::time::Instant::now();
         loop {
             let run = self
                 .get(id)
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("agent run '{id}' not found"))?;
-            if run.status.is_terminal() {
+            if run.status.is_settled() {
                 return Ok(run);
             }
             if started.elapsed() >= timeout {
@@ -728,6 +1089,20 @@ impl AgentRunStore {
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
     }
+}
+
+/// Why a run that is not waiting for approval cannot be resumed.
+fn not_waiting(run: &AgentRun) -> anyhow::Error {
+    anyhow::anyhow!(
+        "agent run '{}' is {}, not awaiting approval; nothing to resume{}",
+        run.id,
+        run.status.label(),
+        if run.status.is_terminal() {
+            " (`zavora-cli agents retry` starts it over as a new run)"
+        } else {
+            ""
+        }
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -740,6 +1115,211 @@ pub async fn launch_worker(
     store: &AgentRunStore,
     run: &AgentRun,
     options: LaunchOptions<'_>,
+) -> Result<u32> {
+    let context = LaunchContext::of(options.cfg).await;
+    launch_with(store, run, options, context).await
+}
+
+/// Starts the worker of a run whose held calls a person has decided, on the
+/// same session, agent, workspace (or worktree) and launch context, so the
+/// decided calls run or are refused before the model goes on.
+///
+/// A person must have decided every held call first: a run with an
+/// undecided call is refused, as is one whose session no longer holds a
+/// call. Of several callers only one resumes the run
+/// ([`AgentRunStore::begin_resume`]); when the worker cannot be started the
+/// run waits again. Folder trust is the stricter of the launch's and this
+/// process's, so revoking trust in between is honoured.
+///
+/// # Errors
+///
+/// Returns an error when the run is not waiting, a call is undecided, the
+/// session has nothing to resume, or the worker cannot be started.
+pub async fn resume_run(store: &AgentRunStore, id: &str, cfg: &RuntimeConfig) -> Result<AgentRun> {
+    let run = store
+        .get(id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("agent run '{id}' not found"))?;
+    if run.status != AgentRunStatus::AwaitingApproval {
+        return Err(not_waiting(&run));
+    }
+    #[cfg(feature = "governed-core")]
+    {
+        let worker = worker_config(cfg, &run);
+        let undecided = crate::governed::held::pending(&worker).await?;
+        if !undecided.is_empty() {
+            bail!(
+                "agent run '{id}' still has {} call(s) waiting for a decision; approve or deny \
+                 each with `zavora-cli approvals approve N --run {id}` (or `deny`), then resume",
+                undecided.len()
+            );
+        }
+        let sessions = crate::session::build_session_service(&worker).await?;
+        crate::governed::held::resumable(&worker, &sessions).await?;
+    }
+    #[cfg(not(feature = "governed-core"))]
+    let _ = cfg;
+    let mut context = match run.launch.clone() {
+        Some(context) => context,
+        None => LaunchContext::of(cfg).await,
+    };
+    context.trusted = context.trusted && process_trusts_folder();
+    let run = store.begin_resume(id).await?;
+    let options = LaunchOptions {
+        cfg,
+        always_approve: false,
+    };
+    if let Err(error) = launch_with(store, &run, options, context).await {
+        store.restore_awaiting(id, &error.to_string()).await?;
+        return Err(error);
+    }
+    store
+        .get(id)
+        .await?
+        .context("resumed agent run disappeared")
+}
+
+/// The run a `/runs` or `/permissions` argument of the form `decide RUN_ID`
+/// names.
+///
+/// # Example
+///
+/// ```
+/// use zavora_cli::agent_supervisor::decide_target;
+///
+/// assert_eq!(decide_target("decide ar-1-2-3"), Some("ar-1-2-3"));
+/// assert_eq!(decide_target("list"), None);
+/// ```
+pub fn decide_target(argument: &str) -> Option<&str> {
+    let (verb, run_id) = argument.trim().split_once(char::is_whitespace)?;
+    let run_id = run_id.trim();
+    (verb.eq_ignore_ascii_case("decide") && !run_id.is_empty()).then_some(run_id)
+}
+
+/// `/runs decide RUN` and `/permissions decide RUN`: each call the run holds
+/// is shown on the approval card a foreground call gets (secrets redacted,
+/// the reviewer's note included) and decided by the person's answer; once no
+/// call is left undecided the run is resumed. Returns what happened, for the
+/// transcript.
+///
+/// The card's `y` and `t` approve the one call; `n` denies it. A held call is
+/// decided one call at a time, so no answer here grants anything further.
+pub async fn decide_run_interactively(
+    store: &AgentRunStore,
+    run_id: &str,
+    cfg: &RuntimeConfig,
+) -> String {
+    #[cfg(feature = "governed-core")]
+    {
+        match decide_run_calls(store, run_id, cfg).await {
+            Ok(message) => message,
+            Err(error) => format!("Could not decide run `{run_id}`: {error}"),
+        }
+    }
+    #[cfg(not(feature = "governed-core"))]
+    {
+        let _ = (store, run_id, cfg);
+        crate::governance::PERMISSIONS_NEED_GOVERNED_CORE.to_string()
+    }
+}
+
+#[cfg(feature = "governed-core")]
+async fn decide_run_calls(
+    store: &AgentRunStore,
+    run_id: &str,
+    cfg: &RuntimeConfig,
+) -> Result<String> {
+    use crate::governed::held;
+    use crate::tools::confirming::{ApprovalDecision, CardOptions, ask_person_card};
+    let run = store
+        .get(run_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("agent run '{run_id}' not found"))?;
+    if run.status != AgentRunStatus::AwaitingApproval {
+        return Ok(format!(
+            "Run `{run_id}` is {}; it is not waiting for approval.",
+            run.status.label()
+        ));
+    }
+    let worker = worker_config(cfg, &run);
+    let calls = with_recorded_notes(held::pending_json(&held::pending(&worker).await?), &run);
+    let (mut approved, mut denied) = (0usize, 0usize);
+    for call in &calls {
+        let tool = call["tool"].as_str().unwrap_or("?");
+        let (args, _) = crate::guardrail::secrets::redact_json(&call["args"]);
+        let mut detail = format!(
+            "Background run {run_id} ({}) is waiting on this call:\n{tool}\n{}",
+            run.agent,
+            serde_json::to_string_pretty(&args).unwrap_or_else(|_| args.to_string())
+        );
+        if let Some(note) = call["reviewer"].as_str() {
+            detail.push_str(&format!(
+                "\n\nThe approval reviewer passed this call to you: {note}"
+            ));
+        }
+        detail.push_str(
+            "\n\ny (or t) approves this one call, n denies it; the run continues once every \
+             call is decided.",
+        );
+        let answer = ask_person_card(&run.agent, tool, &detail, CardOptions::default()).await;
+        let approve = matches!(
+            answer.decision,
+            ApprovalDecision::AllowOnce
+                | ApprovalDecision::TrustSession
+                | ApprovalDecision::RememberUser
+        );
+        let id = call["id"].as_str().unwrap_or_default();
+        held::decide_listed(
+            &worker,
+            id,
+            approve,
+            (!approve).then_some("denied by the person in the Workspace"),
+            &format!("list --run {run_id}"),
+        )
+        .await?;
+        if approve {
+            approved += 1;
+        } else {
+            denied += 1;
+        }
+    }
+    let decided =
+        format!("Approved {approved} and denied {denied} held call(s) of run `{run_id}`.");
+    let left = held::pending(&worker).await?.len();
+    if left > 0 {
+        return Ok(format!(
+            "{decided} {left} call(s) still wait for a decision."
+        ));
+    }
+    let resumed = resume_run(store, run_id, cfg).await?;
+    Ok(format!(
+        "{decided} The run continues ({}); `/runs` shows its state.",
+        resumed.status.label()
+    ))
+}
+
+/// `cfg` as the run's worker has it: the worker's session in the supervisor's
+/// session database, under the app and user the worker recorded, as its agent.
+pub fn worker_config(cfg: &RuntimeConfig, run: &AgentRun) -> RuntimeConfig {
+    let mut worker = cfg.clone();
+    worker.session_backend = crate::cli::SessionBackend::Sqlite;
+    worker.session_db_url = default_agent_session_url();
+    worker.session_id = run.session_id.clone();
+    worker.agent_name = run.agent.clone();
+    if let Some(app_name) = &run.app_name {
+        worker.app_name = app_name.clone();
+    }
+    if let Some(user_id) = &run.user_id {
+        worker.user_id = user_id.clone();
+    }
+    worker
+}
+
+async fn launch_with(
+    store: &AgentRunStore,
+    run: &AgentRun,
+    options: LaunchOptions<'_>,
+    context: LaunchContext,
 ) -> Result<u32> {
     if let Some(parent) = run.log_path.parent() {
         std::fs::create_dir_all(parent).with_context(|| {
@@ -765,12 +1345,10 @@ pub async fn launch_worker(
     // project file is passed as the project layer, with --trust; an untrusted
     // folder's file is not passed, and the worker skips it as this process did.
     let explicit_config = crate::config::config_path_is_explicit();
-    let trusted = crate::governance::trust::current().is_some_and(|trust| {
-        matches!(
-            trust.state,
-            crate::governance::trust::TrustState::Trusted(_)
-        )
-    });
+    let trusted = context.trusted;
+    // Only the governed core resumes a run, so only it keeps the context.
+    #[cfg(feature = "governed-core")]
+    store.record_launch(&run.id, &context).await?;
     let mut command = Command::new(executable);
     command
         .args(worker_args(
@@ -788,41 +1366,25 @@ pub async fn launch_worker(
         .env("ZAVORA_SESSION_DB_URL", default_agent_session_url())
         .env("ZAVORA_SESSION_ID", &run.session_id)
         .env("ZAVORA_SUPERVISOR_RUN_ID", &run.id)
-        .env(
-            "ZAVORA_WORKER_PROVIDER",
-            format!("{:?}", options.cfg.worker_provider).to_ascii_lowercase(),
-        )
-        .env("ZAVORA_WORKER_MODEL", &options.cfg.worker_model)
+        .env("ZAVORA_WORKER_PROVIDER", &context.worker_provider)
+        .env("ZAVORA_WORKER_MODEL", &context.worker_model)
         // The parent's planner route, so a worker started with `--provider`
         // plans on the same provider instead of detecting one again.
-        .env(
-            "ZAVORA_PLANNER_PROVIDER",
-            format!("{:?}", options.cfg.planner_provider).to_ascii_lowercase(),
-        )
-        .env("ZAVORA_PLANNER_MODEL", &options.cfg.planner_model);
-    // The worker continues this session's work in its current mode.
-    #[cfg(feature = "governed-core")]
-    command.env(
-        "ZAVORA_MODE",
-        crate::governed::session_mode(options.cfg).await.as_str(),
-    );
-    // The worker keeps this process's approval reviewer choice and route.
-    #[cfg(feature = "governed-core")]
-    {
-        let reviewer = &options.cfg.reviewer;
-        command.env(
-            "ZAVORA_REVIEWER",
-            if reviewer.enabled() { "true" } else { "false" },
-        );
-        if let Some(provider) = reviewer.provider {
-            command.env(
-                "ZAVORA_REVIEWER_PROVIDER",
-                format!("{provider:?}").to_ascii_lowercase(),
-            );
-        }
-        if let Some(model) = &reviewer.model {
-            command.env("ZAVORA_REVIEWER_MODEL", model);
-        }
+        .env("ZAVORA_PLANNER_PROVIDER", &context.planner_provider)
+        .env("ZAVORA_PLANNER_MODEL", &context.planner_model);
+    // The worker continues this session's work in its current mode, and keeps
+    // this process's approval reviewer choice and route.
+    if let Some(mode) = &context.mode {
+        command.env("ZAVORA_MODE", mode);
+    }
+    if let Some(enabled) = context.reviewer {
+        command.env("ZAVORA_REVIEWER", if enabled { "true" } else { "false" });
+    }
+    if let Some(provider) = &context.reviewer_provider {
+        command.env("ZAVORA_REVIEWER_PROVIDER", provider);
+    }
+    if let Some(model) = &context.reviewer_model {
+        command.env("ZAVORA_REVIEWER_MODEL", model);
     }
     if !explicit_config && trusted {
         command.env(crate::config::PROJECT_CONFIG_ENV, &config_path);
@@ -870,10 +1432,35 @@ pub async fn cancel_run(store: &AgentRunStore, id: &str) -> Result<AgentRun> {
             .await?;
     }
     store.mark_cancelled(id).await?;
+    clear_held_calls(store, &original).await?;
     store
         .get(id)
         .await?
         .context("cancelled agent run disappeared")
+}
+
+/// A cancelled run leaves nothing held: each call its worker held is closed as
+/// denied and the decision consumed, so no listing shows it and no later run
+/// takes it.
+async fn clear_held_calls(store: &AgentRunStore, run: &AgentRun) -> Result<()> {
+    #[cfg(feature = "governed-core")]
+    if let (Some(app_name), Some(user_id)) = (&run.app_name, &run.user_id) {
+        let cleared = crate::governed::held::clear(
+            app_name,
+            user_id,
+            &run.session_id,
+            "the agent run was cancelled",
+        )
+        .await?;
+        if cleared > 0 {
+            store
+                .append_event(&run.id, "held_calls_cleared", json!({ "count": cleared }))
+                .await?;
+        }
+    }
+    #[cfg(not(feature = "governed-core"))]
+    let _ = (store, run);
+    Ok(())
 }
 
 pub fn remove_worktree(run: &AgentRun, force: bool) -> Result<()> {
@@ -1090,6 +1677,15 @@ fn run_from_row(row: sqlx::sqlite::SqliteRow) -> Result<AgentRun> {
         started_at_ms: row.try_get("started_at_ms")?,
         completed_at_ms: row.try_get("completed_at_ms")?,
         updated_at_ms: row.try_get("updated_at_ms")?,
+        pending_approvals: row
+            .try_get::<Option<String>, _>("pending_approvals")?
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default(),
+        app_name: row.try_get("app_name")?,
+        user_id: row.try_get("user_id")?,
+        launch: row
+            .try_get::<Option<String>, _>("launch_context")?
+            .and_then(|text| serde_json::from_str(&text).ok()),
     })
 }
 
@@ -1309,6 +1905,180 @@ mod tests {
         assert!(resumed.launch_required);
         assert_eq!(resumed.run.session_id, run.session_id);
         assert_eq!(resumed.run.status, AgentRunStatus::Queued);
+    }
+
+    async fn running_run(store: &AgentRunStore, workspace: &Path) -> AgentRun {
+        let run = store
+            .create_run(
+                NewAgentRun {
+                    parent_run_id: None,
+                    parent_session_id: "s".into(),
+                    agent: "developer_agent".into(),
+                    task: "edit".into(),
+                    workspace: workspace.into(),
+                    worktree: false,
+                    retry_of: None,
+                },
+                &SupervisorPolicy::default(),
+            )
+            .await
+            .unwrap();
+        // Running with no recorded pid, so no process check marks it failed.
+        sqlx::query("UPDATE agent_runs SET status = 'running' WHERE id = ?")
+            .bind(&run.id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        run
+    }
+
+    fn held_call() -> Vec<Value> {
+        vec![json!({
+            "number": 1, "id": "abc", "tool": "write_file",
+            "args": {"path": "held.txt"}, "requested_at": "2026-12-07T00:00:00Z",
+            "reviewer": "a person should look"
+        })]
+    }
+
+    /// running → awaiting_approval → queued (once) → awaiting again when the
+    /// worker cannot start; messages wait; waiting returns at once.
+    #[tokio::test]
+    async fn a_held_run_waits_for_a_person_and_resumes_once() {
+        let (temp, store) = store().await;
+        let run = running_run(&store, temp.path()).await;
+
+        assert!(store.await_approval(&run.id, &held_call()).await.unwrap());
+        let waiting = store.get(&run.id).await.unwrap().unwrap();
+        assert_eq!(waiting.status, AgentRunStatus::AwaitingApproval);
+        assert_eq!(waiting.pending_approvals, held_call());
+        assert!(waiting.status.is_settled() && !waiting.status.is_terminal());
+        assert_eq!(status_text(&waiting), "awaiting_approval (1 held)");
+        assert_eq!(store.active_count(None).await.unwrap(), 1);
+        let markdown = format_runs_markdown(std::slice::from_ref(&waiting));
+        assert!(markdown.contains("/runs decide") && markdown.contains("a person should look"));
+
+        let started = std::time::Instant::now();
+        let settled = store
+            .wait_settled(&run.id, Duration::from_secs(60))
+            .await
+            .unwrap();
+        assert_eq!(settled.status, AgentRunStatus::AwaitingApproval);
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        // A follow-up is kept for after the decision; nothing is launched.
+        let queued = store.prepare_continuation(&run.id, "later").await.unwrap();
+        assert!(!queued.launch_required);
+        assert_eq!(queued.run.status, AgentRunStatus::AwaitingApproval);
+
+        let resumed = store.begin_resume(&run.id).await.unwrap();
+        assert_eq!(resumed.status, AgentRunStatus::Queued);
+        assert!(resumed.pending_approvals.is_empty());
+        let second = store.begin_resume(&run.id).await.unwrap_err().to_string();
+        assert!(second.contains("not awaiting approval"), "{second}");
+
+        // The worker takes the instruction once; other messages stay ordinary.
+        assert!(store.take_resume(&run.id).await.unwrap());
+        assert!(!store.take_resume(&run.id).await.unwrap());
+        assert_eq!(
+            store.drain_messages(&run.id).await.unwrap(),
+            ["edit", "later"]
+        );
+
+        // A worker that could not start leaves the run waiting again.
+        store
+            .restore_awaiting(&run.id, "spawn failed")
+            .await
+            .unwrap();
+        let again = store.get(&run.id).await.unwrap().unwrap();
+        assert_eq!(again.status, AgentRunStatus::AwaitingApproval);
+        assert_eq!(again.error.as_deref(), Some("spawn failed"));
+        let kinds = store
+            .events(&run.id, 0)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|event| event.kind)
+            .collect::<Vec<_>>();
+        assert!(
+            kinds.contains(&"awaiting_approval".to_string())
+                && kinds.contains(&"resumed".to_string()),
+            "{kinds:?}"
+        );
+    }
+
+    /// A run that is not running (a cancel arrived during the turn) is not
+    /// parked; a cancelled run lists no held call.
+    #[tokio::test]
+    async fn only_a_running_run_parks_and_a_cancel_clears_the_list() {
+        let (temp, store) = store().await;
+        let run = running_run(&store, temp.path()).await;
+        store.request_cancel(&run.id).await.unwrap();
+        assert!(!store.await_approval(&run.id, &held_call()).await.unwrap());
+
+        let other = running_run(&store, temp.path()).await;
+        assert!(store.await_approval(&other.id, &held_call()).await.unwrap());
+        let cancelled = cancel_run(&store, &other.id).await.unwrap();
+        assert_eq!(cancelled.status, AgentRunStatus::Cancelled);
+        assert!(cancelled.pending_approvals.is_empty());
+        assert!(store.begin_resume(&other.id).await.is_err());
+    }
+
+    /// A store written before held calls gains the new columns on open.
+    #[tokio::test]
+    async fn an_older_store_gains_the_held_call_columns() {
+        let temp = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", temp.path().join("old.db").display());
+        let pool = SqlitePoolOptions::new()
+            .connect(&format!("{url}?mode=rwc"))
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE agent_runs (id TEXT PRIMARY KEY, parent_run_id TEXT,
+             parent_session_id TEXT NOT NULL, session_id TEXT NOT NULL, agent TEXT NOT NULL,
+             task TEXT NOT NULL, status TEXT NOT NULL, depth INTEGER NOT NULL,
+             workspace TEXT NOT NULL, worktree_path TEXT, provider TEXT, model TEXT, pid INTEGER,
+             log_path TEXT NOT NULL, response TEXT, error TEXT, retry_of TEXT,
+             created_at_ms INTEGER NOT NULL, started_at_ms INTEGER, completed_at_ms INTEGER,
+             updated_at_ms INTEGER NOT NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO agent_runs VALUES ('ar-old', NULL, 's', 'agent-session-ar-old', 'a', 't',
+             'completed', 0, '/tmp', NULL, NULL, NULL, NULL, '/tmp/log', 'ok', NULL, NULL, 1, 1, 1, 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let store = AgentRunStore::open(&url).await.unwrap();
+        let old = store.get("ar-old").await.unwrap().unwrap();
+        assert_eq!(old.status, AgentRunStatus::Completed);
+        assert!(old.pending_approvals.is_empty() && old.launch.is_none());
+        store
+            .record_identity("ar-old", "app", "user")
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get("ar-old")
+                .await
+                .unwrap()
+                .unwrap()
+                .app_name
+                .as_deref(),
+            Some("app")
+        );
+    }
+
+    #[test]
+    fn decide_names_a_run() {
+        assert_eq!(decide_target("decide ar-1"), Some("ar-1"));
+        assert_eq!(decide_target("  DECIDE   ar-2 "), Some("ar-2"));
+        assert_eq!(decide_target("decide"), None);
+        assert_eq!(decide_target("revoke 1"), None);
     }
 
     #[test]

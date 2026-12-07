@@ -239,7 +239,10 @@ A trusted project's `.zavora/config.toml` may only narrow the reviewer
 | `max_denials`, `max_consecutive_denials`, `timeout_secs` | Only lowered |
 
 Durable workers (`agents spawn`) inherit the parent's reviewer setting and
-model.
+model, and a resumed worker keeps the setting it was started with. A call the
+reviewer passes on holds the run as `awaiting_approval`, with the reason under
+`reviewer` in `agents status`, `approvals list --run` and the `/runs decide`
+card ([`SUBAGENTS.md`](SUBAGENTS.md#runs-waiting-for-approval)).
 
 ## Limits
 

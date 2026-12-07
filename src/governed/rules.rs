@@ -518,20 +518,58 @@ pub async fn command(cfg: &RuntimeConfig, argument: &str) -> String {
         .split_once(char::is_whitespace)
         .map_or((argument, ""), |(verb, rest)| (verb, rest.trim()));
     let result = match (verb, rest.is_empty()) {
-        ("" | "list", _) => list_text(cfg).await.map(|text| {
-            format!(
-                "{text}\n\nApproval reviewer: {}",
-                crate::governance::reviewer::permissions_text(cfg)
-            )
-        }),
+        ("" | "list", _) => {
+            let waiting = waiting_runs_text().await;
+            list_text(cfg).await.map(|text| {
+                format!(
+                    "{text}\n\nApproval reviewer: {}{waiting}",
+                    crate::governance::reviewer::permissions_text(cfg)
+                )
+            })
+        }
         ("allow", false) => grant_pattern(cfg, rest, RuleLifetime::User, false).await,
         // `/allow PATTERN`: this session only, as before the governed core.
         ("allow-session", false) => grant_pattern(cfg, rest, RuleLifetime::Session, false).await,
         ("deny", false) => grant_pattern(cfg, rest, RuleLifetime::Session, true).await,
         ("revoke", false) => revoke(cfg, rest).await,
         _ => Err(anyhow!(
-            "Usage: /permissions [list] | allow PATTERN | deny PATTERN | revoke N"
+            "Usage: /permissions [list] | allow PATTERN | deny PATTERN | revoke N | decide RUN_ID"
         )),
     };
     result.unwrap_or_else(|error| error.to_string())
+}
+
+/// The background runs waiting for approval, for the `/permissions` list;
+/// empty when there are none or the run store cannot be read.
+async fn waiting_runs_text() -> String {
+    use crate::agent_supervisor::{AgentRunStatus, AgentRunStore, default_store_url};
+    // Listing never creates the store.
+    let url = default_store_url();
+    if crate::session::sqlite_path_from_url(&url).is_some_and(|path| !path.exists()) {
+        return String::new();
+    }
+    let Ok(store) = AgentRunStore::open(&url).await else {
+        return String::new();
+    };
+    let waiting = store
+        .list(200)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|run| run.status == AgentRunStatus::AwaitingApproval)
+        .map(|run| {
+            format!(
+                "\n  {} ({}): {} held call(s); `/permissions decide {}`",
+                run.id,
+                run.agent,
+                run.pending_approvals.len(),
+                run.id
+            )
+        })
+        .collect::<String>();
+    if waiting.is_empty() {
+        waiting
+    } else {
+        format!("\n\nBackground runs waiting for your approval:{waiting}")
+    }
 }

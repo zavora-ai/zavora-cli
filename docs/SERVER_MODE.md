@@ -96,6 +96,11 @@ the model, and only a call it passes on (or one it never answers, such as an
 `reviewer`. Reviewer requests use the server's provider key and count against
 the run's budget.
 
+A background agent's held calls are in the same store under its own session
+(`agent-session-RUN`, as `zavora-cli agents status RUN` shows): the decision
+endpoints decide them with that `session_id`, and `zavora-cli agents resume RUN`
+continues the run; `/v1/sessions/{id}/resume` does not start workers.
+
 Held calls and decisions are kept in `~/.zavora/approvals.db` of the server's
 user, keyed by app, user and session, so `zavora-cli approvals` sees and decides
 the same calls ([`HEADLESS.md`](HEADLESS.md#held-calls)). A decision binds to
