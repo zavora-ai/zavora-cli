@@ -225,7 +225,7 @@ async fn run_headless_to<W: Write>(
                 sequence += 1;
             }
         }
-        let pending = held_calls(cfg).await?;
+        let pending = held_calls(runner, cfg).await?;
         if pending.is_empty() {
             fail_on_error_only_response(&answer, &runtime_errors)?;
         }
@@ -245,7 +245,7 @@ async fn run_headless_to<W: Write>(
         let (answer, captured_tool_calls) =
             run_buffered(runner, cfg, prompt, retrieval, telemetry).await?;
         tool_calls = captured_tool_calls;
-        let pending = held_calls(cfg).await?;
+        let pending = held_calls(runner, cfg).await?;
         let answer = apply_guardrail(cfg, telemetry, "output", cfg.guardrail_output_mode, &answer)?;
         match format {
             OutputFormat::Text => {
@@ -400,14 +400,15 @@ fn write_event<W: Write>(
     )
 }
 
-/// The calls this run held for approval, as the output lists them.
-async fn held_calls(cfg: &RuntimeConfig) -> Result<Vec<Value>> {
+/// The calls this run held for approval, as the output lists them: only a run
+/// marked to hold calls has any.
+async fn held_calls(runner: &Runner, cfg: &RuntimeConfig) -> Result<Vec<Value>> {
     #[cfg(feature = "governed-core")]
-    if crate::governed::held::holding() {
+    if crate::governed::held::holds(runner.run_config()) {
         let pending = crate::governed::held::pending(cfg).await?;
         return Ok(crate::governed::held::pending_json(&pending));
     }
-    let _ = cfg;
+    let _ = (runner, cfg);
     Ok(Vec::new())
 }
 

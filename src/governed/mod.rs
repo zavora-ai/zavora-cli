@@ -35,6 +35,7 @@ use crate::hooks::{HookConfig, HookPoint};
 use crate::tool_policy::{any_pattern_matches, matches_wildcard};
 
 pub mod held;
+pub mod mcp;
 pub mod prompter;
 pub mod rules;
 pub mod sandbox;
@@ -449,6 +450,23 @@ pub struct WorkerParts {
 /// tool whose name collides with a harness tool after aliasing, or a project
 /// `.adk/harness.toml` that requires the OS sandbox.
 pub fn build_worker(cfg: Option<&RuntimeConfig>, parts: WorkerParts) -> Result<Arc<dyn Agent>> {
+    let worker = build_harness(cfg, parts)?;
+    Ok(match worker.runtime().confirmation_handler().cloned() {
+        Some(handler) => Arc::new(GovernedWorker {
+            inner: worker.agent(),
+            handler,
+        }),
+        None => worker.agent(),
+    })
+}
+
+/// The harness agent [`build_worker`] wraps, for a surface that drives the
+/// governed path itself (`mcp serve`).
+///
+/// # Errors
+///
+/// As [`build_worker`].
+pub fn build_harness(cfg: Option<&RuntimeConfig>, parts: WorkerParts) -> Result<HarnessAgent> {
     let trusted = crate::governance::trust::project_inputs_allowed();
     let harness_config = if trusted {
         Some(HarnessConfig::discover(&parts.workspace).map_err(|error| anyhow!("{error}"))?)
@@ -479,13 +497,7 @@ pub fn build_worker(cfg: Option<&RuntimeConfig>, parts: WorkerParts) -> Result<A
                     None => status,
                 };
                 sandbox::record_status(status);
-                return Ok(match worker.runtime().confirmation_handler().cloned() {
-                    Some(handler) => Arc::new(GovernedWorker {
-                        inner: worker.agent(),
-                        handler,
-                    }),
-                    None => worker.agent(),
-                });
+                return Ok(worker);
             }
             Err(error)
                 if error.code == "harness.sandbox_unavailable"
@@ -748,9 +760,11 @@ impl Agent for GovernedWorker {
 
     fn configure_run(&self, agent_name: &str, config: &mut adk_rust::RunConfig) {
         self.inner.configure_run(agent_name, config);
-        // A run with nobody to ask holds what needs approval: with no handler
-        // the governed path records the call as pending and the run stops.
-        config.tool_confirmation_handler = if held::holding() {
+        // A run marked to hold calls has nobody to ask: with no handler the
+        // governed path records the call as pending and the run stops. The mark
+        // is the run's own, so one process can serve runs that hold and runs
+        // that ask side by side.
+        config.tool_confirmation_handler = if held::holds(config) {
             None
         } else {
             Some(self.handler.clone())

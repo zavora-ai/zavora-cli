@@ -5,7 +5,8 @@
 //! |---|---|
 //! | Workspace (TUI) | The approval card: `Y` once, `T` this session, `A` every session, `E` edit the arguments, `N` deny |
 //! | Classic chat | The same answers on a `[y/n/t/a/e]` prompt |
-//! | Headless, `server serve` | No one to ask: refused with a message naming `--approve-tool`, `--always-approve` and a mode that allows the call |
+//! | Automation that does not hold calls (`workflow`, `agents run`, `ralph`) | No one to ask: refused with a message naming `--approve-tool`, `--always-approve` and a mode that allows the call |
+//! | `ask`, `server serve`, `mcp serve` | Not asked unless `--always-approve`: the run holds the call ([`super::held`]), or `mcp serve` asks through elicitation ([`super::mcp`]) |
 //!
 //! Before a person is asked, `--always-approve` and `--approve-tool` answer;
 //! a retry on the host (`unsandboxed: true`) is never answered by a flag alone. `A` remembers the rule the harness offers
@@ -226,7 +227,7 @@ impl ApprovalPrompter for ZavoraPrompter {
             return Ok(PromptAnswer::Deny {
                 message: Some(format!(
                     "Tool '{tool}' needs approval (mode: {}), and this run has no one to ask \
-                     (headless, server, or MCP serve mode); start it with --approve-tool {tool} \
+                     and does not hold calls; start it with --approve-tool {tool} \
                      or --always-approve, or set a mode that allows it",
                     prompt.mode
                 )),

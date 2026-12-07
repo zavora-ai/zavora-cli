@@ -10,8 +10,8 @@ cargo run -- server serve --host 127.0.0.1 --port 8787
 
 - Default bind: `127.0.0.1:8787`. `--host` takes an IP address, not a hostname.
 - Active profile/runtime config still applies (provider, model, retrieval, guardrails, sessions, tool approvals). The server never asks about folder trust: in an untrusted folder it starts without the project's configuration and says so on stderr; start it with `--trust` or run `zavora-cli trust grant` first ([`FOLDER_TRUST.md`](FOLDER_TRUST.md)).
-- A non-loopback bind is refused unless `ZAVORA_SERVER_AUTH_TOKEN` is set. With a token, `/v1/ask`, `/v1/interrupt`, `/v1/admin/freeze`, `/v1/admin/unfreeze`, and `/v1/a2a/ping` require `Authorization: Bearer <token>`; `/healthz` stays open and adds the app name and profile only for an authenticated caller.
-- The server never waits for a tool approval: a call that needs one is refused, and the refusal reaches the caller in the answer. Approve tools when starting the server, for example `zavora-cli --approve-tool fs_write server serve`. See [`PERMISSIONS.md`](PERMISSIONS.md).
+- A non-loopback bind is refused unless `ZAVORA_SERVER_AUTH_TOKEN` is set. With a token, every endpoint except `/healthz` requires `Authorization: Bearer <token>`; `/healthz` stays open and adds the app name and profile only for an authenticated caller.
+- The server never waits for a tool approval. Without the governed core, a call that needs one is refused, and the refusal reaches the caller in the answer. With the governed core the call is held, and the request answers `409 Conflict` with the held calls ([Held calls](#held-calls-governed-core)). Either way, tools approved when the server starts run without a decision, for example `zavora-cli --approve-tool fs_write server serve` (`write_file` with the governed core, which accepts both names). See [`PERMISSIONS.md`](PERMISSIONS.md).
 
 ## Endpoints
 
@@ -43,6 +43,9 @@ Response:
 }
 ```
 
+With the governed core, a run that held calls answers `409 Conflict` instead;
+see [Held calls](#held-calls-governed-core).
+
 ### `POST /v1/interrupt`
 
 Request:
@@ -57,7 +60,8 @@ of that session.
 ### `POST /v1/admin/freeze`
 
 The kill switch: stops every run of this server before its next tool call or
-model call, and refuses new `/v1/ask` requests with `503 Service Unavailable`
+model call, and refuses new `/v1/ask` requests (with the governed core, resumes
+and approvals too) with `503 Service Unavailable`
 and the reason until it is lifted. The body is optional:
 
 ```json
@@ -70,6 +74,134 @@ See [`KILL_SWITCH.md`](KILL_SWITCH.md).
 ### `POST /v1/admin/unfreeze`
 
 Lifts the kill switch. Response: `{ "frozen": false }`.
+
+## Held calls (governed core)
+
+A build with the governed core ([`GOVERNED_CORE.md`](GOVERNED_CORE.md)) holds a
+call the session's mode or an `always_ask` rule needs an approval for, instead
+of refusing it. The run stops after the model's turn, and nothing waits:
+
+1. `POST /v1/ask` answers `409 Conflict` with the held calls.
+2. An operator lists them (`GET /v1/approvals`) and decides each one
+   (`POST /v1/approvals/{id}/approve` or `/deny`).
+3. `POST /v1/sessions/{id}/resume` continues the session without a new message:
+   approved calls run, denied ones report the reason to the model, and the model
+   carries on. A run that holds calls again answers `409` again.
+
+Held calls and decisions are kept in `~/.zavora/approvals.db` of the server's
+user, keyed by app, user and session, so `zavora-cli approvals` sees and decides
+the same calls ([`HEADLESS.md`](HEADLESS.md#held-calls)). A decision binds to
+the call's fingerprint — the agent, the tool, its publisher and the exact
+arguments — and to the session it was held in.
+
+### Who may decide
+
+The server has one bearer token, so whoever presents it is the operator: an
+authenticated caller may see and decide the held calls of every session of the
+server's app. Sessions keep decisions apart: a decision names a session, and is
+recorded only for a call held in that session, so a call `id` from one session
+decides nothing in another (`404`).
+
+| Endpoint | Without `ZAVORA_SERVER_AUTH_TOKEN` | With it |
+|---|---|---|
+| `GET /v1/approvals`, `POST /v1/sessions/{id}/resume` | Open, like `/v1/ask` (loopback only) | Bearer token |
+| `POST /v1/approvals/{id}/approve`, `/deny` | `403`: decide as the server's user with `zavora-cli approvals` | Bearer token |
+
+Deciding needs a configured token because an approval can let a command run
+outside the sandbox; without a token, any local process could give it.
+
+### `409` from `/v1/ask` and `/v1/sessions/{id}/resume`
+
+```json
+{
+  "status": "approval_required",
+  "error": "1 call(s) held for approval; decide each with POST /v1/approvals/{id}/approve or /deny, then POST /v1/sessions/build-42/resume",
+  "answer": "I need to write release-notes.md.",
+  "provider": "anthropic",
+  "model": "claude-sonnet-5-5",
+  "session_id": "build-42",
+  "user_id": "local-user",
+  "pending_approvals": [
+    {
+      "number": 1,
+      "id": "5f0c9a…",
+      "tool": "write_file",
+      "args": { "path": "release-notes.md", "content": "…" },
+      "fingerprint": "…",
+      "requested_at": "2026-12-07T09:30:00+00:00"
+    }
+  ]
+}
+```
+
+`pending_approvals` has the shape of the headless result's list. `id`, the
+SHA-256 of the fingerprint, names the call in a URL. A fingerprint carries
+the call's whole arguments, so it is not used in paths. A run answers `409`
+while any call of its session waits for a decision, including one an earlier
+request held, as a headless `ask` exits with `20`.
+
+### `GET /v1/approvals?session_id=S&user_id=U`
+
+Both parameters are optional and default to the server's session and user, as
+for `/v1/ask`. Response: `{"session_id", "user_id", "pending_approvals": [...]}`.
+
+### `POST /v1/approvals/{id}/approve` and `POST /v1/approvals/{id}/deny`
+
+`{id}` is a call's `id` from the list. The body is optional:
+
+```json
+{ "session_id": "build-42", "user_id": "local-user", "reason": "use the staging bucket" }
+```
+
+`reason` is what the model is told about a denial. Response:
+`{"decision": "approved", "id", "tool", "session_id", "user_id", "next": "POST /v1/sessions/build-42/resume"}`.
+An approval is refused while the kill switch is on; a denial is recorded.
+
+### `POST /v1/sessions/{id}/resume`
+
+Continues session `{id}`; the optional body names the user (`{"user_id": "…"}`).
+Response: the `/v1/ask` response, or `409` when calls are held again. A session
+the server has never run answers `404`. With the default `memory` session
+backend a session ends with the server process while its held calls stay in
+`approvals.db`; start the server with `--session-backend sqlite` when held calls
+must survive a restart.
+
+### Status codes
+
+| Code | When |
+|---:|---|
+| `200` | The run finished; a decision was recorded; the list was read |
+| `400` | Empty prompt, prompt over the limit, an input guardrail refusal, or an invalid body |
+| `401` | A token is configured and the request does not present it |
+| `403` | A decision on a server without `ZAVORA_SERVER_AUTH_TOKEN`; an output guardrail refusal |
+| `404` | No such held call in the named session; resuming a session the server never ran |
+| `409` | The run held calls for approval |
+| `500` | The run or the approval store failed |
+| `503` | The kill switch is on (asks, resumes and approvals) |
+
+### Example
+
+```bash
+export ZAVORA_SERVER_AUTH_TOKEN="$(openssl rand -hex 32)"
+zavora-cli --mode ask server serve --port 8787 &
+
+AUTH="Authorization: Bearer ${ZAVORA_SERVER_AUTH_TOKEN}"
+curl -s -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"prompt": "Write the release notes", "session_id": "build-42"}' \
+  http://127.0.0.1:8787/v1/ask
+# 409 {"status": "approval_required", "pending_approvals": [{"id": "5f0c9a…", ...}], ...}
+
+curl -s -H "$AUTH" 'http://127.0.0.1:8787/v1/approvals?session_id=build-42'
+curl -s -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"session_id": "build-42"}' \
+  http://127.0.0.1:8787/v1/approvals/5f0c9a…/approve
+curl -s -H "$AUTH" -X POST http://127.0.0.1:8787/v1/sessions/build-42/resume
+# 200 {"answer": "...", "session_id": "build-42", ...}
+```
+
+From a shell on the server, as the server's user, the same calls are decided
+with `zavora-cli --session-id build-42 approvals approve 1`; then resume over
+HTTP.
 
 ### `POST /v1/a2a/ping`
 

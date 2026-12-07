@@ -35,8 +35,9 @@ rag = ["dep:adk-rag"]
 lsp = ["dep:lsp-types"]
 # Stage 2 governed core: the worker is ADK-Rust's harness agent (modes, the
 # harness file and shell tools, the mode table) inside Zavora's runner. Off by
-# default while it is reviewed; see docs/GOVERNED_CORE.md.
-governed-core = ["dep:adk-harness", "dep:adk-devtools", "adk-harness/sandbox", "dep:adk-sandbox", "adk-sandbox/sandbox-native"]
+# default while it is reviewed; see docs/GOVERNED_CORE.md. `mcp serve` asks the
+# client's user about held calls through rmcp's elicitation.
+governed-core = ["dep:adk-harness", "dep:adk-devtools", "adk-harness/sandbox", "dep:adk-sandbox", "adk-sandbox/sandbox-native", "rmcp/elicitation"]
 
 [dependencies]
 # ADK-Rust 3.0 from crates.io. `make local-adk` patches every adk-* crate to a
@@ -107,7 +108,9 @@ ignore = "0.4"
 # MCP server over stdio (src/mcp_server.rs). It previously declared only
 # transport-io and compiled solely because adk-tool happened to enable rmcp's
 # client feature, which stopped applying when adk-tool moved to rmcp 3.
-rmcp = { version = "3.1", features = ["client", "server", "transport-io"] }
+# 3.12 is the first release with server-side elicitation (`elicitation/create`),
+# which `mcp serve` uses under the governed core to ask the client's user.
+rmcp = { version = "3.12", features = ["client", "server", "transport-io"] }
 schemars = "1"
 tempfile = "3.25.0"
 

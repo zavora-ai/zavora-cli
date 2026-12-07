@@ -52,6 +52,24 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
   (`pending_approvals`) and exits with code 20. `zavora-cli approvals
   list|approve|deny|resume` decides and continues the run from any process;
   held calls and decisions persist in `~/.zavora/approvals.db`.
+- Held calls on `server serve` (governed core): a run that holds calls answers
+  `409` with `status: "approval_required"`, the session id and
+  `pending_approvals` (each with an `id`, the SHA-256 of its fingerprint).
+  `GET /v1/approvals`, `POST /v1/approvals/{id}/approve` and `/deny`, and
+  `POST /v1/sessions/{id}/resume` list, decide and continue the run, deciding
+  through the same store as `zavora-cli approvals`. Decisions are scoped to the
+  session they name; the decision endpoints need `ZAVORA_SERVER_AUTH_TOKEN`.
+- `mcp serve` on the governed path (governed core): each MCP session gets a
+  harness worker with the harness's file tools, the sandboxed `bash`, the
+  session's mode, standing rules, permission rules, protected paths and folder
+  trust. A call that needs approval is asked through MCP elicitation
+  (`elicitation/create`) when the client supports it, and otherwise held, with
+  the `zavora-cli approvals approve` command in the tool error. `mcp serve`
+  uses its own session unless `--session-id` names one.
+- Each run decides whether it holds calls (a mark on its run configuration)
+  instead of a process-wide switch, so one process serves runs that hold beside
+  runs that ask. `zavora-cli approvals approve` and `deny` also accept a call's
+  `id`.
 - `.adk/harness.toml` is listed and fingerprinted by folder trust; with the
   governed core its `mode` applies only when stricter and its hooks run only in
   a trusted folder. A project profile's `mode` applies only when stricter.
@@ -109,6 +127,9 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
   changes on the tool surface instead of only asking the model not to.
 - `server serve` refuses tool calls that need approval instead of waiting for an
   answer on its own terminal, which left HTTP requests hanging.
+- An MCP client's arguments never approve a call under the governed core
+  either: `mcp serve` asks the client's user through elicitation and runs a call
+  only on an accepted `approve: true`.
 
 ### Fixed
 
@@ -134,6 +155,8 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
 
 ### Changed
 
+- rmcp is required at 3.12 or later (the first release with server-side
+  elicitation); `Cargo.lock` already resolved 3.12.0.
 - The prompt limit is 256,000 characters by default and configurable with
   `--max-prompt-chars`, `ZAVORA_MAX_PROMPT_CHARS`, or `max_prompt_chars`
   (`0` removes it). An oversized prompt exits with code 42.

@@ -378,7 +378,7 @@ fn mock_anthropic() -> (String, std::thread::JoinHandle<()>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("mock binds");
     let url = format!("http://{}", listener.local_addr().unwrap());
     let handle = std::thread::spawn(move || {
-        for stream in listener.incoming().take(8) {
+        for stream in listener.incoming().take(16) {
             let Ok(mut stream) = stream else { return };
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut length = 0usize;
@@ -524,4 +524,488 @@ fn a_held_call_is_approved_from_another_process_and_resumed() {
         "approved"
     );
     drop(server);
+}
+
+/// `server serve` against the Anthropic stand-in, in a private HOME; killed
+/// when dropped.
+#[cfg(feature = "governed-core")]
+struct ServerUnderTest {
+    child: std::process::Child,
+    port: u16,
+    stderr: std::path::PathBuf,
+}
+
+#[cfg(feature = "governed-core")]
+impl ServerUnderTest {
+    const TOKEN: &'static str = "test-token";
+
+    fn start(home: &std::path::Path, url: &str) -> Self {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("a free port")
+            .port();
+        let stderr = home.join("server.stderr");
+        let child = Command::new(env!("CARGO_BIN_EXE_zavora-cli"))
+            .args([
+                "--provider",
+                "anthropic",
+                "--model",
+                "claude-sonnet-5-5",
+                "--mode",
+                "ask",
+                "server",
+                "serve",
+                "--port",
+                &port.to_string(),
+            ])
+            .current_dir(home)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", home)
+            .env("ANTHROPIC_API_KEY", "mock-not-a-key")
+            .env("ANTHROPIC_BASE_URL", url)
+            .env("ANTHROPIC_ALLOW_INSECURE_HTTP", "1")
+            .env("ZAVORA_SERVER_AUTH_TOKEN", Self::TOKEN)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&stderr).expect("stderr file"))
+            .spawn()
+            .expect("server starts");
+        let mut server = Self {
+            child,
+            port,
+            stderr,
+        };
+        let started = Instant::now();
+        loop {
+            if let Some(status) = server.child.try_wait().expect("server status") {
+                panic!("server exited with {status}: {}", server.stderr());
+            }
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+                && server.request("GET", "/healthz", None, None).0 == 200
+            {
+                return server;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "server did not start: {}",
+                server.stderr()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn stderr(&self) -> String {
+        std::fs::read_to_string(&self.stderr).unwrap_or_default()
+    }
+
+    /// One HTTP/1.1 request; the status and the JSON body.
+    fn request(
+        &self,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: Option<serde_json::Value>,
+    ) -> (u16, serde_json::Value) {
+        use std::io::{Read, Write};
+        let mut stream =
+            std::net::TcpStream::connect(("127.0.0.1", self.port)).expect("server reachable");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .unwrap();
+        let body = body.map(|body| body.to_string()).unwrap_or_default();
+        let auth = token
+            .map(|token| format!("Authorization: Bearer {token}\r\n"))
+            .unwrap_or_default();
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\n{auth}Connection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut response = String::new();
+        let _ = stream.read_to_string(&mut response);
+        let status = response
+            .split(' ')
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .unwrap_or(0);
+        let body = response.split("\r\n\r\n").nth(1).unwrap_or("");
+        (
+            status,
+            serde_json::from_str(body).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    fn authed(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> (u16, serde_json::Value) {
+        self.request(method, path, Some(Self::TOKEN), body)
+    }
+}
+
+#[cfg(feature = "governed-core")]
+impl Drop for ServerUnderTest {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// `server serve` holds the edit a run needs approval for and answers 409 with
+/// the held calls; a denied call is refused on resume; an approved one runs on
+/// resume. Decisions bind to the session they were held in, and every endpoint
+/// needs the bearer token.
+#[cfg(feature = "governed-core")]
+#[test]
+fn the_server_holds_calls_and_resumes_them_after_a_decision() {
+    use serde_json::json;
+    let home = tempfile::tempdir().unwrap();
+    let (url, _mock) = mock_anthropic();
+    let server = ServerUnderTest::start(home.path(), &url);
+    let ask = |session: &str| {
+        server.authed(
+            "POST",
+            "/v1/ask",
+            Some(json!({ "prompt": "write the file", "session_id": session })),
+        )
+    };
+
+    // Unauthenticated callers reach nothing.
+    for (method, path) in [
+        ("POST", "/v1/ask"),
+        ("GET", "/v1/approvals?session_id=deny"),
+        ("POST", "/v1/approvals/abc/approve"),
+        ("POST", "/v1/sessions/deny/resume"),
+    ] {
+        let (status, body) = server.request(
+            method,
+            path,
+            None,
+            Some(json!({ "prompt": "write the file" })),
+        );
+        assert_eq!(status, 401, "{method} {path}: {body}");
+    }
+
+    // Held, then denied: the resumed run reports the denial to the model.
+    let (status, body) = ask("deny");
+    assert_eq!(status, 409, "{body}\n{}", server.stderr());
+    assert_eq!(body["status"], "approval_required", "{body}");
+    assert_eq!(body["session_id"], "deny", "{body}");
+    assert_eq!(body["pending_approvals"][0]["tool"], "write_file", "{body}");
+    assert!(!home.path().join("held.txt").exists(), "a held call ran");
+    let id = body["pending_approvals"][0]["id"]
+        .as_str()
+        .expect("an id")
+        .to_string();
+    let (status, body) = server.authed(
+        "POST",
+        &format!("/v1/approvals/{id}/deny"),
+        Some(json!({ "session_id": "deny", "reason": "not this file" })),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["decision"], "denied", "{body}");
+    let (status, body) = server.authed("POST", "/v1/sessions/deny/resume", None);
+    assert_eq!(status, 200, "{body}\n{}", server.stderr());
+    assert_eq!(body["answer"], "done", "{body}");
+    assert!(!home.path().join("held.txt").exists(), "a denied call ran");
+
+    // Held, then approved: the call runs on resume.
+    let (status, body) = ask("approve");
+    assert_eq!(status, 409, "{body}");
+    let id = body["pending_approvals"][0]["id"]
+        .as_str()
+        .expect("an id")
+        .to_string();
+    let (status, listed) = server.authed("GET", "/v1/approvals?session_id=approve", None);
+    assert_eq!(status, 200, "{listed}");
+    assert_eq!(
+        listed["pending_approvals"][0]["id"],
+        id.as_str(),
+        "{listed}"
+    );
+    // Another session's call id decides nothing here, and the token is needed.
+    let (status, body) = server.authed(
+        "POST",
+        &format!("/v1/approvals/{id}/approve"),
+        Some(json!({ "session_id": "deny" })),
+    );
+    assert_eq!(status, 404, "{body}");
+    let (status, _) = server.request(
+        "POST",
+        &format!("/v1/approvals/{id}/approve"),
+        None,
+        Some(json!({ "session_id": "approve" })),
+    );
+    assert_eq!(status, 401);
+    let (status, body) = server.authed(
+        "POST",
+        &format!("/v1/approvals/{id}/approve"),
+        Some(json!({ "session_id": "approve" })),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["decision"], "approved", "{body}");
+    assert_eq!(body["next"], "POST /v1/sessions/approve/resume", "{body}");
+    let (status, body) = server.authed("POST", "/v1/sessions/approve/resume", None);
+    assert_eq!(status, 200, "{body}\n{}", server.stderr());
+    assert_eq!(body["answer"], "done", "{body}");
+    assert_eq!(
+        std::fs::read_to_string(home.path().join("held.txt")).unwrap_or_default(),
+        "approved"
+    );
+
+    // A session the server never ran is not resumed.
+    let (status, body) = server.authed("POST", "/v1/sessions/never-ran/resume", None);
+    assert_eq!(status, 404, "{body}");
+}
+
+/// A line-delimited JSON-RPC client of `zavora-cli mcp serve` over stdio.
+#[cfg(feature = "governed-core")]
+struct McpClient {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    lines: std::sync::mpsc::Receiver<String>,
+    next_id: u64,
+    stderr: std::path::PathBuf,
+}
+
+#[cfg(feature = "governed-core")]
+impl McpClient {
+    /// Starts `mcp serve` in `home` for session `session` and initializes it,
+    /// declaring the elicitation capability when `elicitation`.
+    fn start(home: &std::path::Path, session: &str, elicitation: bool) -> Self {
+        use std::io::BufRead;
+        let stderr = home.join(format!("{session}.stderr"));
+        let mut child = Command::new(env!("CARGO_BIN_EXE_zavora-cli"))
+            .args(["--mode", "ask", "--session-id", session, "mcp", "serve"])
+            .current_dir(home)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", home)
+            .env("ZAVORA_PROVIDER", "ollama")
+            .env("OLLAMA_HOST", "http://127.0.0.1:9")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(std::fs::File::create(&stderr).expect("stderr file"))
+            .spawn()
+            .expect("mcp serve starts");
+        let stdin = child.stdin.take().expect("stdin");
+        let stdout = child.stdout.take().expect("stdout");
+        let (sender, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stdout).lines() {
+                let Ok(line) = line else { return };
+                if sender.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        let mut client = Self {
+            child,
+            stdin,
+            lines,
+            next_id: 1,
+            stderr,
+        };
+        let capabilities = if elicitation {
+            serde_json::json!({ "elicitation": {} })
+        } else {
+            serde_json::json!({})
+        };
+        let id = client.request(
+            "initialize",
+            serde_json::json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": capabilities,
+                "clientInfo": { "name": "contract-test", "version": "1" },
+            }),
+        );
+        let initialized = client.response(id);
+        assert!(initialized.get("result").is_some(), "{initialized}");
+        client.send(serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+        client
+    }
+
+    fn send(&mut self, message: serde_json::Value) {
+        use std::io::Write;
+        writeln!(self.stdin, "{message}").expect("write to mcp serve");
+        self.stdin.flush().expect("flush");
+    }
+
+    fn request(&mut self, method: &str, params: serde_json::Value) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(
+            serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
+        );
+        id
+    }
+
+    /// The next message from the server.
+    fn next(&self) -> serde_json::Value {
+        let line = self
+            .lines
+            .recv_timeout(Duration::from_secs(60))
+            .unwrap_or_else(|_| {
+                panic!(
+                    "no message from mcp serve: {}",
+                    std::fs::read_to_string(&self.stderr).unwrap_or_default()
+                )
+            });
+        serde_json::from_str(&line).unwrap_or_else(|error| panic!("{error}: {line}"))
+    }
+
+    /// The response to request `id`, skipping notifications.
+    fn response(&self, id: u64) -> serde_json::Value {
+        loop {
+            let message = self.next();
+            if message.get("method").is_none() && message["id"] == id {
+                return message;
+            }
+            assert!(
+                message.get("id").is_none() || message.get("method").is_none(),
+                "unexpected request from the server: {message}"
+            );
+        }
+    }
+
+    /// The next request the server makes of the client, skipping notifications.
+    fn server_request(&self) -> serde_json::Value {
+        loop {
+            let message = self.next();
+            if message.get("method").is_some() && message.get("id").is_some() {
+                return message;
+            }
+            assert!(
+                message.get("id").is_none(),
+                "unexpected response: {message}"
+            );
+        }
+    }
+
+    fn call(&mut self, tool: &str, arguments: serde_json::Value) -> u64 {
+        self.request(
+            "tools/call",
+            serde_json::json!({ "name": tool, "arguments": arguments }),
+        )
+    }
+}
+
+#[cfg(feature = "governed-core")]
+impl Drop for McpClient {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(feature = "governed-core")]
+fn tool_text(response: &serde_json::Value) -> String {
+    response["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// A client without elicitation: an edit BUILD asks about is held with the
+/// command that approves it; once approved from another process, the client's
+/// repeated call runs.
+#[cfg(feature = "governed-core")]
+#[test]
+fn mcp_serve_holds_calls_for_a_client_that_cannot_be_asked() {
+    let home = tempfile::tempdir().unwrap();
+    let mut client = McpClient::start(home.path(), "mcp-held", false);
+
+    let id = client.request("tools/list", serde_json::json!({}));
+    let listed = client.response(id);
+    let names = listed["result"]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap_or_default().to_string())
+        .collect::<Vec<_>>();
+    assert!(names.contains(&"write_file".to_string()), "{names:?}");
+    assert!(!names.contains(&"exit_plan_mode".to_string()), "{names:?}");
+
+    let args = serde_json::json!({ "path": "mcp.txt", "content": "x", "approved": true });
+    let id = client.call("write_file", args.clone());
+    let held = client.response(id);
+    assert_eq!(held["result"]["isError"], true, "{held}");
+    let text = tool_text(&held);
+    assert!(
+        text.contains("zavora-cli --session-id mcp-held approvals approve 1"),
+        "{text}"
+    );
+    assert!(!home.path().join("mcp.txt").exists(), "a held call ran");
+
+    let approved = Command::new(env!("CARGO_BIN_EXE_zavora-cli"))
+        .args(["--session-id", "mcp-held", "approvals", "approve", "1"])
+        .current_dir(home.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home.path())
+        .env("ZAVORA_PROVIDER", "ollama")
+        .env("OLLAMA_HOST", "http://127.0.0.1:9")
+        .stdin(Stdio::null())
+        .output()
+        .expect("approvals approve runs");
+    assert_eq!(approved.status.code(), Some(0), "{}", stderr_of(&approved));
+
+    let id = client.call("write_file", args);
+    let ran = client.response(id);
+    assert_ne!(ran["result"]["isError"], true, "{ran}");
+    assert_eq!(
+        std::fs::read_to_string(home.path().join("mcp.txt")).unwrap_or_default(),
+        "x"
+    );
+}
+
+/// A client with elicitation is asked through `elicitation/create`: an accepted
+/// approval runs the call once, a decline refuses it.
+#[cfg(feature = "governed-core")]
+#[test]
+fn mcp_serve_asks_a_client_that_supports_elicitation() {
+    let home = tempfile::tempdir().unwrap();
+    let mut client = McpClient::start(home.path(), "mcp-elicit", true);
+
+    for (file, answer, runs) in [
+        (
+            "accepted.txt",
+            serde_json::json!({ "action": "accept", "content": { "approve": true } }),
+            true,
+        ),
+        (
+            "declined.txt",
+            serde_json::json!({ "action": "decline" }),
+            false,
+        ),
+    ] {
+        let id = client.call(
+            "write_file",
+            serde_json::json!({ "path": file, "content": "x" }),
+        );
+        let ask = client.server_request();
+        assert_eq!(ask["method"], "elicitation/create", "{ask}");
+        let message = ask["params"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("write_file") && message.contains(file),
+            "{message}"
+        );
+        assert!(
+            ask["params"]["requestedSchema"]["properties"]["approve"].is_object(),
+            "{ask}"
+        );
+        client.send(serde_json::json!({ "jsonrpc": "2.0", "id": ask["id"], "result": answer }));
+        let response = client.response(id);
+        assert_eq!(
+            response["result"]["isError"] == true,
+            !runs,
+            "{file}: {response}"
+        );
+        assert_eq!(home.path().join(file).exists(), runs, "{file}");
+    }
 }

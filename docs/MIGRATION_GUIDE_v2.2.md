@@ -207,4 +207,6 @@ always_deny = ["bash:rm -rf*"]
 | `/allow` and `/deny` keep session rules in memory | They write session-scoped standing rules; `/permissions` lists and revokes them |
 | `tool_confirmation_mode = "always"` behaves as `mcp-only` | It asks before every call, reads included |
 | A headless `ask` refuses a call that needs approval and carries on | It holds the call, exits with code 20 and lists it; `zavora-cli approvals approve N` and `approvals resume` continue the run. Scripts that treat any non-zero exit as failure should handle 20 |
+| `server serve` refuses a call that needs approval; `/v1/ask` answers `200` with the refusal in `answer` | `/v1/ask` answers `409` with `pending_approvals`; decide with `POST /v1/approvals/{id}/approve` or `/deny` (needs `ZAVORA_SERVER_AUTH_TOKEN`) and continue with `POST /v1/sessions/{id}/resume`. Clients that read only `200` responses should handle `409` |
+| `mcp serve` exposes `fs_read`, `fs_write`, `file_edit`, `execute_bash`, `glob`, `grep` and the other built-ins, and refuses unapproved changes | It exposes `read_file`, `write_file`, `edit_file`, `apply_patch`, `glob`, `grep`, `bash` (sandboxed) and the other built-ins; the session's mode decides each call, a client with elicitation is asked, and any other client gets a held call to approve with `zavora-cli --session-id S approvals approve N` |
 

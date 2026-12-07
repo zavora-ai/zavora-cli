@@ -642,6 +642,96 @@ async fn an_approved_plan_moves_the_session_out_of_plan_mode() {
     );
 }
 
+/// Runs one turn of `cfg`'s session with `run_config` as the run's own config.
+async fn run_turn_with(
+    agent: Arc<dyn Agent>,
+    cfg: &RuntimeConfig,
+    run_config: RunConfig,
+) -> Vec<adk_rust::Result<Event>> {
+    let sessions: Arc<dyn adk_session::SessionService> =
+        Arc::new(adk_session::InMemorySessionService::new());
+    let runner = crate::runner::build_runner_with_session_service(agent, cfg, sessions, None)
+        .await
+        .unwrap();
+    runner
+        .run_with_config(
+            adk_rust::UserId::new(cfg.user_id.clone()).unwrap(),
+            adk_rust::SessionId::new(cfg.session_id.clone()).unwrap(),
+            Content::new("user").with_text("go"),
+            Some(run_config),
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await
+}
+
+#[test]
+fn the_hold_mark_is_carried_by_the_run_config() {
+    assert!(!held::holds(&RunConfig::default()));
+    let marked = held::hold_calls(RunConfig::default());
+    assert!(held::holds(&marked));
+    // Another value is not the mark.
+    let mut other = RunConfig::default();
+    other
+        .request_metadata
+        .insert(held::HOLD_KEY.to_string(), "yes".to_string());
+    assert!(!held::holds(&other));
+    // A held call's id is a stable, URL-safe digest of its fingerprint.
+    let id = held::call_id("agent\u{1f}static\u{1f}digest\u{1f}write_file\u{1f}{}");
+    assert_eq!(id.len(), 64);
+    assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
+    assert_eq!(
+        id,
+        held::call_id("agent\u{1f}static\u{1f}digest\u{1f}write_file\u{1f}{}")
+    );
+}
+
+/// One worker serves a run marked to hold calls and a run that asks, side by
+/// side: the marked run parks the edit in its approval store and asks nobody;
+/// the unmarked run asks the prompter, which approves.
+#[tokio::test]
+async fn only_a_run_marked_to_hold_parks_calls_and_asks_no_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = cfg_in(WorkMode::Ask, "held-mark");
+    cfg.app_name = "held-mark".to_string();
+    let prompter = ScriptedPrompter::answering(Vec::new());
+    let model = Arc::new(ScriptedLlm::new("scripted", vec![write("held.txt")]));
+    let agent = worker_with(
+        dir.path(),
+        &cfg,
+        model.clone(),
+        Vec::new(),
+        prompter.clone(),
+    );
+
+    let store = Arc::new(adk_rust::InMemoryApprovalStore::new());
+    let mut marked = held::hold_calls(RunConfig::default());
+    marked.approval_store = Some(store.clone() as Arc<dyn adk_rust::ApprovalStore>);
+    let events = run_turn_with(agent.clone(), &cfg, marked).await;
+    assert!(events.iter().all(std::result::Result::is_ok), "{events:?}");
+    assert!(prompter.asked().is_empty(), "a held run asked the prompter");
+    assert!(!dir.path().join("held.txt").exists(), "a held call ran");
+    let pending = adk_rust::ApprovalStore::pending(
+        store.as_ref(),
+        &adk_rust::ApprovalScope::new("held-mark", cfg.user_id.clone(), "held-mark"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].request.tool_name, "write_file");
+
+    // The same worker, another session, a run without the mark.
+    model.push(write("asked.txt"));
+    model.push(ScriptedResponse::text("done"));
+    let mut asking = cfg.clone();
+    asking.session_id = "held-ask".to_string();
+    let events = run_turn_with(agent, &asking, RunConfig::default()).await;
+    assert!(events.iter().all(std::result::Result::is_ok), "{events:?}");
+    assert_eq!(prompter.asked(), ["write_file"]);
+    assert!(dir.path().join("asked.txt").exists());
+}
+
 #[test]
 fn permission_patterns_become_rules_on_both_names() {
     let scope = adk_harness::RuleScope::User {

@@ -135,19 +135,24 @@ impl ZavoraMcpServer {
     }
 
     fn adk_tool_to_mcp(&self, tool: &dyn adk_rust::Tool) -> rmcp::model::Tool {
-        let schema = tool
-            .parameters_schema()
-            .unwrap_or_else(|| serde_json::json!({ "type": "object", "properties": {} }));
-        let input_schema: rmcp::model::JsonObject = match schema {
-            Value::Object(map) => map.into_iter().collect(),
-            _ => Default::default(),
-        };
-        rmcp::model::Tool::new(
-            tool.name().to_string(),
-            tool.description().to_string(),
-            Arc::new(input_schema),
-        )
+        mcp_tool_definition(tool)
     }
+}
+
+/// The MCP declaration of `tool`: its name, description and parameter schema.
+pub fn mcp_tool_definition(tool: &dyn adk_rust::Tool) -> rmcp::model::Tool {
+    let schema = tool
+        .parameters_schema()
+        .unwrap_or_else(|| serde_json::json!({ "type": "object", "properties": {} }));
+    let input_schema: rmcp::model::JsonObject = match schema {
+        Value::Object(map) => map.into_iter().collect(),
+        _ => Default::default(),
+    };
+    rmcp::model::Tool::new(
+        tool.name().to_string(),
+        tool.description().to_string(),
+        Arc::new(input_schema),
+    )
 }
 
 impl Default for ZavoraMcpServer {

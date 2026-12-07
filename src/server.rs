@@ -23,7 +23,7 @@ use crate::runner::{
     resolve_tool_confirmation_settings,
 };
 use crate::session::build_session_service;
-use crate::streaming::run_prompt_with_retrieval;
+use crate::streaming::{run_prompt, run_prompt_with_retrieval};
 use crate::telemetry::TelemetrySink;
 #[derive(Clone)]
 pub struct ServerState {
@@ -141,7 +141,12 @@ pub fn check_server_auth(
     state: &ServerState,
     headers: &axum::http::HeaderMap,
 ) -> Result<(), ApiError> {
-    let Some(expected_token) = state.auth_token.as_deref() else {
+    check_bearer(state.auth_token.as_deref(), headers)
+}
+
+/// [`check_server_auth`] against `expected`; `None` means no token is configured.
+fn check_bearer(expected: Option<&str>, headers: &axum::http::HeaderMap) -> Result<(), ApiError> {
+    let Some(expected_token) = expected else {
         return Ok(()); // no token configured, auth disabled
     };
 
@@ -234,18 +239,36 @@ pub async fn handle_server_ask(
     )
     .map_err(|err| api_error(StatusCode::BAD_REQUEST, err.to_string()))?;
 
-    let (runner, cache_status) = get_or_build_server_runner(&state, &cfg)
+    complete_run(&state, cfg, Some(&guarded_prompt), started_at).await
+}
+
+/// Runs `prompt` in `cfg`'s session, or continues the session without a new
+/// message when `prompt` is `None`, and answers as `/v1/ask` does.
+async fn complete_run(
+    state: &ServerState,
+    cfg: RuntimeConfig,
+    prompt: Option<&str>,
+    started_at: Instant,
+) -> ApiResult<ServerAskResponse> {
+    let (runner, cache_status) = get_or_build_server_runner(state, &cfg)
         .await
         .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
 
-    let answer = run_prompt_with_retrieval(
-        runner.as_ref(),
-        &cfg,
-        &guarded_prompt,
-        state.retrieval.as_ref(),
-        &state.telemetry,
-    )
-    .await
+    let answer = match prompt {
+        Some(prompt) => {
+            run_prompt_with_retrieval(
+                runner.as_ref(),
+                &cfg,
+                prompt,
+                state.retrieval.as_ref(),
+                &state.telemetry,
+            )
+            .await
+        }
+        // Retrieval would turn the empty message into text, and only an empty
+        // message continues the held calls.
+        None => run_prompt(runner.as_ref(), &cfg, "", &state.telemetry).await,
+    }
     .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
     let answer = apply_guardrail(
         &cfg,
@@ -256,8 +279,15 @@ pub async fn handle_server_ask(
     )
     .map_err(|err| api_error(StatusCode::FORBIDDEN, err.to_string()))?;
 
+    #[cfg(feature = "governed-core")]
+    held_calls::refuse_if_held(state, &cfg, &answer).await?;
+
     state.telemetry.emit(
-        "server.ask.completed",
+        if prompt.is_some() {
+            "server.ask.completed"
+        } else {
+            "server.resume.completed"
+        },
         json!({
             "provider": state.provider_label.clone(),
             "model": state.model_name.clone(),
@@ -477,14 +507,343 @@ pub async fn handle_a2a_ping(
 }
 
 pub fn build_server_router(state: Arc<ServerState>) -> AxumRouter {
-    AxumRouter::new()
+    let router = AxumRouter::new()
         .route("/healthz", get(handle_server_health))
         .route("/v1/ask", post(handle_server_ask))
         .route("/v1/interrupt", post(handle_interrupt))
         .route("/v1/admin/freeze", post(handle_admin_freeze))
         .route("/v1/admin/unfreeze", post(handle_admin_unfreeze))
-        .route("/v1/a2a/ping", post(handle_a2a_ping))
-        .with_state(state)
+        .route("/v1/a2a/ping", post(handle_a2a_ping));
+    #[cfg(feature = "governed-core")]
+    let router = held_calls::routes(router);
+    router.with_state(state)
+}
+
+/// Held calls over HTTP (governed core): a run that needs an approval answers
+/// `409` and lists the calls; an operator decides each and resumes the session.
+///
+/// | Endpoint | Does |
+/// |---|---|
+/// | `GET /v1/approvals?session_id=S` | Lists the session's held calls |
+/// | `POST /v1/approvals/{id}/approve`, `/deny` | Records a decision for one call of the session named in the body |
+/// | `POST /v1/sessions/{id}/resume` | Continues the session: approved calls run, denied ones report the reason |
+///
+/// The server has one bearer token, so whoever holds it is the operator and may
+/// see and decide the held calls of every session of this server's app.
+/// Session scoping is what keeps decisions apart: a decision is recorded in the
+/// session the request names and only for a call held there, so one session's
+/// call id never decides another's call. Deciding needs the token to be
+/// configured: without one, any local process could approve a command to run
+/// outside the sandbox, so the decision endpoints answer `403` and held calls
+/// are decided with `zavora-cli approvals` as the server's user.
+#[cfg(feature = "governed-core")]
+mod held_calls {
+    use super::*;
+    use crate::governed::held;
+    use axum::extract::{Path, Query};
+
+    pub(super) fn routes(router: AxumRouter<Arc<ServerState>>) -> AxumRouter<Arc<ServerState>> {
+        router
+            .route("/v1/approvals", get(handle_list))
+            .route("/v1/approvals/{id}/approve", post(handle_approve))
+            .route("/v1/approvals/{id}/deny", post(handle_deny))
+            .route("/v1/sessions/{id}/resume", post(handle_resume))
+    }
+
+    /// Which session an approvals request is about; the server's own session and
+    /// user when omitted, as for `/v1/ask`.
+    #[derive(Debug, Default, Deserialize)]
+    pub struct SessionSelector {
+        #[serde(default, alias = "session")]
+        pub session_id: Option<String>,
+        #[serde(default, alias = "user")]
+        pub user_id: Option<String>,
+    }
+
+    /// Body of `POST /v1/approvals/{id}/approve` and `/deny`; every field is
+    /// optional.
+    #[derive(Debug, Default, Deserialize)]
+    pub struct DecisionRequest {
+        #[serde(default, alias = "session")]
+        pub session_id: Option<String>,
+        #[serde(default, alias = "user")]
+        pub user_id: Option<String>,
+        /// What the model is told about a denial.
+        #[serde(default)]
+        pub reason: Option<String>,
+    }
+
+    /// Body of `POST /v1/sessions/{id}/resume`; optional.
+    #[derive(Debug, Default, Deserialize)]
+    pub struct ResumeRequest {
+        #[serde(default, alias = "user")]
+        pub user_id: Option<String>,
+    }
+
+    fn optional_body<T: Default + serde::de::DeserializeOwned>(
+        body: &[u8],
+    ) -> std::result::Result<T, ApiError> {
+        if body.iter().all(u8::is_ascii_whitespace) {
+            return Ok(T::default());
+        }
+        serde_json::from_slice(body).map_err(|error| {
+            api_error(
+                StatusCode::BAD_REQUEST,
+                format!("invalid request body: {error}"),
+            )
+        })
+    }
+
+    /// The server's configuration scoped to one session and user.
+    pub(super) fn scoped(
+        state: &ServerState,
+        session_id: Option<String>,
+        user_id: Option<String>,
+    ) -> std::result::Result<RuntimeConfig, ApiError> {
+        let mut cfg = state.cfg.clone();
+        if let Some(session_id) = session_id {
+            cfg.session_id = session_id.trim().to_string();
+        }
+        if let Some(user_id) = user_id {
+            cfg.user_id = user_id.trim().to_string();
+        }
+        if cfg.session_id.is_empty() || cfg.user_id.is_empty() {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "session_id and user_id cannot be empty",
+            ));
+        }
+        Ok(cfg)
+    }
+
+    /// Deciding a held call is an approval, so it needs an authenticated
+    /// operator: a configured token, presented.
+    pub(super) fn require_operator(
+        auth_token: Option<&str>,
+        headers: &axum::http::HeaderMap,
+    ) -> std::result::Result<(), ApiError> {
+        if auth_token.is_none() {
+            return Err(api_error(
+                StatusCode::FORBIDDEN,
+                "deciding held calls over HTTP needs ZAVORA_SERVER_AUTH_TOKEN; restart the \
+                 server with a token, or decide as the server's user with `zavora-cli \
+                 --session-id SESSION approvals approve N`",
+            ));
+        }
+        check_bearer(auth_token, headers)
+    }
+
+    fn internal(error: anyhow::Error) -> ApiError {
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+    }
+
+    /// `409 Conflict` when `cfg`'s session has calls waiting for a decision.
+    pub(super) async fn refuse_if_held(
+        state: &ServerState,
+        cfg: &RuntimeConfig,
+        answer: &str,
+    ) -> std::result::Result<(), ApiError> {
+        let pending = held::pending(cfg).await.map_err(internal)?;
+        if pending.is_empty() {
+            return Ok(());
+        }
+        state.telemetry.emit(
+            "server.ask.held",
+            json!({
+                "session_id": cfg.session_id.clone(),
+                "user_id": cfg.user_id.clone(),
+                "held_calls": pending.len(),
+            }),
+        );
+        Err((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "status": "approval_required",
+                "error": format!(
+                    "{} call(s) held for approval; decide each with POST \
+                     /v1/approvals/{{id}}/approve or /deny, then POST /v1/sessions/{}/resume",
+                    pending.len(),
+                    cfg.session_id
+                ),
+                "answer": answer,
+                "provider": state.provider_label.clone(),
+                "model": state.model_name.clone(),
+                "session_id": cfg.session_id.clone(),
+                "user_id": cfg.user_id.clone(),
+                "pending_approvals": held::pending_json(&pending),
+            })),
+        ))
+    }
+
+    /// `GET /v1/approvals`: the calls a session holds.
+    pub(super) async fn handle_list(
+        State(state): State<Arc<ServerState>>,
+        headers: axum::http::HeaderMap,
+        Query(selector): Query<SessionSelector>,
+    ) -> ApiResult<Value> {
+        check_server_auth(&state, &headers)?;
+        let cfg = scoped(&state, selector.session_id, selector.user_id)?;
+        let pending = held::pending(&cfg).await.map_err(internal)?;
+        Ok(Json(json!({
+            "session_id": cfg.session_id,
+            "user_id": cfg.user_id,
+            "pending_approvals": held::pending_json(&pending),
+        })))
+    }
+
+    pub(super) async fn handle_approve(
+        State(state): State<Arc<ServerState>>,
+        headers: axum::http::HeaderMap,
+        Path(id): Path<String>,
+        body: axum::body::Bytes,
+    ) -> ApiResult<Value> {
+        decide(&state, &headers, &id, &body, true).await
+    }
+
+    pub(super) async fn handle_deny(
+        State(state): State<Arc<ServerState>>,
+        headers: axum::http::HeaderMap,
+        Path(id): Path<String>,
+        body: axum::body::Bytes,
+    ) -> ApiResult<Value> {
+        decide(&state, &headers, &id, &body, false).await
+    }
+
+    /// Records a decision for the call `id` names in the session the body
+    /// names. An approval waits for unfreeze; a denial never runs anything.
+    async fn decide(
+        state: &ServerState,
+        headers: &axum::http::HeaderMap,
+        id: &str,
+        body: &[u8],
+        approve: bool,
+    ) -> ApiResult<Value> {
+        require_operator(state.auth_token.as_deref(), headers)?;
+        if approve {
+            refuse_if_frozen(&state.governance)?;
+        }
+        let request: DecisionRequest = optional_body(body)?;
+        let cfg = scoped(state, request.session_id, request.user_id)?;
+        let Some(call) = held::decide_call(&cfg, id, approve, request.reason.as_deref())
+            .await
+            .map_err(internal)?
+        else {
+            return Err(api_error(
+                StatusCode::NOT_FOUND,
+                format!(
+                    "no held call '{id}' in session '{}'; GET /v1/approvals?session_id={} lists \
+                     them",
+                    cfg.session_id, cfg.session_id
+                ),
+            ));
+        };
+        let decision = if approve { "approved" } else { "denied" };
+        state.telemetry.emit(
+            "server.approval.decided",
+            json!({
+                "session_id": cfg.session_id.clone(),
+                "user_id": cfg.user_id.clone(),
+                "tool": call.request.tool_name.clone(),
+                "decision": decision,
+            }),
+        );
+        Ok(Json(json!({
+            "decision": decision,
+            "id": held::call_id(&call.fingerprint),
+            "tool": call.request.tool_name,
+            "session_id": cfg.session_id,
+            "user_id": cfg.user_id,
+            "next": format!("POST /v1/sessions/{}/resume", cfg.session_id),
+        })))
+    }
+
+    /// `POST /v1/sessions/{id}/resume`: continues the session without a new
+    /// message, as `zavora-cli approvals resume` does.
+    pub(super) async fn handle_resume(
+        State(state): State<Arc<ServerState>>,
+        headers: axum::http::HeaderMap,
+        Path(session_id): Path<String>,
+        body: axum::body::Bytes,
+    ) -> ApiResult<ServerAskResponse> {
+        check_server_auth(&state, &headers)?;
+        refuse_if_frozen(&state.governance)?;
+        let started_at = Instant::now();
+        let request: ResumeRequest = optional_body(&body)?;
+        let cfg = scoped(&state, Some(session_id), request.user_id)?;
+        // Resuming never creates a session: an empty message would start one.
+        let exists = state
+            .session_service
+            .get(adk_session::GetRequest {
+                app_name: cfg.app_name.clone(),
+                user_id: cfg.user_id.clone(),
+                session_id: cfg.session_id.clone(),
+                num_recent_events: Some(1),
+                after: None,
+            })
+            .await
+            .is_ok();
+        if !exists {
+            return Err(api_error(
+                StatusCode::NOT_FOUND,
+                format!(
+                    "no session '{}' for user '{}' on this server",
+                    cfg.session_id, cfg.user_id
+                ),
+            ));
+        }
+        complete_run(&state, cfg, None, started_at).await
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn bearer(token: &str) -> axum::http::HeaderMap {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                axum::http::header::AUTHORIZATION,
+                format!("Bearer {token}").parse().unwrap(),
+            );
+            headers
+        }
+
+        /// Deciding needs a configured token, presented; listing and resuming
+        /// follow the server's ordinary authentication.
+        #[test]
+        fn deciding_needs_a_configured_and_presented_token() {
+            let (status, Json(body)) =
+                require_operator(None, &bearer("anything")).expect_err("no token configured");
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert!(
+                body["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("ZAVORA_SERVER_AUTH_TOKEN"),
+                "{body}"
+            );
+            let (status, _) = require_operator(Some("secret"), &axum::http::HeaderMap::new())
+                .expect_err("no token presented");
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            let (status, _) =
+                require_operator(Some("secret"), &bearer("wrong")).expect_err("wrong token");
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert!(require_operator(Some("secret"), &bearer("secret")).is_ok());
+            assert!(check_bearer(None, &axum::http::HeaderMap::new()).is_ok());
+        }
+
+        #[test]
+        fn decision_bodies_are_optional_and_name_the_session() {
+            let empty: DecisionRequest = optional_body(b"  ").unwrap();
+            assert!(empty.session_id.is_none() && empty.reason.is_none());
+            let named: DecisionRequest =
+                optional_body(br#"{"session": "s1", "reason": "use staging"}"#).unwrap();
+            assert_eq!(named.session_id.as_deref(), Some("s1"));
+            assert_eq!(named.reason.as_deref(), Some("use staging"));
+            let (status, _) =
+                optional_body::<DecisionRequest>(b"{not json").expect_err("invalid body");
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+    }
 }
 
 pub async fn run_server(
@@ -517,12 +876,18 @@ pub async fn run_server(
         Some(&cfg),
     )?;
     let session_service = build_session_service(&cfg).await?;
+    // Nobody waits at a terminal for a server run: with the governed core a
+    // call that needs approval is held, and the request answers 409.
+    #[cfg(feature = "governed-core")]
+    let run_config = crate::governed::held::hold_calls(tool_confirmation.run_config.clone());
+    #[cfg(not(feature = "governed-core"))]
+    let run_config = tool_confirmation.run_config.clone();
     let warm_runner = Arc::new(
         build_runner_with_session_service(
             server_agent.clone(),
             &cfg,
             session_service.clone(),
-            Some(tool_confirmation.run_config.clone()),
+            Some(run_config.clone()),
         )
         .await?,
     );
@@ -534,7 +899,7 @@ pub async fn run_server(
         telemetry: telemetry.clone(),
         server_agent,
         session_service,
-        run_config: tool_confirmation.run_config.clone(),
+        run_config,
         provider_label: provider_label.clone(),
         model_name: model_name.clone(),
         runner_cache: Arc::new(tokio::sync::RwLock::new(runner_cache)),
@@ -558,9 +923,12 @@ pub async fn run_server(
         }),
     );
 
+    #[cfg(feature = "governed-core")]
+    let held_endpoints = ", approvals: /v1/approvals, resume: /v1/sessions/{id}/resume";
+    #[cfg(not(feature = "governed-core"))]
+    let held_endpoints = "";
     println!(
-        "Server mode listening on http://{} (health: /healthz, ask: /v1/ask, interrupt: /v1/interrupt, a2a: /v1/a2a/ping)",
-        addr
+        "Server mode listening on http://{addr} (health: /healthz, ask: /v1/ask, interrupt: /v1/interrupt, a2a: /v1/a2a/ping{held_endpoints})"
     );
 
     // Requirement 11.2: a non-loopback bind with no token is an unauthenticated
