@@ -317,6 +317,7 @@ impl GovernedMcpServer {
         let rules = crate::tool_surface::effective_permission_rules(&cfg);
         let policy = Arc::new(
             PermissionPolicy::from_rules(&rules)
+                .map(|policy| policy.with_workspace(&workspace))
                 .unwrap_or_else(|error| PermissionPolicy::fail_closed(error.to_string())),
         );
         let eliciting = (!always_approve).then(|| Arc::new(ElicitingPrompter::default()));

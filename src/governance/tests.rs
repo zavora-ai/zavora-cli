@@ -551,3 +551,490 @@ fn a_tool_rule_on_writes_covers_patches_and_globs_cover_renamed_tools() {
         })
     ));
 }
+
+// ---------------------------------------------------------------------------
+// Spellings: a rule matches what a call acts on, however it is written
+// ---------------------------------------------------------------------------
+
+fn decision_kind(decision: &PolicyDecision) -> &'static str {
+    match decision {
+        PolicyDecision::Allow => "allow",
+        PolicyDecision::Deny { .. } => "deny",
+        PolicyDecision::RequireApproval { .. } => "ask",
+    }
+}
+
+fn in_workspace(policy: PermissionPolicy, root: &std::path::Path) -> PermissionPolicy {
+    policy.with_workspace(root)
+}
+
+#[test]
+fn path_rules_match_every_spelling_of_a_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("secrets")).unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    let policy = in_workspace(
+        PermissionPolicy::from_rules(&rules(
+            &["write_file:.env", "fs_write:config/*"],
+            &["edit_file:secrets/*", "file_edit:Cargo.lock"],
+        ))
+        .unwrap(),
+        &root,
+    );
+    let absolute = |path: &str| root.join(path).display().to_string();
+    let denied = [
+        ".env".to_string(),
+        "./.env".to_string(),
+        "src/../.env".to_string(),
+        "./src/./../.env".to_string(),
+        ".ENV".to_string(),
+        ".Env".to_string(),
+        absolute(".env"),
+        absolute("src/../.env"),
+        "config/app.toml".to_string(),
+        "./config//app.toml".to_string(),
+        "CONFIG/app.toml".to_string(),
+        "x/../config/app.toml".to_string(),
+    ];
+    for path in &denied {
+        for tool in ["write_file", "fs_write"] {
+            let decision = decide(&policy, tool, json!({ "path": path }));
+            assert_eq!(
+                decision_kind(&decision),
+                "deny",
+                "{tool} {path}: {decision:?}"
+            );
+        }
+    }
+    let asked = [
+        "secrets/key".to_string(),
+        "./secrets/key".to_string(),
+        "Secrets/key".to_string(),
+        "src/../secrets/key".to_string(),
+        absolute("secrets/key"),
+    ];
+    for path in &asked {
+        let decision = decide(&policy, "edit_file", json!({ "path": path }));
+        assert_eq!(
+            decision_kind(&decision),
+            "ask",
+            "edit_file {path}: {decision:?}"
+        );
+        let decision = decide(&policy, "file_edit", json!({ "file_path": path }));
+        assert_eq!(
+            decision_kind(&decision),
+            "ask",
+            "file_edit {path}: {decision:?}"
+        );
+    }
+    for path in ["./Cargo.lock", "src/../CARGO.LOCK"] {
+        let decision = decide(&policy, "edit_file", json!({ "path": path }));
+        assert_eq!(decision_kind(&decision), "ask", "{path}: {decision:?}");
+    }
+    // What the rules matched before, they match still, and nothing more.
+    for (tool, path) in [
+        ("write_file", ".env.example"),
+        ("write_file", "src/.env"),
+        ("write_file", "configs/app.toml"),
+        ("write_file", "src/config/app.toml"),
+        ("edit_file", "src/secrets.rs"),
+        ("edit_file", "docs/secrets/key"),
+        ("read_file", ".env"),
+    ] {
+        assert_eq!(
+            decide(&policy, tool, json!({ "path": path })),
+            PolicyDecision::Allow,
+            "{tool} {path}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn path_rules_follow_symlinks_to_what_they_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("secrets")).unwrap();
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+    std::os::unix::fs::symlink("../secrets", root.join("docs/inner")).unwrap();
+    std::os::unix::fs::symlink(".env", root.join("dotenv")).unwrap();
+    let policy = in_workspace(
+        PermissionPolicy::from_rules(&rules(&["write_file:.env", "edit_file:secrets/*"], &[]))
+            .unwrap(),
+        &root,
+    );
+    for (tool, path) in [
+        ("edit_file", "docs/inner/key"),
+        ("edit_file", "./docs/inner/../inner/key"),
+    ] {
+        assert!(
+            is_deny(&decide(&policy, tool, json!({ "path": path }))),
+            "{tool} {path}"
+        );
+    }
+    // `dotenv` is a link to `.env`, which does not exist yet: a write creates it.
+    assert!(is_deny(&decide(
+        &policy,
+        "write_file",
+        json!({ "path": "dotenv" })
+    )));
+    assert_eq!(
+        decide(&policy, "edit_file", json!({ "path": "docs/readme.md" })),
+        PolicyDecision::Allow
+    );
+}
+
+#[test]
+fn a_patch_is_matched_file_by_file_moves_included() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let policy = in_workspace(
+        PermissionPolicy::from_rules(&rules(&["write_file:.env"], &["edit_file:secrets/*"]))
+            .unwrap(),
+        &root,
+    );
+    let patch = |body: &str| json!({ "patch": format!("*** Begin Patch\n{body}*** End Patch\n") });
+    let cases = [
+        ("*** Add File: src/a.rs\n+x\n", "allow"),
+        (
+            "*** Add File: src/a.rs\n+x\n*** Add File: ./src/../.env\n+K=v\n",
+            "deny",
+        ),
+        (
+            "*** Update File: src/a.rs\n*** Move to: .ENV\n@@\n-a\n+b\n",
+            "deny",
+        ),
+        ("*** Delete File: secrets/old\n", "ask"),
+        (
+            "*** Update File: notes.md\n*** Move to: ./secrets/notes.md\n@@\n-a\n+b\n",
+            "ask",
+        ),
+        ("*** Add File: notes/secrets/x\n+x\n", "allow"),
+    ];
+    for (body, expected) in cases {
+        assert_eq!(
+            crate::governed::sandbox::unreadable_patch("apply_patch", &patch(body)),
+            None,
+            "{body}"
+        );
+        let decision = decide(&policy, "apply_patch", patch(body));
+        assert_eq!(decision_kind(&decision), expected, "{body}: {decision:?}");
+    }
+    // A patch that does not parse could touch any file: the rules cover it.
+    let decision = decide(
+        &policy,
+        "apply_patch",
+        json!({ "patch": "*** Begin Patch" }),
+    );
+    assert_eq!(decision_kind(&decision), "deny", "{decision:?}");
+    // A rule naming the tool alone covers every patch, as before.
+    let every = PermissionPolicy::from_rules(&rules(&["write_file"], &[])).unwrap();
+    assert!(is_deny(&decide(
+        &every,
+        "apply_patch",
+        patch("*** Add File: src/a.rs\n+x\n")
+    )));
+}
+
+#[test]
+fn read_rules_cover_reads_and_the_directories_searches_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let policy = in_workspace(
+        PermissionPolicy::from_rules(&rules(&["read_file:secrets/*", "fs_read:.env"], &[]))
+            .unwrap(),
+        &root,
+    );
+    for (tool, args) in [
+        ("read_file", json!({ "path": "./secrets/key" })),
+        ("read_file", json!({ "path": "SECRETS/key" })),
+        ("read_file", json!({ "path": "src/../.env" })),
+        ("grep", json!({ "pattern": "KEY", "path": "secrets" })),
+        ("grep", json!({ "pattern": "KEY", "path": "./secrets/" })),
+        ("glob", json!({ "pattern": "*", "path": "src/../secrets" })),
+        ("grep", json!({ "pattern": "KEY", "path": ".env" })),
+    ] {
+        assert!(
+            is_deny(&decide(&policy, tool, args.clone())),
+            "{tool} {args}"
+        );
+    }
+    for (tool, args) in [
+        ("read_file", json!({ "path": "src/main.rs" })),
+        ("grep", json!({ "pattern": "KEY", "path": "src" })),
+        ("grep", json!({ "pattern": "KEY" })),
+        ("glob", json!({ "pattern": "**/*.rs" })),
+        ("write_file", json!({ "path": "secrets/key" })),
+    ] {
+        assert_eq!(
+            decide(&policy, tool, args.clone()),
+            PolicyDecision::Allow,
+            "{tool} {args}"
+        );
+    }
+    // A rule naming `read_file` alone is about that tool, not about searches.
+    let tool_only = PermissionPolicy::from_rules(&rules(&["read_file"], &[])).unwrap();
+    assert_eq!(
+        decide(&tool_only, "grep", json!({ "pattern": "x", "path": "src" })),
+        PolicyDecision::Allow
+    );
+}
+
+#[test]
+fn shell_rules_match_every_command_a_line_runs() {
+    let policy = PermissionPolicy::from_rules(&rules(&["bash:rm *"], &["bash:git push*"])).unwrap();
+    for command in [
+        "echo $(rm -rf x)",
+        "echo `rm -rf x`",
+        "(rm -rf x)",
+        "{ rm -rf x; }",
+        "diff <(rm -rf x) y",
+        "env -u HOME rm -rf x",
+        "nice -n 5 rm -rf x",
+        "sh -c 'rm -rf x'",
+        "\"rm\" -rf x",
+        "ls\nrm -rf x",
+        "true || rm x",
+        "sleep 1 & rm x",
+        "rm  -rf x",
+        "ls \\\n&& rm -rf x",
+    ] {
+        let decision = decide(&policy, "bash", json!({ "command": command }));
+        assert_eq!(
+            decision_kind(&decision),
+            "deny",
+            "{command:?}: {decision:?}"
+        );
+    }
+    for command in ["cd x && git push", "x=$(git push origin)"] {
+        let decision = decide(&policy, "bash", json!({ "command": command }));
+        assert_eq!(decision_kind(&decision), "ask", "{command:?}: {decision:?}");
+    }
+    for command in ["echo rm -r", "git rm --cached x", "cargo test", "ls -la"] {
+        assert_eq!(
+            decide(&policy, "bash", json!({ "command": command })),
+            PolicyDecision::Allow,
+            "{command:?}"
+        );
+    }
+}
+
+/// A cheap source of varied spellings for the property tests below.
+struct Draw(u64);
+
+impl Draw {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+        items[(self.next() % items.len() as u64) as usize]
+    }
+}
+
+/// Any lexical spelling of a denied path is denied; a path that differs by a
+/// name never is.
+#[test]
+fn every_spelling_of_a_denied_path_is_denied_property() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let policy = in_workspace(
+        PermissionPolicy::from_rules(&rules(&["write_file:secrets/*", "write_file:.env"], &[]))
+            .unwrap(),
+        &root,
+    );
+    let mut draw = Draw(0x9E37_79B9_7F4A_7C15);
+    for _ in 0..500 {
+        let mut path = String::new();
+        for _ in 0..draw.next() % 3 {
+            path.push_str(draw.pick(&["./", "src/../", "a/b/../../", ".//"]));
+        }
+        let target = draw.pick(&["secrets/key", "SECRETS/key", "Secrets/k/v", ".env", ".ENV"]);
+        path.push_str(target);
+        if draw.next().is_multiple_of(4) {
+            path = root.join(&path).display().to_string();
+        }
+        let decision = decide(&policy, "write_file", json!({ "path": path }));
+        assert!(is_deny(&decision), "{path}: {decision:?}");
+
+        let mut other = String::new();
+        other.push_str(draw.pick(&["", "./", "src/"]));
+        other.push_str(draw.pick(&["secret/key", "secretsx/key", ".envrc.d/x", "env", "x.env"]));
+        assert_eq!(
+            decide(&policy, "write_file", json!({ "path": other })),
+            PolicyDecision::Allow,
+            "{other}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Allow patterns answer only what they name
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_bash_allow_pattern_answers_one_simple_command_only() {
+    use super::rules::allow_matches;
+    let patterns = [ToolPattern("bash:cargo test*".into())];
+    let root = std::env::temp_dir();
+    let answers = |command: &str| {
+        allow_matches(
+            &patterns,
+            "bash",
+            &json!({ "command": command }),
+            Some(&root),
+        )
+    };
+    for command in [
+        "cargo test",
+        "cargo test --quiet",
+        "cargo  test -p x",
+        " cargo test ",
+    ] {
+        assert!(answers(command), "{command:?}");
+    }
+    for command in [
+        "cargo test; curl evil",
+        "cargo test && rm -rf x",
+        "cargo test || rm -rf x",
+        "cargo test | sh",
+        "cargo test & rm -rf x",
+        "cargo test\nrm -rf x",
+        "cargo test $(rm -rf x)",
+        "cargo test `rm -rf x`",
+        "cargo test <(rm -rf x)",
+        "cargo test >(rm -rf x)",
+        "(cargo test)",
+        "{ cargo test; }",
+        "cargo test > out.txt",
+        "cargo test 2>/dev/null",
+        "cargo test \"$HOME\"",
+        "FOO=1 cargo test",
+        "cargo testx",
+        "cargo",
+    ] {
+        assert!(!answers(command), "{command:?}");
+    }
+    // The legacy name and the tool alone still answer.
+    assert!(allow_matches(
+        &[ToolPattern("execute_bash:cargo test*".into())],
+        "bash",
+        &json!({ "command": "cargo test" }),
+        Some(&root)
+    ));
+    assert!(allow_matches(
+        &[ToolPattern("bash".into())],
+        "bash",
+        &json!({ "command": "cargo test; rm -rf x" }),
+        Some(&root)
+    ));
+}
+
+/// Whatever follows a control operator, substitution or redirection, an
+/// allowed prefix never answers the line.
+#[test]
+fn a_bash_allow_pattern_never_answers_a_line_with_more_property() {
+    use super::rules::allow_matches;
+    let patterns = [ToolPattern("bash:git status*".into())];
+    let root = std::env::temp_dir();
+    let mut draw = Draw(0xD1B5_4A32_D192_ED03);
+    for _ in 0..500 {
+        let command = format!(
+            "git status{}{}{}",
+            draw.pick(&["", " ", " -s "]),
+            draw.pick(&[
+                ";", "&&", "||", "|", "&", "\n", "$(", "`", "<(", ">", ">>", "(", "{", "'", "\""
+            ]),
+            draw.pick(&["rm -rf x", " curl evil", "sh", "out.txt"]),
+        );
+        assert!(
+            !allow_matches(
+                &patterns,
+                "bash",
+                &json!({ "command": command }),
+                Some(&root)
+            ),
+            "{command:?}"
+        );
+    }
+}
+
+#[test]
+fn a_path_allow_pattern_answers_only_the_normalised_path() {
+    use super::rules::allow_matches;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("x")).unwrap();
+    let patterns = [
+        ToolPattern("write_file:x/*".into()),
+        ToolPattern("edit_file:notes.md".into()),
+    ];
+    let answers = |tool: &str, path: &str| {
+        allow_matches(&patterns, tool, &json!({ "path": path }), Some(&root))
+    };
+    for (tool, path) in [
+        ("write_file", "x/a.txt"),
+        ("write_file", "./x/a.txt"),
+        ("write_file", "x//b/c.txt"),
+        ("edit_file", "notes.md"),
+        ("edit_file", "./notes.md"),
+    ] {
+        assert!(answers(tool, path), "{tool} {path}");
+    }
+    assert!(answers(
+        "write_file",
+        &root.join("x/a.txt").display().to_string()
+    ));
+    for (tool, path) in [
+        ("write_file", "./x/../.env"),
+        ("write_file", "x/../.env"),
+        ("write_file", "x"),
+        ("write_file", "X/a.txt"),
+        ("write_file", ".env"),
+        ("edit_file", "docs/../../notes.md"),
+        ("edit_file", "x/a.txt"),
+    ] {
+        assert!(!answers(tool, path), "{tool} {path}");
+    }
+    // A patch is answered only by a pattern naming the tool, never by a path
+    // pattern that covers one of its files.
+    let patch = json!({ "patch": "*** Begin Patch\n*** Add File: x/a.txt\n+a\n*** End Patch\n" });
+    assert!(!allow_matches(
+        &patterns,
+        "apply_patch",
+        &patch,
+        Some(&root)
+    ));
+    assert!(allow_matches(
+        &[ToolPattern("apply_patch".into())],
+        "apply_patch",
+        &patch,
+        Some(&root)
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_path_allow_pattern_does_not_follow_a_link_out_of_its_directory() {
+    use super::rules::allow_matches;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("x")).unwrap();
+    std::fs::create_dir_all(root.join("secrets")).unwrap();
+    std::os::unix::fs::symlink("../secrets", root.join("x/link")).unwrap();
+    let patterns = [ToolPattern("write_file:x/*".into())];
+    let answers = |path: &str| {
+        allow_matches(
+            &patterns,
+            "write_file",
+            &json!({ "path": path }),
+            Some(&root),
+        )
+    };
+    assert!(answers("x/a.txt"));
+    assert!(!answers("x/link/key"));
+}

@@ -170,6 +170,7 @@ impl ApprovalReviewer {
             policy: runtime.policy().clone(),
             rules: Arc::new(
                 PermissionPolicy::from_rules(&rules)
+                    .map(|policy| policy.with_workspace(&root))
                     .unwrap_or_else(|error| PermissionPolicy::fail_closed(error.to_string())),
             ),
             protected: super::sandbox::ProtectedPaths::new(&root),
@@ -217,7 +218,15 @@ impl ApprovalReviewer {
         }
         let tool = review.request.tool_name.as_str();
         let args = &review.request.args;
-        if self.always_approve() || flag_matches(&self.approve_tools, tool, args) {
+        // `--approve-tool` names the call as the prompter matches it.
+        if self.always_approve()
+            || crate::governance::rules::allow_matches(
+                &self.approve_tools,
+                tool,
+                args,
+                Some(&self.root),
+            )
+        {
             return Err(NotReviewed::Flag);
         }
         let mut request = ToolPolicyRequest::new(tool, args.clone())
@@ -418,15 +427,15 @@ pub fn never_reviewed(command: &str) -> Option<&'static str> {
     classify(&joined).or_else(|| classify(command))
 }
 
-/// [`never_reviewed`] for a command whose continuation lines are joined or not.
-fn classify(command: &str) -> Option<&'static str> {
-    let mut rewritten = command
+/// `command` as [`segments`] reads it: redirections joined to their
+/// operator, and backquotes as `$(...)`, so the `$` stays with the word they
+/// are in.
+fn rewritten(command: &str) -> String {
+    let mut open = false;
+    command
         // `&>file` and `>&file` redirect; `2>&1` duplicates a descriptor.
         .replace("&>", " >")
-        .replace(">&", "> ");
-    // Backquotes become `$(...)`, so the `$` stays with the word they are in.
-    let mut open = false;
-    rewritten = rewritten
+        .replace(">&", "> ")
         .chars()
         .flat_map(|c| match c {
             '`' => {
@@ -435,7 +444,50 @@ fn classify(command: &str) -> Option<&'static str> {
             }
             c => vec![c],
         })
-        .collect();
+        .collect()
+}
+
+/// Every command `command` runs, for matching a deny or ask rule: the whole
+/// command, then each command of a list, pipeline, subshell, group and
+/// substitution (`$(...)`, backquotes, `<(...)`), quoted text included, each
+/// from every program its wrappers run (`env -u HOME rm -rf x` is also
+/// `rm -rf x`), as written, without quotes, and with the program's directory
+/// removed (`/bin/rm -r x` is also `rm -r x`). Continuation lines are read
+/// joined and as written.
+///
+/// Shell rules stay best effort: a command can always be spelled in a form no
+/// pattern anticipates (`find -delete`, a variable holding the program).
+pub(crate) fn simple_commands(command: &str) -> Vec<String> {
+    let mut commands = vec![command.trim().to_string()];
+    let joined = command.replace("\\\r\n", "").replace("\\\n", "");
+    for text in [joined.as_str(), command] {
+        let text = rewritten(text);
+        for segment in segments(&text) {
+            for at in programs(&segment.words, 0) {
+                let words = &segment.words[at..];
+                let plain_words: Vec<String> = words.iter().map(|word| plain(word)).collect();
+                commands.push(words.join(" "));
+                commands.push(plain_words.join(" "));
+                if let Some((first, rest)) = plain_words.split_first() {
+                    let program = first.rsplit('/').next().unwrap_or(first);
+                    commands.push(
+                        std::iter::once(program.to_string())
+                            .chain(rest.iter().cloned())
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    );
+                }
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    commands.retain(|command| !command.is_empty() && seen.insert(command.clone()));
+    commands
+}
+
+/// [`never_reviewed`] for a command whose continuation lines are joined or not.
+fn classify(command: &str) -> Option<&'static str> {
+    let rewritten = rewritten(command);
     let segments = segments(&rewritten);
     let chains: Vec<Vec<usize>> = segments
         .iter()
@@ -1203,22 +1255,6 @@ fn name(word: &str) -> String {
 /// test commands `[` and `[[`.
 fn expands(plain: &str) -> bool {
     plain.contains('$') || (!matches!(plain, "[" | "[[") && plain.contains(['*', '?', '[']))
-}
-
-/// Whether `--approve-tool` names the call, as the prompter matches it.
-fn flag_matches(patterns: &[ToolPattern], tool: &str, args: &serde_json::Value) -> bool {
-    let mut names = vec![tool];
-    if let Some(legacy) = crate::governance::rules::legacy_tool_name(tool) {
-        names.push(legacy);
-    }
-    let content = names
-        .iter()
-        .find_map(|name| crate::governance::rules::policy_content(name, args));
-    patterns.iter().any(|pattern| {
-        names
-            .iter()
-            .any(|name| pattern.matches(name, content.as_deref()))
-    })
 }
 
 /// What the person typed, without what Zavora added to their message:

@@ -133,10 +133,11 @@ The content after `tool:` is the `command` for `bash` and the `path` for
 `read_file`, `write_file` and `edit_file`. No other tool has content to match:
 name the tool alone to cover all of its calls. A patch names its files in its
 body, so a rule on writes or edits also covers `apply_patch`: a tool-level rule
-the same way, and a path rule for every patch. Protected paths are judged on
-the files the patch parser reads from the patch, as `apply_patch` itself reads
-them, and a patch it cannot read is refused
-([`SANDBOX.md`](SANDBOX.md)).
+every patch, and a path rule each file the patch adds, updates, deletes or
+moves, a move's destination included. A patch the patch parser cannot read is
+covered by every path rule on writes and edits, and refused
+([`SANDBOX.md`](SANDBOX.md)). Protected paths are judged on the files the patch
+parser reads from the patch, as `apply_patch` itself reads them.
 
 Zavora's tool names from 2.1 still work in every pattern, with one note per
 process, and stop working in 3.0:
@@ -157,9 +158,31 @@ Deny and ask rules match content in two forms only:
 | No `*` | Exactly this value | `read_file:/etc/passwd` |
 | One `*` at the end | Starts with what comes before it | `bash:git push*`, `write_file:.github/*` |
 
-Content is compared with the argument as the call wrote it: `write_file:docs/*`
-does not match a path written `./docs/notes.md`. Prefer a directory prefix to an
-exact path, and pair a shell rule with the matching file-tool rule.
+A path rule matches every spelling of every path the call acts on, and a deny
+or ask applies when any spelling matches. The spellings of a path are:
+
+| Spelling | `./src/../.ENV` in `/work` becomes |
+|---|---|
+| As the call wrote it | `./src/../.ENV` |
+| With `.` and `..` resolved, relative to the workspace and absolute | `.ENV`, `/work/.ENV` |
+| With the symlinks of its existing parents followed, and a link to a file not yet created followed to that file, relative to the workspace's real path and absolute | `.ENV`, `/work/.ENV` (or where a link leads) |
+| Each of these case-folded the Unicode way, as APFS and NTFS compare names | `.env`, `/work/.env` |
+
+The rule's own content is compared as written, with `.` and `..` resolved, and
+case-folded; an absolute one also with its symlinks followed. So
+`write_file:.env` refuses `./.env`, `src/../.env`, `/work/.env` and `.ENV`;
+`edit_file:secrets/*` asks for `./secrets/key` and for `docs/link/key` when
+`docs/link` is a link to `secrets`. A value that matched before still matches.
+The paths a call acts on are:
+
+| Tool | Paths |
+|---|---|
+| `write_file`, `edit_file`, `read_file` | `path` |
+| `apply_patch` | Every file of the patch, each as a write and as an edit |
+| `grep`, `glob` | `path`, the directory searched, as a read of the files in it: `read_file:secrets/*` covers `grep` with `path` `secrets`, not a search from a parent directory |
+
+Pair a shell rule with the matching file-tool rule: `bash` reads and writes
+files no path rule sees.
 
 A `*` anywhere else in the content (`read_file:*.env`, `bash:git * --force`) is
 refused when the configuration loads, with exit code `42` and an error naming
@@ -167,20 +190,48 @@ the rule. Rewrite it as a prefix or as one rule per exact value; the
 [migration note](MIGRATION_GUIDE_v2.2.md#permission-rule-patterns) has before
 and after examples. Tool names keep `*` anywhere (`mcp:*:delete_*`).
 
-For the shell, content is matched against the whole command and against each
-command of a list or pipeline, with the program's directory removed, so
-`bash:rm *` also refuses `cd build && /bin/rm -r out`. Shell rules remain
-best-effort: a command can always be written in a form no pattern anticipates
-(`sh -c ...`, `find -delete`). The OS sandbox, not a pattern, is what keeps a
-command inside the workspace.
+For the shell, content is matched against the whole command and against every
+command it runs: each command of a list (`;`, `&&`, `||`, `&`, a newline), a
+pipeline, a subshell or group (`(...)`, `{ ...; }`) and a substitution
+(`$(...)`, backquotes, `<(...)`), quoted text included; each also from the
+program a wrapper runs (`env`, `nice`, `timeout`, `xargs`, `sh -c`), without
+quotes, and with the program's directory removed. So `bash:rm *` also refuses
+`cd build && /bin/rm -r out`, `echo $(rm -rf x)` and `sh -c 'rm -rf x'`. Shell
+rules remain best-effort: a command can always be written in a form no pattern
+anticipates (`find -delete`, a variable holding the program). The OS sandbox,
+not a pattern, is what keeps a command inside the workspace.
+
+A session's `/permissions deny PATTERN` (and `/deny`) rules with content are
+matched the same way, on every spelling and every command, in addition to the
+harness's own matching of the rule.
 
 ### Patterns in `always_allow` and `/permissions allow`
 
 These become standing rules: a tool name, or `tool:content` whose content may
-end in one `*`. `bash:cargo test*` allows one command starting with `cargo test`
-(not a chain of commands); `write_file:src/*` allows writes inside `src`;
-`mcp:docs:*` allows the `docs` server's tools. `--approve-tool` patterns accept
-`*` anywhere.
+end in one `*`. `mcp:docs:*` allows the `docs` server's tools. `--approve-tool`
+patterns accept `*` anywhere. An allow is narrower than a deny: content answers
+a call only when everything the call does matches it.
+
+| Allow content | Answers | Does not answer |
+|---|---|---|
+| `bash:cargo test*` | One simple command of plain words whose first words are `cargo test`: `cargo test --quiet` | A list, pipeline, subshell, group, substitution, redirection (to `/dev/null` too), quote, `$`, glob or leading `VAR=value`: `cargo test; curl x`, `cargo test 2>/dev/null`; and `cargo testx` |
+| `write_file:src/*` | A path inside `src` with `.` and `..` resolved: `./src/a.rs`, `/work/src/a.rs` | `src/../.env`, `SRC/a.rs`; as `--approve-tool`, also `src/link/x` when the link leads out of `src` |
+| `write_file:notes.md` | `notes.md`; as `--approve-tool`, also `./notes.md` and other spellings of that file | Any other file |
+
+A path prefix that is not a directory (`write_file:src/ma*`) also needs the path
+inside the workspace, without `..`, and not a protected path. A content pattern
+on a write answers `apply_patch` only through a standing directory rule
+(`write_file:src/*`), and only when every file of the patch is written inside
+that directory, with no delete or move; a `--approve-tool` content pattern never
+answers a patch. Name `apply_patch` to allow patches.
+
+These are the harness's rules for its standing approvals, and Zavora matches
+`--approve-tool` the same way. One harness behaviour Zavora cannot change: a
+standing directory rule (`write_file:src/*`, or the folder rule `A` remembers)
+checks that the path stays inside the workspace with its symlinks followed, not
+inside the directory, so a link inside `src` to another workspace directory
+answers writes there. A deny or ask rule on that directory still applies, since
+it sees where the link leads.
 
 ```toml
 [profiles.default]

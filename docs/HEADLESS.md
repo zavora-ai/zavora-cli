@@ -163,6 +163,13 @@ zavora-cli --mode plan ask "Review src/ and propose a refactoring order"
 zavora-cli --mode auto --approve-tool "bash:cargo test*" ask "Fix the failing test"
 ```
 
+`--approve-tool "bash:cargo test*"` answers one simple command starting with
+`cargo test`; `cargo test && cargo clippy`, a pipe, a redirection or a quoted
+argument asks instead, which `ask` holds. A path pattern such as
+`write_file:docs/*` answers a path inside `docs` however it is spelled
+(`./docs/a.md`), never one that only starts like it (`docs/../.env`)
+([`PERMISSIONS.md`](PERMISSIONS.md#patterns-in-always_allow-and-permissions-allow)).
+
 A refusal names the tool, `--approve-tool TOOL`, `--always-approve`, and a mode
 that allows it. A mode change during a run (an approved `exit_plan_mode`)
 appears in `stream-json` as a `system` event (`mode is now ask`). `bash` runs

@@ -17,6 +17,7 @@ has every setting with before and after examples, and
 | A cloned repository | Its configuration, hooks, agents, plugins, skills and MCP servers loaded at once | Nothing of it loads until you trust the folder ([`FOLDER_TRUST.md`](FOLDER_TRUST.md)) |
 | Deny rules | Enforced by the wrapper | Enforced on the governed path, over every approval, `--always-approve` included |
 | Ask rules | `always_allow` beat `always_ask`; `--approve-tool` answered them | `always_ask` beats every standing approval and `--approve-tool`; a person or `--always-approve` answers it |
+| Path and shell rules | Matched the text the call wrote | A deny or ask matches every spelling of every path a call acts on (`./.env`, `src/../.env`, the absolute path, `.ENV`, through a link) and every command of a line; an allow answers one simple command, or the path in its normalised form ([`PERMISSIONS.md`](PERMISSIONS.md#patterns)) |
 | Approvals | `Y`, `T` (trust a tool for the session), `N` | `Y`, `T` (this session), `A` (every session, in `~/.zavora/rules/`), `E` (edit the arguments), `N`; an approval binds to the exact call |
 | `--always-approve` | Trusted every tool for the process | Answers every call that needs approval; deny rules, PLAN and READ-ONLY still refuse, the sandbox stays on, a retry on the host also needs `--allow-unsandboxed` |
 | Headless `ask` that needs an approval | Refused the call, carried on, exit 0 | Holds the call and exits with code 20; `zavora-cli approvals`, run in the same project, decides, `approvals resume` from the directory the call was held in continues ([`HEADLESS.md`](HEADLESS.md#held-calls)). A decision answers its call whatever mode or flags the session continues with: a denied call never runs, and a waiting one runs only on its decision |
@@ -62,6 +63,7 @@ All of these go in Zavora 3.0.
 | Use hooks | Hook input carries the harness's arguments; `post_tool` hooks run after the harness's file and shell tools only |
 | Use teams or specialists | Their edits and commands ask in AUTO as well as BUILD |
 | Install with `--features sandbox` | The feature and its `sandbox_exec` tool are gone: every build has the OS sandbox, and `bash` runs commands in it. Drop the feature from the install command, which otherwise fails |
+| Approve commands with `--approve-tool bash:PREFIX*` or `bash:` allow rules | They answer one simple command of plain words: `cargo test && cargo clippy`, a pipe, `2>/dev/null`, a quoted argument or `$VAR` now asks, or is refused where nobody is asked. Approve each command, or name `bash` alone |
 | Relied on `fs_write` refusing `.env` | `read_file` still refuses `.env` files; writing one is an ordinary edit (asks in BUILD, runs in AUTO). Add `always_deny = ["write_file:.env"]` to keep refusing writes to the project's top-level `.env` |
 
 ## Known limits
@@ -70,8 +72,8 @@ All of these go in Zavora 3.0.
   keep running.
 - `teams run`, `agents run`, `workflow` and `ralph` refuse a call that needs a
   person instead of holding it.
-- A shell content rule (`bash:git push*`) matches the command's text; the
-  sandbox, not the rule, keeps a command inside the workspace.
+- A shell content rule (`bash:git push*`) matches the text of each command a
+  line runs; the sandbox, not the rule, keeps a command inside the workspace.
 - On Windows the sandbox is partial: protected paths are writable, reads and the
   network are not confined.
 - Zavora's MCP client declines every question an MCP server asks back

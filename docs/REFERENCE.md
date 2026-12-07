@@ -102,7 +102,7 @@ The output and input options (`-o`, `-f`, `--stdin`, `--no-stdin`,
 | `--reviewer` (`--reviewer=false` turns it off) | `ZAVORA_REVIEWER` (`true`/`false`) | `[reviewer]` `enabled` | off. A small model answers held calls before you are asked; see [`APPROVAL_REVIEWER.md`](APPROVAL_REVIEWER.md) |
 | `--reviewer-provider P`, `--reviewer-model M` | `ZAVORA_REVIEWER_PROVIDER`, `ZAVORA_REVIEWER_MODEL` | `[reviewer]` `provider`, `model` | the worker's provider; its small model (`claude-haiku-5-5` for Anthropic) |
 | `--mode read-only\|plan\|ask\|auto` (`build` = `ask`) | `ZAVORA_MODE` | `mode` | `ask` (or from the deprecated `tool_confirmation_mode`: `never` is `auto`); see [`MODES.md`](MODES.md) |
-| `--approve-tool PATTERN` (repeatable) | `ZAVORA_APPROVE_TOOL` | `approve_tool` | — |
+| `--approve-tool PATTERN` (repeatable) | `ZAVORA_APPROVE_TOOL` | `approve_tool` | —. `bash:PREFIX*` answers one simple command; a path pattern the path in its normalised form ([`PERMISSIONS.md`](PERMISSIONS.md#patterns-in-always_allow-and-permissions-allow)) |
 | `--require-confirm-tool PATTERN` (repeatable) | `ZAVORA_REQUIRE_CONFIRM_TOOL` | `require_confirm_tool` | — |
 | `--tool-timeout-secs N` | `ZAVORA_TOOL_TIMEOUT_SECS` | `tool_timeout_secs` | 45 |
 | `--tool-retry-attempts N`, `--tool-retry-delay-ms N` | `ZAVORA_TOOL_RETRY_ATTEMPTS`, `ZAVORA_TOOL_RETRY_DELAY_MS` | `tool_retry_attempts`, `tool_retry_delay_ms` | 2, 500 |

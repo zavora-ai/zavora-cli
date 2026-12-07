@@ -772,11 +772,17 @@ fn assemble(
     // rules (configuration first, then grants) answer the harness's approvals.
     if let Some(cfg) = cfg {
         let rules = crate::tool_surface::effective_permission_rules(cfg);
-        let policy = crate::governance::rules::PermissionPolicy::from_rules(&rules).unwrap_or_else(
-            |error| crate::governance::rules::PermissionPolicy::fail_closed(error.to_string()),
-        );
+        let policy = crate::governance::rules::PermissionPolicy::from_rules(&rules)
+            .map(|policy| policy.with_workspace(&root))
+            .unwrap_or_else(|error| {
+                crate::governance::rules::PermissionPolicy::fail_closed(error.to_string())
+            });
         let store: Arc<dyn adk_harness::StandingRuleStore> =
             Arc::new(rules::ZavoraRuleStore::for_config(cfg));
+        // The harness matches a standing deny rule by one spelling; Zavora
+        // matches it as it matches `always_deny`.
+        builder = builder
+            .add_operator_policy(Arc::new(rules::StandingDenials::new(store.clone(), &root)));
         let prompter = parts.prompter.clone().unwrap_or_else(|| {
             Arc::new(
                 prompter::ZavoraPrompter::for_config(Arc::new(policy), cfg)

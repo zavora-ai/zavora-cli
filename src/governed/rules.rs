@@ -10,7 +10,11 @@
 //!
 //! The harness policy applies them when it evaluates a call. An allow rule
 //! answers only the harness's own approval: never a deny, a permission rule's
-//! ask, an edit of a protected path or `exit_plan_mode`.
+//! ask, an edit of a protected path or `exit_plan_mode`; a `bash:` allow only
+//! one simple command of plain words, and a path prefix only a path inside the
+//! workspace without `..`. A deny rule with content is matched again by
+//! [`StandingDenials`], on every spelling of a path and every command of a
+//! list, as `permission_rules.always_deny` is.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -27,8 +31,10 @@ use serde_json::Value;
 
 use crate::config::RuntimeConfig;
 use crate::governance::rules::{
-    APPLY_PATCH_TOOL_NAME, content_pointer, enforced_tool_names, is_shell_tool, split_pattern,
+    APPLY_PATCH_TOOL_NAME, PermissionPolicy, content_pointer, enforced_tool_names, is_shell_tool,
+    split_pattern,
 };
+use crate::tool_policy::{PermissionRules, ToolPattern};
 
 /// Rules from the configuration carry ids with this prefix.
 pub const CONFIG_RULE_PREFIX: &str = "config-";
@@ -120,7 +126,23 @@ pub fn rules_for_pattern(
                 let pointer = content_pointer(name).ok_or_else(|| {
                     anyhow!("'{pattern}': '{name}' has no argument a content pattern can match")
                 })?;
-                vec![content_predicate(pattern, name, pointer, content)?]
+                let mut predicates = vec![content_predicate(pattern, name, pointer, content)?];
+                // A path prefix compares text, which `src/../.env` passes for
+                // `src*`: an allow also needs the path inside the workspace,
+                // with no `..`, and not protected.
+                if *decision == StandingDecision::Allow
+                    && matches!(
+                        predicates[0],
+                        RulePredicate::Arg(ArgSpec::StartsWith { .. })
+                    )
+                    && !is_shell_tool(name)
+                {
+                    predicates.push(RulePredicate::PathWithin {
+                        pointer: pointer.to_string(),
+                        dir: ".".to_string(),
+                    });
+                }
+                predicates
             }
         };
         push(name.clone(), static_origin(), predicates);
@@ -320,6 +342,79 @@ impl StandingRuleStore for ZavoraRuleStore {
             return Err(read_only(&rule.id));
         }
         self.persisted.replace(rule).await
+    }
+}
+
+/// The session's standing deny rules with content (`/permissions deny
+/// write_file:.env`, `/deny bash:rm*`), matched as `permission_rules.always_deny`
+/// is ([`PermissionPolicy`]): on every spelling of every path a call acts on,
+/// and on every command of a list, pipeline or substitution. The harness
+/// matches a standing rule by its own predicates, which read one plain
+/// spelling (`./.env` and `echo; rm -rf x` pass them), so this operator policy
+/// refuses what they miss. A rule naming a tool alone is the harness's.
+#[derive(Debug)]
+pub struct StandingDenials {
+    store: Arc<dyn StandingRuleStore>,
+    root: PathBuf,
+}
+
+impl StandingDenials {
+    /// The deny rules of `store`, for the workspace rooted at `root`.
+    pub fn new(store: Arc<dyn StandingRuleStore>, root: &std::path::Path) -> Self {
+        Self {
+            store,
+            root: root.to_path_buf(),
+        }
+    }
+}
+
+#[adk_rust::async_trait]
+impl adk_rust::ToolPolicy for StandingDenials {
+    async fn evaluate(&self, request: &adk_rust::ToolPolicyRequest) -> adk_rust::PolicyDecision {
+        let rules = match self
+            .store
+            .rules_for(&request.app_name, &request.user_id, &request.session_id)
+            .await
+        {
+            Ok(rules) => rules,
+            // The harness reads the same store for its own matching.
+            Err(error) => {
+                tracing::warn!(%error, "standing deny rules could not be read");
+                return adk_rust::PolicyDecision::Allow;
+            }
+        };
+        let now = chrono::Utc::now();
+        let mut seen = std::collections::HashSet::new();
+        for rule in rules {
+            let StandingDecision::Deny { reason } = &rule.decision else {
+                continue;
+            };
+            let label = rule.label.trim();
+            let (tool, content) = split_pattern(label);
+            if content.is_none()
+                || tool.is_empty()
+                || rule.is_expired(now)
+                || !seen.insert(label.to_string())
+            {
+                continue;
+            }
+            let Ok(policy) = PermissionPolicy::from_rules(&PermissionRules {
+                always_deny: vec![ToolPattern(label.to_string())],
+                ..PermissionRules::default()
+            }) else {
+                continue;
+            };
+            if let adk_rust::PolicyDecision::Deny { .. } =
+                policy.with_workspace(&self.root).decide(request)
+            {
+                return adk_rust::PolicyDecision::deny(reason.clone());
+            }
+        }
+        adk_rust::PolicyDecision::Allow
+    }
+
+    fn policy_ref(&self) -> Option<String> {
+        Some("zavora-standing-denials".to_string())
     }
 }
 

@@ -281,6 +281,32 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
   `ask` exit 20, and the server answers `409`, whatever the flags. An approval
   ends with its hold, so a leftover one no longer answers a later identical
   call.
+- A deny or ask rule on a path matches every spelling of every path a call
+  acts on: as written, with `.` and `..` resolved, absolute, through symlinks
+  (a link to a file not yet created included), and case-folded. So
+  `always_deny = ["write_file:.env"]` and `/permissions deny write_file:.env`
+  refuse `./.env`, `src/../.env`, the absolute path and `.ENV`; a rule on
+  `read_file` covers `grep` and `glob` searching that directory; and a path
+  rule covers each file of an `apply_patch`, a move's destination included,
+  instead of every patch. Shell deny and ask rules match every command of a
+  list, pipeline, subshell, group and substitution (`$(...)`, backquotes,
+  `<(...)`), and the program a wrapper or `sh -c` runs. Session `/deny` rules
+  are matched the same way, beyond the harness's single-spelling match.
+- An allow answers only what it names. `--approve-tool bash:PREFIX*` (and a
+  `bash:` content pattern in `always_allow` or `/permissions allow`) answers
+  one simple command of plain words starting with the prefix, as the harness's
+  standing rules do: a list, pipeline, substitution, redirection, quote or `$`
+  falls through to asking. A path pattern in `--approve-tool` answers only when
+  the path, with `.` and `..` resolved and again through its symlinks, matches;
+  a standing path prefix that is not a directory needs the path inside the
+  workspace without `..`; a multi-file patch is answered only by a pattern
+  naming `apply_patch` or a standing directory rule covering every file.
+- Zavora's protected names (`.zavora/`, `.agents/`, `.mcp.json`, `GEMINI.md`,
+  and the rest of `docs/SANDBOX.md`'s list) are protected in every directory of
+  the workspace, not only at its root: Zavora reads them from the directory it
+  starts in. Edits of a subdirectory's `.zavora/` ask, its `.zavora/rag/` is
+  refused, the sandbox keeps existing ones read-only four directories deep, and
+  on macOS a command cannot create one at any depth or in any case.
 - A trusted project's `[sandbox] extra_read` may name only paths inside the
   project; a path outside it (`~/`, absolute, `..`, or a link that leads out)
   is ignored and named, so a cloned repository cannot grant reads of your

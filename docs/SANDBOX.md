@@ -23,19 +23,30 @@ Protected paths are the harness's (`.git` hooks, config and info, `.adk`,
 `.skills`, `.claude`, `.cargo`, `AGENTS.md`, `AGENT.md`, `CLAUDE.md`,
 `MEMORY.md`, `.envrc`, `lefthook.yml`, `lefthook.yaml`) and Zavora's own:
 `.zavora/`, `.agents/`, `.mcp.json`, `.opencode/`, `.gemini/`, `.grok/`,
-`.kiro/`, `GEMINI.md`, `AGENTS.override.md` and `CLAUDE.local.md` at the
-project's root, where a planted file would become an instruction, a skill, an
-agent, a hook, an MCP server or a language server the next time Zavora starts
-in a trusted folder. On macOS a command cannot create any of them that does not
-exist yet: Seatbelt refuses the write by name. Zavora's stores under
-`~/.zavora` (configuration, folder trust, standing rules, modes) are outside
-the workspace, so the sandbox cannot read or write them.
+`.kiro/`, `GEMINI.md`, `AGENTS.override.md` and `CLAUDE.local.md`, where a
+planted file would become an instruction, a skill, an agent, a hook, an MCP
+server or a language server the next time Zavora starts in a trusted folder.
+Zavora reads its own names from the directory it starts in, so they are
+protected at the workspace root and in every directory below it: a
+subdirectory's `.zavora/` is configuration for a run started there, as the
+root's is for a run at the root.
+
+| Zavora's names | macOS (Seatbelt) | Linux (bubblewrap) |
+|---|---|---|
+| At the root | Read-only; one that does not exist cannot be created | Read-only when they exist; commands ask until each exists |
+| Below the root | Read-only where they exist, four directories deep (`target`, `node_modules` and `.git` are not searched, links not followed); one that does not exist cannot be created at any depth, in any case (`.ZAVORA`) | Read-only where they exist, four directories deep; one that does not exist can be created by a command |
+
+Zavora's stores under `~/.zavora` (configuration, folder trust, standing rules,
+modes) are outside the workspace, so the sandbox cannot read or write them.
+When Zavora starts in a subdirectory of a project, the workspace is that
+subdirectory: the project root's own names are outside it, where neither the
+file tools nor a sandboxed command can write.
 
 The same paths are guarded when the model edits files: an edit to any of
-Zavora's protected paths above asks every time, and an edit inside
-`~/.zavora` or `.zavora/rag/` (the search index `zavora-cli rag ingest` writes;
-the model reads it only through `rag_search`) is refused. No standing rule, mode or project configuration lifts
-either.
+Zavora's protected names above, at any depth of the workspace, asks every
+time, and an edit inside `~/.zavora` or a `.zavora/rag/` (the search index
+`zavora-cli rag ingest` writes; the model reads it only through `rag_search`)
+is refused. No standing rule, mode or project configuration lifts either.
 
 The files an edit acts on are the files the tool would write: a path is judged
 as written, normalised against the working directory and through symlinks, and,
