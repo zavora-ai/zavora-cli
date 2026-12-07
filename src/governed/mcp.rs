@@ -206,6 +206,9 @@ pub struct GovernedMcpServer {
     /// Who the handler asks; `None` under `--always-approve`.
     eliciting: Option<Arc<ElicitingPrompter>>,
     tool_timeout: Duration,
+    /// Whether the session was made for this process, rather than named with
+    /// `--session-id`: its held calls end with the process.
+    per_process: bool,
 }
 
 impl GovernedMcpServer {
@@ -217,7 +220,12 @@ impl GovernedMcpServer {
     pub fn new(cfg: &RuntimeConfig, always_approve: bool) -> Result<Self> {
         let mut cfg = cfg.clone();
         cfg.session_id = session_id(&cfg);
-        Self::new_in(&cfg, std::env::current_dir()?, always_approve)
+        let mut server = Self::new_in(&cfg, std::env::current_dir()?, always_approve)?;
+        server.per_process = cfg.session_id.starts_with("mcp-")
+            && cfg
+                .session_id
+                .ends_with(&format!("-{}", std::process::id()));
+        Ok(server)
     }
 
     /// [`new`](Self::new) for `cfg`'s own session, rooted at `workspace`.
@@ -246,11 +254,7 @@ impl GovernedMcpServer {
                     .with_unsandboxed(cfg.allow_unsandboxed),
             ),
         };
-        let agent_name = if cfg.agent_name == "default" {
-            "assistant".to_string()
-        } else {
-            cfg.agent_name.clone()
-        };
+        let agent_name = super::held::worker_agent_name(&cfg).to_string();
         let extras = crate::tools::build_builtin_tools()
             .into_iter()
             .filter(|tool| !super::is_replaced_tool(tool.name()))
@@ -321,6 +325,7 @@ impl GovernedMcpServer {
             handler: harness.runtime().confirmation_handler().cloned(),
             eliciting,
             tool_timeout,
+            per_process: false,
         }
     }
 
@@ -435,11 +440,19 @@ impl GovernedMcpServer {
             reason.to_string()
         };
         let flags = approvals_flags(&self.cfg);
+        // The client's repeated call takes the decision in this session, so a
+        // session made for this process cannot take it after a restart.
+        let lasts = if self.per_process {
+            " This session lasts as long as this mcp serve process; start the server with \
+             --session-id to keep held calls across restarts."
+        } else {
+            ""
+        };
         format!(
             "{reason}. {why}, so the call is held as number {number} in session '{session}'. \
              Approve it with `zavora-cli {flags} approvals approve {number}` (or refuse it with \
              `zavora-cli {flags} approvals deny {number}`), then call the tool again with the \
-             same arguments. Arguments you send never approve a call.",
+             same arguments. Arguments you send never approve a call.{lasts}",
             session = self.cfg.session_id,
         )
     }

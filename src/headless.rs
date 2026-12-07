@@ -179,6 +179,7 @@ async fn run_headless_to<W: Write>(
     } = run;
     let started = Instant::now();
     let mut tool_calls = 0usize;
+    restore_held_session(runner, cfg).await?;
 
     let answer = if format == OutputFormat::StreamJson
         && !buffered_output_required(cfg.guardrail_output_mode)
@@ -400,12 +401,34 @@ fn write_event<W: Write>(
     )
 }
 
+/// Before a run that holds calls: brings back the session an earlier process
+/// held calls in, when sessions are otherwise kept in memory.
+async fn restore_held_session(runner: &Runner, cfg: &RuntimeConfig) -> Result<()> {
+    #[cfg(feature = "governed-core")]
+    if crate::governed::held::holds(runner.run_config())
+        && crate::governed::held::restore_session(cfg, runner.session_service()).await?
+    {
+        eprintln!(
+            "note: continuing session '{}', which holds calls from an earlier run",
+            cfg.session_id
+        );
+    }
+    let _ = (runner, cfg);
+    Ok(())
+}
+
 /// The calls this run held for approval, as the output lists them: only a run
-/// marked to hold calls has any.
+/// marked to hold calls has any. A session that holds calls is kept so another
+/// process can resume it.
 async fn held_calls(runner: &Runner, cfg: &RuntimeConfig) -> Result<Vec<Value>> {
     #[cfg(feature = "governed-core")]
     if crate::governed::held::holds(runner.run_config()) {
         let pending = crate::governed::held::pending(cfg).await?;
+        crate::governed::held::keep_session(cfg, runner.session_service(), !pending.is_empty())
+            .await?;
+        if !pending.is_empty() && crate::governed::held::keeps_copies(cfg) {
+            eprintln!("{}", crate::governed::held::kept_note(cfg));
+        }
         return Ok(crate::governed::held::pending_json(&pending));
     }
     let _ = (runner, cfg);

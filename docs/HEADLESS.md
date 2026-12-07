@@ -111,7 +111,7 @@ and exit code. Exit codes are stable:
 | 0 | Success |
 | 2 | CLI syntax error (Clap) |
 | 10 | Provider/configuration failure |
-| 11 | Session/storage failure |
+| 11 | Session/storage failure, including `approvals resume` on a session with nothing to resume |
 | 12 | Tool, MCP, or retrieval failure |
 | 20 | The run held calls for approval (governed core; see [Held calls](#held-calls)) |
 | 42 | Invalid or missing input, including a prompt over the character limit |
@@ -183,7 +183,7 @@ and the command exits with code `20`. Nothing waits on a terminal.
 | `json` | `"success": false` and `"pending_approvals": [{"number", "id", "tool", "args", "fingerprint", "requested_at"}]` in the result document |
 | `stream-json` | The same `pending_approvals` list in the `result` event |
 
-Then, from any process with the same `HOME`, profile and session:
+Then, from any process with the same `HOME`, project, profile and session:
 
 ```bash
 zavora-cli approvals list
@@ -199,6 +199,19 @@ with `20` again if the model's next calls are held. Held calls and decisions are
 kept in `~/.zavora/approvals.db`, keyed by app, user and session. A decision binds
 to the call's fingerprint — the agent, the tool, its publisher and the exact
 arguments — so approving one command never approves another.
+
+The resumed run reads the held call from the session's stored history; the
+model is not asked for the call again:
+
+| Session backend | Where the held session is kept |
+|---|---|
+| `--session-backend sqlite` | The configured database (`--session-db-url`), as every session |
+| `memory` (the default) | A copy in `~/.zavora/held-sessions/<project>.db` (one file per project, named by the SHA-256 of the project root), written when the run stops with held calls and removed once none is left. The run says so on stderr |
+
+`resume`, and the next `ask` of the session, continue from the kept copy. A
+`resume` whose session holds nothing to resume — no stored history in this
+project, or no held call left in it — fails before any model call with exit
+code `11` and says which.
 
 `--always-approve` still answers every call (a retry outside the sandbox
 excepted, see [`SANDBOX.md`](SANDBOX.md)), and `--approve-tool PATTERN` answers

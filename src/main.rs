@@ -153,6 +153,9 @@ async fn run_approvals(
                 Ok(())
             }
             ApprovalCommands::Resume => {
+                // Resuming continues the session's history, where the held calls
+                // are; a session without it would start an empty conversation.
+                held::resumable(cfg, &build_session_service(cfg).await?).await?;
                 let (model, provider, model_name) = resolve_model(cfg)?;
                 let runtime_tools = resolve_runtime_tools(cfg).await;
                 approve_runtime_tools(&runtime_tools, headless_options.always_approve);

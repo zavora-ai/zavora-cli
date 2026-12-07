@@ -253,6 +253,11 @@ async fn complete_run(
     let (runner, cache_status) = get_or_build_server_runner(state, &cfg)
         .await
         .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    // A session that held calls before a restart comes back from its kept copy.
+    #[cfg(feature = "governed-core")]
+    crate::governed::held::restore_session(&cfg, &state.session_service)
+        .await
+        .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
 
     let answer = match prompt {
         Some(prompt) => {
@@ -644,6 +649,10 @@ mod held_calls {
         answer: &str,
     ) -> std::result::Result<(), ApiError> {
         let pending = held::pending(cfg).await.map_err(internal)?;
+        // With the memory backend the session outlives a restart only as a copy.
+        held::keep_session(cfg, &state.session_service, !pending.is_empty())
+            .await
+            .map_err(internal)?;
         if pending.is_empty() {
             return Ok(());
         }
@@ -770,27 +779,12 @@ mod held_calls {
         let started_at = Instant::now();
         let request: ResumeRequest = optional_body(&body)?;
         let cfg = scoped(&state, Some(session_id), request.user_id)?;
-        // Resuming never creates a session: an empty message would start one.
-        let exists = state
-            .session_service
-            .get(adk_session::GetRequest {
-                app_name: cfg.app_name.clone(),
-                user_id: cfg.user_id.clone(),
-                session_id: cfg.session_id.clone(),
-                num_recent_events: Some(1),
-                after: None,
-            })
+        // Resuming never creates a session: an empty message would start an
+        // empty conversation. The session's history, in memory, in the
+        // configured store or in its kept copy, must hold a call.
+        held::resumable(&cfg, &state.session_service)
             .await
-            .is_ok();
-        if !exists {
-            return Err(api_error(
-                StatusCode::NOT_FOUND,
-                format!(
-                    "no session '{}' for user '{}' on this server",
-                    cfg.session_id, cfg.user_id
-                ),
-            ));
-        }
+            .map_err(|error| api_error(StatusCode::NOT_FOUND, error.to_string()))?;
         complete_run(&state, cfg, None, started_at).await
     }
 

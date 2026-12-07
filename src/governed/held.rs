@@ -14,14 +14,23 @@
 //! to the call's fingerprint (agent, tool, publisher and exact arguments):
 //! approving `rm -rf build` never approves `rm -rf /`, and a decision recorded
 //! in one session never answers a call of another.
+//!
+//! Resuming continues the session's history, where the held call is. With
+//! `--session-backend sqlite` the history is in the configured database. With
+//! the default `memory` backend it would end with the process, so a session
+//! that holds calls is copied to `~/.zavora/held-sessions/<project>.db` when
+//! the run stops ([`keep_session`]) and brought back by the next run of it
+//! ([`restore_session`]); the copy is dropped once no call is held.
 
 use std::sync::{Arc, OnceLock};
 
 use adk_rust::{ApprovalScope, ApprovalStore, PendingApproval, RunConfig, ToolApproval};
+use adk_session::SessionService;
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::cli::SessionBackend;
 use crate::config::RuntimeConfig;
 
 /// The error text a held run ends with; mapped to exit code 20.
@@ -37,13 +46,18 @@ pub const HOLD_KEY: &str = "zavora.hold_calls";
 
 static STORE: OnceLock<Arc<dyn ApprovalStore>> = OnceLock::new();
 
-/// Where held calls are kept.
-fn database_url() -> String {
-    let dir = std::env::var_os("HOME")
+/// `~/.zavora`, where held calls and the sessions that hold them are kept.
+fn zavora_home() -> std::path::PathBuf {
+    std::env::var_os("HOME")
         .filter(|home| !home.is_empty())
         .map(std::path::PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
-        .join(".zavora");
+        .join(".zavora")
+}
+
+/// Where held calls are kept.
+fn database_url() -> String {
+    let dir = zavora_home();
     let _ = std::fs::create_dir_all(&dir);
     format!("sqlite://{}?mode=rwc", dir.join("approvals.db").display())
 }
@@ -281,4 +295,204 @@ pub async fn decide_call(
 /// The error a headless run ends with when it holds calls.
 pub fn held_error(count: usize) -> anyhow::Error {
     anyhow!("{HELD_MESSAGE}: {count} call(s); `zavora-cli approvals list` shows them")
+}
+
+// ---------------------------------------------------------------------------
+// The sessions that hold calls
+// ---------------------------------------------------------------------------
+
+/// The name the governed worker records its events under.
+pub fn worker_agent_name(cfg: &RuntimeConfig) -> &str {
+    if cfg.agent_name == "default" {
+        "assistant"
+    } else {
+        &cfg.agent_name
+    }
+}
+
+/// Whether sessions that hold calls need a copy to outlive the process: only
+/// with the `memory` backend; a SQLite backend keeps every session already.
+pub fn keeps_copies(cfg: &RuntimeConfig) -> bool {
+    cfg.session_backend == SessionBackend::Memory
+}
+
+/// The file the copies of this project's held sessions are kept in:
+/// `~/.zavora/held-sessions/<sha256 of the project root>.db`. One file per
+/// project, so a held session never continues in another project's workspace.
+pub fn held_sessions_path() -> std::path::PathBuf {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let root = crate::governance::trust::project_root(&cwd);
+    let mut hasher = Sha256::new();
+    hasher.update(root.as_os_str().as_encoded_bytes());
+    zavora_home()
+        .join("held-sessions")
+        .join(format!("{:x}.db", hasher.finalize()))
+}
+
+static HELD_SESSIONS: OnceLock<Arc<dyn SessionService>> = OnceLock::new();
+
+async fn held_sessions() -> Result<Arc<dyn SessionService>> {
+    if let Some(store) = HELD_SESSIONS.get() {
+        return Ok(store.clone());
+    }
+    let url = format!("sqlite://{}", held_sessions_path().display());
+    let store: Arc<dyn SessionService> =
+        Arc::new(crate::session::open_sqlite_session_service(&url).await?);
+    Ok(HELD_SESSIONS.get_or_init(|| store).clone())
+}
+
+fn identity(cfg: &RuntimeConfig) -> Result<adk_rust::AdkIdentity> {
+    Ok(adk_rust::AdkIdentity::new(
+        adk_rust::AppName::try_from(cfg.app_name.clone())?,
+        adk_rust::UserId::new(cfg.user_id.clone())?,
+        adk_rust::SessionId::new(cfg.session_id.clone())?,
+    ))
+}
+
+/// The events of `cfg`'s session in `sessions`, or `None` when it has none.
+async fn events_in(
+    cfg: &RuntimeConfig,
+    sessions: &dyn SessionService,
+) -> Option<Vec<adk_rust::Event>> {
+    let session = sessions
+        .get(adk_session::GetRequest {
+            app_name: cfg.app_name.clone(),
+            user_id: cfg.user_id.clone(),
+            session_id: cfg.session_id.clone(),
+            num_recent_events: None,
+            after: None,
+        })
+        .await
+        .ok()?;
+    let events = session.events().all();
+    (!events.is_empty()).then_some(events)
+}
+
+/// Replaces `cfg`'s session in `to` with the one in `from`.
+async fn copy_session(
+    cfg: &RuntimeConfig,
+    from: &dyn SessionService,
+    to: &dyn SessionService,
+) -> Result<()> {
+    let identity = identity(cfg)?;
+    let history = from.history(&identity).await?;
+    // Absent is fine: the copy replaces whatever was there.
+    let _ = to
+        .delete(adk_session::DeleteRequest {
+            app_name: cfg.app_name.clone(),
+            user_id: cfg.user_id.clone(),
+            session_id: cfg.session_id.clone(),
+        })
+        .await;
+    let mut request =
+        adk_session::ImportSessionRequest::new(identity, history.state, history.events);
+    if let Some(initial_state) = history.initial_state {
+        request.initial_state = initial_state;
+    }
+    to.import_session(request).await?;
+    Ok(())
+}
+
+/// Before a run of a surface that holds calls: with the `memory` backend,
+/// brings back the kept copy of `cfg`'s session when `sessions` has none of
+/// its history, so the run continues where the held calls are. Returns whether
+/// it did.
+///
+/// # Errors
+///
+/// Returns an error when the copy cannot be read or written.
+pub async fn restore_session(
+    cfg: &RuntimeConfig,
+    sessions: &Arc<dyn SessionService>,
+) -> Result<bool> {
+    if !keeps_copies(cfg) || events_in(cfg, sessions.as_ref()).await.is_some() {
+        return Ok(false);
+    }
+    let kept = held_sessions().await?;
+    if events_in(cfg, kept.as_ref()).await.is_none() {
+        return Ok(false);
+    }
+    copy_session(cfg, kept.as_ref(), sessions.as_ref()).await?;
+    Ok(true)
+}
+
+/// After a run of a surface that holds calls: with the `memory` backend, keeps
+/// a copy of `cfg`'s session while it holds calls, and drops the copy once it
+/// holds none, so the next run starts afresh as `memory` sessions do.
+///
+/// # Errors
+///
+/// Returns an error when the copy cannot be written or removed.
+pub async fn keep_session(
+    cfg: &RuntimeConfig,
+    sessions: &Arc<dyn SessionService>,
+    holding: bool,
+) -> Result<()> {
+    if !keeps_copies(cfg) {
+        return Ok(());
+    }
+    let kept = held_sessions().await?;
+    if holding {
+        copy_session(cfg, sessions.as_ref(), kept.as_ref()).await
+    } else {
+        let _ = kept
+            .delete(adk_session::DeleteRequest {
+                app_name: cfg.app_name.clone(),
+                user_id: cfg.user_id.clone(),
+                session_id: cfg.session_id.clone(),
+            })
+            .await;
+        Ok(())
+    }
+}
+
+/// The note a run prints when it keeps a copy of its session.
+pub fn kept_note(cfg: &RuntimeConfig) -> String {
+    format!(
+        "note: session '{}' holds calls, so it is kept in {} until they are decided and \
+         resumed (the memory session backend would lose it when this process ends)",
+        cfg.session_id,
+        held_sessions_path().display()
+    )
+}
+
+/// Checks that `cfg`'s session can be resumed: its history, in `sessions` or
+/// in the kept copy, has a call held for approval.
+///
+/// # Errors
+///
+/// Returns an error naming why not: no history in the backend the session was
+/// held in, or no held call left in it.
+pub async fn resumable(cfg: &RuntimeConfig, sessions: &Arc<dyn SessionService>) -> Result<()> {
+    let events = match events_in(cfg, sessions.as_ref()).await {
+        Some(events) => Some(events),
+        None if keeps_copies(cfg) => events_in(cfg, held_sessions().await?.as_ref()).await,
+        None => None,
+    };
+    let Some(events) = events else {
+        return Err(if keeps_copies(cfg) {
+            anyhow!(
+                "session '{}' has nothing to resume: no run in this project holds calls in it. A \
+                 session that holds calls is kept in {} only until they are resumed; `zavora-cli \
+                 approvals list` shows its held calls",
+                cfg.session_id,
+                held_sessions_path().display()
+            )
+        } else {
+            anyhow!(
+                "session '{}' has nothing to resume: it is not in {}. Resume with the \
+                 --session-backend and --session-db-url of the run that held the calls",
+                cfg.session_id,
+                cfg.session_db_url
+            )
+        });
+    };
+    if adk_rust::held_tool_calls(&events, worker_agent_name(cfg), "").is_empty() {
+        return Err(anyhow!(
+            "session '{}' has no held call left to resume; `zavora-cli approvals list` shows \
+             what is waiting for a decision",
+            cfg.session_id
+        ));
+    }
+    Ok(())
 }

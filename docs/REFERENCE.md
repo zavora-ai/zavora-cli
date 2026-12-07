@@ -32,7 +32,7 @@ The output and input options (`-o`, `-f`, `--stdin`, `--no-stdin`,
 | `sessions list\|show\|delete\|prune` | Session lifecycle (`delete` and `prune` need `--force`; `prune --dry-run` previews) |
 | `skills search\|list\|info\|validate\|install\|link\|update\|enable\|disable\|uninstall` | Skills; `search` and registry installs read a local registry (`ZAVORA_SKILLS_REGISTRY`, `./skills-registry`, `../skills-registry`, `~/.zavora/registries/skills`) |
 | `plugins` (alias `extensions`) `list\|info\|validate\|install\|link\|update\|enable\|disable\|uninstall\|doctor` | Cross-CLI plugins; see [`PLUGINS.md`](PLUGINS.md) |
-| `approvals list\|approve N\|deny N [--reason R]\|resume` | Governed core: the calls held for approval in this session (`--session-id` picks another) by a headless `ask`, `server serve` or `mcp serve`, their decisions (`N` is a number from `list`, a call's `id` or its fingerprint), and continuing the run; see [`HEADLESS.md`](HEADLESS.md#held-calls) |
+| `approvals list\|approve N\|deny N [--reason R]\|resume` | Governed core: the calls held for approval in this session (`--session-id` picks another) by a headless `ask`, `server serve` or `mcp serve`, their decisions (`N` is a number from `list`, a call's `id` or its fingerprint), and continuing the run from the session's stored history (`resume` exits with `11` when the session holds nothing to resume); see [`HEADLESS.md`](HEADLESS.md#held-calls) |
 | `trust show\|grant\|revoke\|list` | Folder trust: what a folder's project configuration would activate, and the recorded decisions; see [`FOLDER_TRUST.md`](FOLDER_TRUST.md) |
 | `instructions list\|show` | AGENTS.md, GEMINI.md, and CLAUDE.md context; see [`PROJECT_INSTRUCTIONS.md`](PROJECT_INSTRUCTIONS.md) |
 | `rag ingest [PATH]...\|status\|list\|search QUERY\|clear` | The project RAG index the agent's `rag_search` tool searches; `ingest` without a path re-ingests the paths ingested before; see [`RAG.md`](RAG.md) |
@@ -88,7 +88,7 @@ The output and input options (`-o`, `-f`, `--stdin`, `--no-stdin`,
 | `--profile NAME` | `ZAVORA_PROFILE` | — | `default` |
 | `--config-path PATH` | `ZAVORA_CONFIG` | — | `~/.zavora/config.toml`, with `.zavora/config.toml` merged over it in a trusted folder; a file named here is used whole |
 | `--app-name`, `--user-id`, `--session-id` | `ZAVORA_APP_NAME`, `ZAVORA_USER_ID`, `ZAVORA_SESSION_ID` | `app_name`, `user_id`, `session_id` | `zavora-cli`, `local-user`, `default-session` |
-| `--session-backend memory\|sqlite` | `ZAVORA_SESSION_BACKEND` | `session_backend` | `memory` |
+| `--session-backend memory\|sqlite` | `ZAVORA_SESSION_BACKEND` | `session_backend` | `memory`; with the governed core a `memory` session that holds calls is copied to `~/.zavora/held-sessions/` until they are resumed |
 | `--session-db-url URL` | `ZAVORA_SESSION_DB_URL` | `session_db_url` | `sqlite://.zavora/sessions.db` |
 | `--show-sensitive-config` | `ZAVORA_SHOW_SENSITIVE_CONFIG` | — | off |
 | `--rag-store project\|user\|DIR` | `ZAVORA_RAG_STORE` | `rag_store` | `project`: `.zavora/rag/` at the project root; see [`RAG.md`](RAG.md#where-the-index-lives) |
@@ -229,7 +229,7 @@ governed core.
 | 0 | Success |
 | 2 | Command-line syntax error |
 | 10 | Provider or configuration failure |
-| 11 | Session or storage failure |
+| 11 | Session or storage failure, including `approvals resume` on a session with nothing to resume |
 | 12 | Tool, MCP, or retrieval failure |
 | 20 | The run held calls for approval (governed core); `zavora-cli approvals` lists, decides and resumes them. `server serve` answers such a run with HTTP `409` instead |
 | 42 | Invalid or missing input, including a prompt over `--max-prompt-chars` |

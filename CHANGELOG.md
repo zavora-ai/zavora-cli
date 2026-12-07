@@ -67,6 +67,16 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
   (`elicitation/create`) when the client supports it, and otherwise held, with
   the `zavora-cli approvals approve` command in the tool error. `mcp serve`
   uses its own session unless `--session-id` names one.
+- A session that holds calls survives the process (governed core): with the
+  default `memory` session backend it is copied to
+  `~/.zavora/held-sessions/<project>.db` when a run stops with held calls and
+  removed once none is left, so `approvals resume`, the next `ask` of the
+  session and a restarted `server serve` continue the stored history instead
+  of an empty conversation. With `--session-backend sqlite` the configured
+  database keeps it. `approvals resume` and `POST /v1/sessions/{id}/resume`
+  refuse a session with nothing to resume (exit code 11, HTTP `404`) before any
+  model call. CI runs the governed core's process-level tests on Linux
+  (`governed-integration`).
 - Each run decides whether it holds calls (a mark on its run configuration)
   instead of a process-wide switch, so one process serves runs that hold beside
   runs that ask. `zavora-cli approvals approve` and `deny` also accept a call's

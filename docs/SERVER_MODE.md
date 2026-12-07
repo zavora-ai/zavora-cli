@@ -94,6 +94,14 @@ the same calls ([`HEADLESS.md`](HEADLESS.md#held-calls)). A decision binds to
 the call's fingerprint — the agent, the tool, its publisher and the exact
 arguments — and to the session it was held in.
 
+Resuming continues the session's history, so held calls survive a restart of
+the server:
+
+| Session backend | Across a restart |
+|---|---|
+| `--session-backend sqlite` | Every session is in the configured database |
+| `memory` (the default) | A session that holds calls is copied to `~/.zavora/held-sessions/<project>.db` when its request answers `409`, and comes back on the next request or resume; the copy is removed once no call is held. Other sessions end with the process, as before |
+
 ### Who may decide
 
 The server has one bearer token, so whoever presents it is the operator: an
@@ -161,10 +169,8 @@ An approval is refused while the kill switch is on; a denial is recorded.
 
 Continues session `{id}`; the optional body names the user (`{"user_id": "…"}`).
 Response: the `/v1/ask` response, or `409` when calls are held again. A session
-the server has never run answers `404`. With the default `memory` session
-backend a session ends with the server process while its held calls stay in
-`approvals.db`; start the server with `--session-backend sqlite` when held calls
-must survive a restart.
+with nothing to resume answers `404` without a model call: one the server has
+neither in its sessions nor in a kept copy, or one with no held call left.
 
 ### Status codes
 
@@ -174,7 +180,7 @@ must survive a restart.
 | `400` | Empty prompt, prompt over the limit, an input guardrail refusal, or an invalid body |
 | `401` | A token is configured and the request does not present it |
 | `403` | A decision on a server without `ZAVORA_SERVER_AUTH_TOKEN`; an output guardrail refusal |
-| `404` | No such held call in the named session; resuming a session the server never ran |
+| `404` | No such held call in the named session; resuming a session with nothing to resume |
 | `409` | The run held calls for approval |
 | `500` | The run or the approval store failed |
 | `503` | The kill switch is on (asks, resumes and approvals) |
