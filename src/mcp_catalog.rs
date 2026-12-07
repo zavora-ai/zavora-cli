@@ -27,7 +27,10 @@ const CATALOG: &[McpCatalogEntry] = &[
         category: CapabilityCategory::Productivity,
         command: "docx-mcp-server",
         args: &[],
-        install: "cargo install docx-mcp-server --version 2.2.0",
+        install: concat!(
+            "cargo install docx-mcp-server --version ",
+            crate::essentials::bundled_version!(docx)
+        ),
     },
     McpCatalogEntry {
         id: "mcp-slides",
@@ -36,7 +39,10 @@ const CATALOG: &[McpCatalogEntry] = &[
         category: CapabilityCategory::Productivity,
         command: "slides-mcp-server",
         args: &[],
-        install: "cargo install slides-mcp-server --version 0.1.0",
+        install: concat!(
+            "cargo install slides-mcp-server --version ",
+            crate::essentials::bundled_version!(slides)
+        ),
     },
     McpCatalogEntry {
         id: "worksheet-mcp",
@@ -45,7 +51,10 @@ const CATALOG: &[McpCatalogEntry] = &[
         category: CapabilityCategory::Productivity,
         command: "excel-mcp-server",
         args: &[],
-        install: "cargo install excel-mcp-server --version 0.2.2",
+        install: concat!(
+            "cargo install excel-mcp-server --version ",
+            crate::essentials::bundled_version!(excel)
+        ),
     },
     McpCatalogEntry {
         id: "mcp-pdf",
@@ -54,7 +63,10 @@ const CATALOG: &[McpCatalogEntry] = &[
         category: CapabilityCategory::Productivity,
         command: "mcp-pdf",
         args: &[],
-        install: "cargo install mcp-pdf --version 3.1.0",
+        install: concat!(
+            "cargo install mcp-pdf --version ",
+            crate::essentials::bundled_version!(pdf)
+        ),
     },
     McpCatalogEntry {
         id: "mcp-email",

@@ -87,7 +87,7 @@ A team member is a plain agent, because ADK-Rust's harness agent runs only at th
 | Who answers | The approval card (`Y`, `T`, `A`, `E`, `N`) in the Workspace and classic chat; standing rules (`A`, `/permissions allow`) apply. The approval reviewer does not cover members |
 | Relationships | Handing work to a member is allowed in every mode; a relationship that requires confirmation asks, and `--approve-tool MEMBER` or `--always-approve` answers it |
 | Secrets | Every member's tool results are redacted before its model sees them |
-| Headless `teams run` | Does not hold calls: a call that needs a person is refused with a message naming `--approve-tool` and `--always-approve`, unlike `ask` and background agents, which hold |
+| Headless `teams run` | Does not hold calls: a call that needs a person is refused with a message naming `--approve-tool` and `--always-approve`, unlike `ask` and background agents, which hold. ADK-Rust's harness refuses the rest of that turn's calls that need a person without asking again, with "the person denied the remaining calls of this turn" although no person was asked; the first refusal names the flags |
 
 ## ADK-Rust dependency
 

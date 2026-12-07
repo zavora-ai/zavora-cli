@@ -11,7 +11,7 @@
 //!
 //! | It answers | It never answers |
 //! |---|---|
-//! | The worker's own calls the mode table holds in `ask` or `auto` (configurable): edits, shell commands, Zavora tools with effects, MCP tools | An `always_ask` rule's hold, an edit of a protected path, a retry on the host, `exit_plan_mode`, a call `--approve-tool` or `--always-approve` answers, a delegate's call |
+//! | The worker's own calls the mode table holds in `ask` or `auto` (configurable): edits, shell commands, Zavora tools with effects, MCP tools | An `always_ask` rule's hold, an edit of a protected path, a retry on the host, `exit_plan_mode`, a command [`never_reviewed`] names (recursive deletes, `git reset --hard`, force pushes, `sudo`, publishing), a call `--approve-tool` or `--always-approve` answers, a delegate's call |
 //!
 //! | It sees | It never sees |
 //! |---|---|
@@ -140,6 +140,10 @@ pub enum NotReviewed {
     Mode,
     /// The kind of call is outside `scope.calls`.
     Kind,
+    /// A command of a kind the instruction says never to approve: a recursive
+    /// delete, `git clean`, `git reset --hard`, a force push, `sudo`, or
+    /// publishing a package or image.
+    Destructive,
 }
 
 impl ApprovalReviewer {
@@ -238,6 +242,15 @@ impl ApprovalReviewer {
             // reads and delegations are never held. The harness may add classes.
             _ => return Err(NotReviewed::NonWaivable),
         };
+        // What the instruction says never to approve is never asked, so no
+        // verdict of the model can approve it.
+        if call == ReviewCall::Commands
+            && args["command"]
+                .as_str()
+                .is_some_and(|command| never_reviewed(command).is_some())
+        {
+            return Err(NotReviewed::Destructive);
+        }
         if call == ReviewCall::Edits {
             let paths = super::sandbox::edit_paths(tool, args);
             if paths.is_empty()
@@ -342,6 +355,130 @@ impl ApprovalReviewer {
             telemetry.emit(event, payload);
         }
     }
+}
+
+/// Why `command` always goes to a person: the first command of its lists,
+/// pipelines and substitutions that the instruction says never to approve.
+/// Lexical, like every shell rule: a command that hides its program (`$CMD`,
+/// `eval`, a script) is left to the model, which escalates what it cannot read.
+///
+/// # Example
+///
+/// ```
+/// use zavora_cli::governed::reviewer::never_reviewed;
+/// assert!(never_reviewed("cd build && rm -rf .").is_some());
+/// assert!(never_reviewed("cargo test").is_none());
+/// ```
+pub fn never_reviewed(command: &str) -> Option<&'static str> {
+    const WRAPPERS: &[&str] = &[
+        "command", "env", "exec", "nice", "nohup", "time", "timeout", "xargs",
+        // `sh -c 'rm -rf x'`: the command string's first word is the program.
+        "sh", "bash", "zsh", "dash", "ksh",
+    ];
+    command
+        .split([';', '|', '&', '\n', '(', ')', '`', '{', '}'])
+        .find_map(|segment| {
+            // A recursive `rm` anywhere in the command, however it is spelled
+            // (`/bin/rm`, `\rm`, `'r'm`) or wrapped (`xargs -I X rm -rf X`).
+            let plain = |word: &str| -> String {
+                let word: String = word
+                    .chars()
+                    .filter(|c| !matches!(c, '"' | '\'' | '\\'))
+                    .collect();
+                word.rsplit('/').next().unwrap_or_default().to_string()
+            };
+            let all: Vec<String> = segment.split_whitespace().map(plain).collect();
+            if let Some(at) = all.iter().position(|word| word == "rm")
+                && all[at + 1..].iter().any(|word| {
+                    word == "--recursive"
+                        || (word.starts_with('-')
+                            && !word.starts_with("--")
+                            && word.contains(['r', 'R']))
+                })
+            {
+                return Some("deletes recursively");
+            }
+            if all.first().is_some_and(|word| word == "find")
+                && all
+                    .iter()
+                    .any(|word| word.starts_with("-exec") || word == "-ok")
+                && all.iter().any(|word| word == "rm" || word == "unlink")
+            {
+                return Some("deletes what it finds");
+            }
+            let mut words = segment
+                .split_whitespace()
+                .map(|word| word.trim_matches(|c| c == '"' || c == '\''))
+                .skip_while(|word| word.contains('=') && !word.starts_with('-'))
+                .peekable();
+            let mut program = words.next()?;
+            // A wrapper runs the next word that is not one of its options.
+            // A wrapper runs the next word that is not one of its options or a
+            // duration (`timeout 10 rm -rf x`).
+            while WRAPPERS.contains(&program.rsplit('/').next().unwrap_or(program)) {
+                program = words.find(|word| {
+                    !word.starts_with('-')
+                        && !word.contains('=')
+                        && !word.starts_with(|c: char| c.is_ascii_digit())
+                })?;
+            }
+            let program = program.rsplit('/').next().unwrap_or(program);
+            let rest: Vec<&str> = words.collect();
+            let has = |flag: &str| rest.contains(&flag);
+            // A subcommand: the first word that is not an option, past git's
+            // `-C DIR` and `-c NAME=VALUE`.
+            let mut sub = None;
+            let mut words_left = rest.iter();
+            while let Some(word) = words_left.next() {
+                if matches!(*word, "-C" | "-c") {
+                    words_left.next();
+                } else if !word.starts_with('-') {
+                    sub = Some(*word);
+                    break;
+                }
+            }
+            match program {
+                "sudo" | "doas" | "su" => Some("uses elevated privileges"),
+                "rm" if rest.iter().any(|word| {
+                    *word == "--recursive"
+                        || (word.starts_with('-')
+                            && !word.starts_with("--")
+                            && word.contains(['r', 'R']))
+                }) =>
+                {
+                    Some("deletes recursively")
+                }
+                "find"
+                    if has("-delete")
+                        || (rest
+                            .iter()
+                            .any(|word| word.starts_with("-exec") || *word == "-ok")
+                            && has("rm")) =>
+                {
+                    Some("deletes what it finds")
+                }
+                "git" => match sub {
+                    Some("clean") => Some("deletes untracked files"),
+                    Some("reset") if has("--hard") => Some("discards changes"),
+                    Some("push")
+                        if rest.iter().any(|word| {
+                            matches!(*word, "-f" | "--mirror" | "--delete" | "-d")
+                                || word.starts_with("--force")
+                                || word.starts_with('+')
+                        }) =>
+                    {
+                        Some("force-pushes or deletes remote history")
+                    }
+                    _ => None,
+                },
+                "npm" | "pnpm" | "yarn" | "cargo" | "gem" if sub == Some("publish") => {
+                    Some("publishes a package")
+                }
+                "docker" | "podman" if sub == Some("push") => Some("publishes an image"),
+                "twine" if sub == Some("upload") => Some("publishes a package"),
+                _ => None,
+            }
+        })
 }
 
 /// Whether `--approve-tool` names the call, as the prompter matches it.

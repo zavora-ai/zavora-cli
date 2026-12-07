@@ -95,6 +95,65 @@ pub fn store() -> Option<Arc<dyn ApprovalStore>> {
     STORE.get().cloned()
 }
 
+static READS: OnceLock<(Arc<adk_harness::SqliteReadRecords>, sqlx::SqlitePool)> = OnceLock::new();
+
+/// Opens the file tools' durable read records once per process, in
+/// `~/.zavora/read-records.db`: `edit_file` runs only on a file its session
+/// read, and a held edit is approved and resumed by another process, which
+/// must find the read the call was held after. A file changed since that read
+/// fails the edit, as it does in one process.
+///
+/// # Errors
+///
+/// Returns an error when the database cannot be opened or migrated.
+pub async fn init_read_records() -> Result<()> {
+    if READS.get().is_some() {
+        return Ok(());
+    }
+    let dir = zavora_home();
+    let _ = std::fs::create_dir_all(&dir);
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        dir.join("read-records.db").display()
+    );
+    let pool = sqlx::SqlitePool::connect(&url)
+        .await
+        .map_err(|error| anyhow!("failed to open the read records: {error}"))?;
+    let records = adk_harness::SqliteReadRecords::new(pool.clone());
+    records
+        .migrate()
+        .await
+        .map_err(|error| anyhow!("failed to prepare the read records: {error}"))?;
+    let _ = READS.set((Arc::new(records), pool));
+    Ok(())
+}
+
+/// The durable read records, when this process holds or resumes calls.
+pub fn read_records() -> Option<Arc<dyn adk_devtools::ReadLedger>> {
+    READS
+        .get()
+        .map(|(records, _)| records.clone() as Arc<dyn adk_devtools::ReadLedger>)
+}
+
+/// Drops the read records of `cfg`'s session, as its `memory` history ends.
+async fn forget_reads(cfg: &RuntimeConfig) {
+    let Some((_, pool)) = READS.get() else {
+        return;
+    };
+    if let Err(error) = sqlx::query(
+        "DELETE FROM adk_harness_read_records WHERE app_name = ? AND user_id = ? AND \
+         session_id = ?",
+    )
+    .bind(&cfg.app_name)
+    .bind(&cfg.user_id)
+    .bind(&cfg.session_id)
+    .execute(pool)
+    .await
+    {
+        tracing::warn!(%error, "read records of a finished session were not removed");
+    }
+}
+
 /// `config`, marked so its run holds calls that need approval.
 ///
 /// # Example
@@ -235,8 +294,8 @@ fn listed_line(
     line
 }
 
-/// The held calls as text, with the commands that continue the run.
-pub fn pending_text(pending: &[PendingApproval]) -> String {
+/// The held calls as text, with the commands that continue `cfg`'s run.
+pub fn pending_text(cfg: &RuntimeConfig, pending: &[PendingApproval]) -> String {
     let mut out = format!("Held for approval ({}):\n", pending.len());
     for (index, call) in pending.iter().enumerate() {
         out.push_str(&listed_line(
@@ -247,15 +306,12 @@ pub fn pending_text(pending: &[PendingApproval]) -> String {
             super::reviewer::peek_note(&call.fingerprint).as_deref(),
         ));
     }
-    out.push_str(
-        "Decide with `zavora-cli approvals approve N` or `zavora-cli approvals deny N`, then \
-         continue with `zavora-cli approvals resume`.",
-    );
+    out.push_str(&decide_hint(cfg));
     out
 }
 
 /// [`pending_text`] from the output's JSON list.
-pub fn pending_text_from_json(pending: &[Value]) -> String {
+pub fn pending_text_from_json(cfg: &RuntimeConfig, pending: &[Value]) -> String {
     let mut out = format!("Held for approval ({}):\n", pending.len());
     for call in pending {
         let kinds = call["redacted"]
@@ -277,11 +333,28 @@ pub fn pending_text_from_json(pending: &[Value]) -> String {
             call["reviewer"].as_str(),
         ));
     }
-    out.push_str(
-        "Decide with `zavora-cli approvals approve N` or `zavora-cli approvals deny N`, then \
-         continue with `zavora-cli approvals resume`.",
-    );
+    out.push_str(&decide_hint(cfg));
     out
+}
+
+/// `zavora-cli approvals` with the global flags that point it at `cfg`'s
+/// session: `--session-id` (and `--profile`, `--app-name`, `--user-id`) when
+/// the run named one.
+pub fn approvals_command(cfg: &RuntimeConfig) -> String {
+    let flags = crate::governed::mcp::session_flags(cfg, false);
+    if flags.is_empty() {
+        "zavora-cli approvals".to_string()
+    } else {
+        format!("zavora-cli {flags} approvals")
+    }
+}
+
+/// How to decide and continue `cfg`'s held calls.
+fn decide_hint(cfg: &RuntimeConfig) -> String {
+    let command = approvals_command(cfg);
+    format!(
+        "Decide with `{command} approve N` or `{command} deny N`, then continue with `{command} resume`."
+    )
 }
 
 /// The held call `which` names: its id or fingerprint, or, when `numbers`, its
@@ -336,10 +409,25 @@ pub async fn decide(
     reason: Option<&str>,
 ) -> Result<String> {
     let call = decide_listed(cfg, which, approve, reason, "list").await?;
+    let decided = if approve { "Approved" } else { "Denied" };
+    // `mcp serve` holds a call without a run to resume: its client calls the
+    // tool again, and the decision answers that call.
+    if call
+        .request
+        .function_call_id
+        .as_deref()
+        .is_some_and(|id| id.starts_with("mcp-call-"))
+    {
+        return Ok(format!(
+            "{decided} {}. The MCP client continues by calling the tool again with the same \
+             arguments.",
+            call.request.tool_name
+        ));
+    }
     Ok(format!(
-        "{} {}. Continue the run with `zavora-cli approvals resume`.",
-        if approve { "Approved" } else { "Denied" },
-        call.request.tool_name
+        "{decided} {}. Continue the run with `{} resume`.",
+        call.request.tool_name,
+        approvals_command(cfg)
     ))
 }
 
@@ -430,9 +518,12 @@ pub async fn decide_call(
     Ok(Some(call.clone()))
 }
 
-/// The error a headless run ends with when it holds calls.
-pub fn held_error(count: usize) -> anyhow::Error {
-    anyhow!("{HELD_MESSAGE}: {count} call(s); `zavora-cli approvals list` shows them")
+/// The error a headless run of `cfg` ends with when it holds calls.
+pub fn held_error(cfg: &RuntimeConfig, count: usize) -> anyhow::Error {
+    anyhow!(
+        "{HELD_MESSAGE}: {count} call(s); `{} list` shows them",
+        approvals_command(cfg)
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -506,6 +597,161 @@ async fn events_in(
     (!events.is_empty()).then_some(events)
 }
 
+/// Where the mode of a run that held calls in `cfg`'s session is kept.
+fn held_mode_path(cfg: &RuntimeConfig) -> std::path::PathBuf {
+    let mut hasher = Sha256::new();
+    for part in [&cfg.app_name, &cfg.user_id, &cfg.session_id] {
+        hasher.update(part.as_bytes());
+        hasher.update([0]);
+    }
+    zavora_home()
+        .join("held-modes")
+        .join(format!("{:x}", hasher.finalize()))
+}
+
+/// After a headless run of `cfg`: keeps the mode the run held calls in, so
+/// `approvals resume` continues in it (a `--mode plan` run's held
+/// `exit_plan_mode` is decided in PLAN), and drops it once nothing is held.
+/// A mode recorded for the session (`/mode`, a plan approval) still wins.
+pub fn keep_mode(cfg: &RuntimeConfig, holding: bool) {
+    let path = held_mode_path(cfg);
+    if holding {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Err(error) = std::fs::write(&path, cfg.default_mode().as_str()) {
+            tracing::warn!(%error, "the held run's mode was not kept");
+        }
+    } else {
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// The mode a run that holds calls in `cfg`'s session ran in, when kept.
+pub fn held_mode(cfg: &RuntimeConfig) -> Option<crate::governance::WorkMode> {
+    let text = std::fs::read_to_string(held_mode_path(cfg)).ok()?;
+    crate::governance::WorkMode::parse(text.trim())
+}
+
+/// What a resumed run says when an approved plan ended it: the plan's mode
+/// applies from the session's next prompt, so the model was not called.
+pub async fn plan_approval_note(
+    cfg: &RuntimeConfig,
+    sessions: &dyn SessionService,
+    resumed: &[String],
+) -> Option<String> {
+    let events = events_in(cfg, sessions).await?;
+    let mode = events
+        .iter()
+        .filter_map(|event| event.llm_response.content.as_ref())
+        .flat_map(|content| content.parts.iter())
+        .find_map(|part| match part {
+            adk_rust::Part::FunctionResponse {
+                function_response,
+                id: Some(id),
+                ..
+            } if function_response.name == "exit_plan_mode"
+                && resumed.contains(id)
+                && function_response.response["status"] == "approved" =>
+            {
+                Some(
+                    function_response.response["mode"]
+                        .as_str()
+                        .and_then(crate::governance::WorkMode::parse)
+                        .unwrap_or(crate::governance::WorkMode::Ask)
+                        .label(),
+                )
+            }
+            _ => None,
+        })?;
+    let flags = crate::governed::mcp::session_flags(cfg, false);
+    let command = if flags.is_empty() {
+        "zavora-cli ask".to_string()
+    } else {
+        format!("zavora-cli {flags} ask")
+    };
+    Some(format!(
+        "The plan is approved. The session is now in {mode} mode, from its next prompt; continue \
+         the work with `{command} \"...\"`."
+    ))
+}
+
+/// The ids of the calls `cfg`'s session holds in `sessions`.
+pub async fn held_call_ids(cfg: &RuntimeConfig, sessions: &dyn SessionService) -> Vec<String> {
+    events_in(cfg, sessions)
+        .await
+        .map(|events| {
+            adk_rust::held_tool_calls(&events, worker_agent_name(cfg), "")
+                .into_iter()
+                .filter_map(|call| call.id)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Of the calls `held` that a decision let run, the ones that did not
+/// complete when resumed, each as `tool: why`. A denied call's refusal is its
+/// decision, not a failure.
+pub async fn unfinished_approved_calls(
+    cfg: &RuntimeConfig,
+    sessions: &dyn SessionService,
+    held: &[String],
+) -> Vec<String> {
+    use adk_rust::{ToolConfirmationDecision, ToolResultStatus};
+    if held.is_empty() {
+        return Vec::new();
+    }
+    let Some(events) = events_in(cfg, sessions).await else {
+        return Vec::new();
+    };
+    let mut unfinished = Vec::new();
+    for event in &events {
+        let Some(content) = &event.llm_response.content else {
+            continue;
+        };
+        for part in &content.parts {
+            let adk_rust::Part::FunctionResponse {
+                function_response,
+                id: Some(id),
+                ..
+            } = part
+            else {
+                continue;
+            };
+            if !held.contains(id) {
+                continue;
+            }
+            let failed = match part.tool_result_status() {
+                Some(ToolResultStatus::Held | ToolResultStatus::Succeeded) | None => false,
+                Some(ToolResultStatus::Refused) => {
+                    event.actions.tool_confirmation_decision
+                        == Some(ToolConfirmationDecision::Approve)
+                }
+                Some(_) => true,
+            };
+            if failed {
+                let why = function_response
+                    .response
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| function_response.response.to_string(), str::to_string);
+                unfinished.push(format!("{}: {why}", function_response.name));
+            }
+        }
+    }
+    unfinished
+}
+
+/// The error a resume ends with when an approved call did not complete.
+pub fn unfinished_error(unfinished: &[String]) -> anyhow::Error {
+    anyhow!(
+        "{} approved tool call(s) did not complete when resumed, so nothing was done for \
+         them: {}. Check the workspace and ask again",
+        unfinished.len(),
+        unfinished.join("; ")
+    )
+}
+
 /// Replaces `cfg`'s session in `to` with the one in `from`.
 async fn copy_session(
     cfg: &RuntimeConfig,
@@ -573,6 +819,8 @@ pub async fn keep_session(
     if holding {
         copy_session(cfg, sessions.as_ref(), kept.as_ref()).await
     } else {
+        // The next run starts a new conversation, which has read nothing.
+        forget_reads(cfg).await;
         let _ = kept
             .delete(adk_session::DeleteRequest {
                 app_name: cfg.app_name.clone(),

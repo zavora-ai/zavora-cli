@@ -96,6 +96,33 @@ pub fn api_error(status: StatusCode, message: impl Into<String>) -> ApiError {
     (status, Json(json!({ "error": message.into() })))
 }
 
+/// A JSON request body whose rejection answers like every other error, a
+/// `400` with `{"error": ...}`, instead of axum's plain-text body.
+pub struct ApiJson<T>(pub T);
+
+impl<T, S> axum::extract::FromRequest<S> for ApiJson<T>
+where
+    T: serde::de::DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(
+        request: axum::extract::Request,
+        state: &S,
+    ) -> std::result::Result<Self, Self::Rejection> {
+        Json::<T>::from_request(request, state)
+            .await
+            .map(|Json(value)| Self(value))
+            .map_err(|rejection| {
+                api_error(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid request body: {}", rejection.body_text()),
+                )
+            })
+    }
+}
+
 pub fn server_runner_cache_key(cfg: &RuntimeConfig) -> String {
     format!("{}::{}", cfg.user_id, cfg.session_id)
 }
@@ -206,7 +233,7 @@ pub async fn handle_server_health(
 pub async fn handle_server_ask(
     State(state): State<Arc<ServerState>>,
     headers: axum::http::HeaderMap,
-    Json(request): Json<ServerAskRequest>,
+    ApiJson(request): ApiJson<ServerAskRequest>,
 ) -> ApiResult<ServerAskResponse> {
     check_server_auth(&state, &headers)?;
     refuse_if_frozen(&state.governance)?;
@@ -239,6 +266,7 @@ pub async fn handle_server_ask(
     )
     .map_err(|err| api_error(StatusCode::BAD_REQUEST, err.to_string()))?;
 
+    held_calls::refuse_while_held(&state, &cfg).await?;
     complete_run(&state, cfg, Some(&guarded_prompt), started_at).await
 }
 
@@ -447,7 +475,7 @@ pub struct InterruptResponse {
 pub async fn handle_interrupt(
     State(state): State<Arc<ServerState>>,
     headers: axum::http::HeaderMap,
-    Json(request): Json<InterruptRequest>,
+    ApiJson(request): ApiJson<InterruptRequest>,
 ) -> ApiResult<InterruptResponse> {
     check_server_auth(&state, &headers)?;
 
@@ -486,7 +514,7 @@ pub async fn handle_interrupt(
 pub async fn handle_a2a_ping(
     State(state): State<Arc<ServerState>>,
     headers: axum::http::HeaderMap,
-    Json(request): Json<A2aPingRequest>,
+    ApiJson(request): ApiJson<A2aPingRequest>,
 ) -> ApiResult<A2aPingResponse> {
     check_server_auth(&state, &headers)?;
     state.telemetry.emit(
@@ -652,6 +680,29 @@ mod held_calls {
         if pending.is_empty() {
             return Ok(());
         }
+        Err(conflict(state, cfg, answer, &pending))
+    }
+
+    /// Before a new prompt: a session with calls waiting for a decision answers
+    /// `409` without a model call, so nothing is billed or stored after the
+    /// held turn.
+    pub(super) async fn refuse_while_held(
+        state: &ServerState,
+        cfg: &RuntimeConfig,
+    ) -> std::result::Result<(), ApiError> {
+        let pending = held::pending(cfg).await.map_err(internal)?;
+        if pending.is_empty() {
+            return Ok(());
+        }
+        Err(conflict(state, cfg, "", &pending))
+    }
+
+    fn conflict(
+        state: &ServerState,
+        cfg: &RuntimeConfig,
+        answer: &str,
+        pending: &[adk_rust::PendingApproval],
+    ) -> ApiError {
         state.telemetry.emit(
             "server.ask.held",
             json!({
@@ -660,13 +711,23 @@ mod held_calls {
                 "held_calls": pending.len(),
             }),
         );
-        Err((
+        // Without a token the decision endpoints answer 403, so the hint names
+        // the command the server's user decides with.
+        let decide = if state.auth_token.is_some() {
+            "decide each with POST /v1/approvals/{id}/approve or /deny".to_string()
+        } else {
+            format!(
+                "decide each as the server's user with `zavora-cli --session-id {} approvals \
+                 approve N` (or `deny N`)",
+                cfg.session_id
+            )
+        };
+        (
             StatusCode::CONFLICT,
             Json(json!({
                 "status": "approval_required",
                 "error": format!(
-                    "{} call(s) held for approval; decide each with POST \
-                     /v1/approvals/{{id}}/approve or /deny, then POST /v1/sessions/{}/resume",
+                    "{} call(s) held for approval; {decide}, then POST /v1/sessions/{}/resume",
                     pending.len(),
                     cfg.session_id
                 ),
@@ -675,9 +736,9 @@ mod held_calls {
                 "model": state.model_name.clone(),
                 "session_id": cfg.session_id.clone(),
                 "user_id": cfg.user_id.clone(),
-                "pending_approvals": held::pending_json(&pending),
+                "pending_approvals": held::pending_json(pending),
             })),
-        ))
+        )
     }
 
     /// `GET /v1/approvals`: the calls a session holds.
@@ -781,7 +842,18 @@ mod held_calls {
         held::resumable(&cfg, &state.session_service)
             .await
             .map_err(|error| api_error(StatusCode::NOT_FOUND, error.to_string()))?;
-        complete_run(&state, cfg, None, started_at).await
+        let resumed = held::held_call_ids(&cfg, state.session_service.as_ref()).await;
+        let response = complete_run(&state, cfg.clone(), None, started_at).await?;
+        // An approved call that did not complete is not a successful resume.
+        let unfinished =
+            held::unfinished_approved_calls(&cfg, state.session_service.as_ref(), &resumed).await;
+        if !unfinished.is_empty() {
+            return Err(api_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                held::unfinished_error(&unfinished).to_string(),
+            ));
+        }
+        Ok(response)
     }
 
     #[cfg(test)]
@@ -842,9 +914,32 @@ pub async fn run_server(
     port: u16,
     telemetry: &TelemetrySink,
 ) -> Result<()> {
-    let addr = format!("{host}:{port}")
-        .parse::<SocketAddr>()
-        .with_context(|| format!("invalid server bind address '{}:{}'", host, port))?;
+    // `localhost` is the one name accepted: the bind address is checked for
+    // loopback before anything starts.
+    let ip = if host.eq_ignore_ascii_case("localhost") {
+        "127.0.0.1"
+    } else {
+        host.as_str()
+    };
+    let addr = format!("{ip}:{port}").parse::<SocketAddr>().map_err(|_| {
+        crate::error::input_error(format!(
+            "invalid server bind address '{host}:{port}': --host takes an IP address, such as \
+             127.0.0.1 (or localhost) or 0.0.0.0"
+        ))
+    })?;
+    let auth_token = std::env::var("ZAVORA_SERVER_AUTH_TOKEN")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    // Requirement 11.2: a non-loopback bind with no token is an unauthenticated
+    // remote tool-execution endpoint. Refuse rather than warn, because the
+    // failure mode is silent and the blast radius is the whole workspace.
+    if !addr.ip().is_loopback() && auth_token.is_none() {
+        return Err(crate::error::input_error(format!(
+            "refusing to bind {addr}: tool execution would be unauthenticated.\n\
+             Set ZAVORA_SERVER_AUTH_TOKEN to require a bearer token, or bind 127.0.0.1."
+        )));
+    }
     let retrieval = build_retrieval_service(&cfg)?;
     let runtime_tools = resolve_runtime_tools(&cfg).await;
     let run_config = governed_run_config(&cfg, &runtime_tools);
@@ -889,10 +984,7 @@ pub async fn run_server(
         provider_label: provider_label.clone(),
         model_name: model_name.clone(),
         runner_cache: Arc::new(tokio::sync::RwLock::new(runner_cache)),
-        auth_token: std::env::var("ZAVORA_SERVER_AUTH_TOKEN")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty()),
+        auth_token,
         runner_cache_max: cfg.server_runner_cache_max.max(1),
         governance: crate::governance::process_control().clone(),
     });
@@ -909,24 +1001,13 @@ pub async fn run_server(
         }),
     );
 
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .context("failed to bind server listener")?;
     let held_endpoints = ", approvals: /v1/approvals, resume: /v1/sessions/{id}/resume";
     println!(
         "Server mode listening on http://{addr} (health: /healthz, ask: /v1/ask, interrupt: /v1/interrupt, a2a: /v1/a2a/ping{held_endpoints})"
     );
-
-    // Requirement 11.2: a non-loopback bind with no token is an unauthenticated
-    // remote tool-execution endpoint. Refuse rather than warn, because the
-    // failure mode is silent and the blast radius is the whole workspace.
-    if !addr.ip().is_loopback() && state.auth_token.is_none() {
-        anyhow::bail!(
-            "refusing to bind {addr}: tool execution would be unauthenticated.\n\
-             Set ZAVORA_SERVER_AUTH_TOKEN to require a bearer token, or bind 127.0.0.1."
-        );
-    }
-
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .context("failed to bind server listener")?;
     axum::serve(listener, build_server_router(state))
         .with_graceful_shutdown(shutdown_signal())
         .await

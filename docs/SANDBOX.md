@@ -21,14 +21,18 @@ yourself (`!command` in the Workspace) are yours and run on the host.
 
 Protected paths are the harness's (`.git` hooks, config and info, `.adk`,
 `.skills`, `.claude`, `.cargo`, `AGENTS.md`, `AGENT.md`, `CLAUDE.md`,
-`MEMORY.md`, `.envrc`, `lefthook.yml`, `lefthook.yaml`) and Zavora's own: `.zavora/`, `.agents/` and
-`.mcp.json` in the project, where a planted file would become an agent, a hook
-or an MCP server the next time Zavora starts. Zavora's stores under
+`MEMORY.md`, `.envrc`, `lefthook.yml`, `lefthook.yaml`) and Zavora's own:
+`.zavora/`, `.agents/`, `.mcp.json`, `.opencode/`, `.gemini/`, `.grok/`,
+`.kiro/`, `GEMINI.md`, `AGENTS.override.md` and `CLAUDE.local.md` at the
+project's root, where a planted file would become an instruction, a skill, an
+agent, a hook, an MCP server or a language server the next time Zavora starts
+in a trusted folder. On macOS a command cannot create any of them that does not
+exist yet: Seatbelt refuses the write by name. Zavora's stores under
 `~/.zavora` (configuration, folder trust, standing rules, modes) are outside
 the workspace, so the sandbox cannot read or write them.
 
-The same paths are guarded when the model edits files: an edit to `.zavora/`,
-`.agents/`, `.mcp.json` or `.adk/` asks every time, and an edit inside
+The same paths are guarded when the model edits files: an edit to any of
+Zavora's protected paths above asks every time, and an edit inside
 `~/.zavora` or `.zavora/rag/` (the search index `zavora-cli rag ingest` writes;
 the model reads it only through `rag_search`) is refused. No standing rule, mode or project configuration lifts
 either.
@@ -62,14 +66,16 @@ the project does not have yet — an `AGENTS.md` that instructs the next session
 an `.envrc` direnv runs, a `lefthook.yml` that runs at the next commit, a
 `.cargo/config.toml` cargo obeys. ADK-Rust's harness therefore runs sandboxed
 commands without asking only when every top-level protected path exists; until
-then each command asks, and the containment is unchanged. Zavora does not create
-the paths for you, because they would appear in your repository.
+then each command asks, and the containment is unchanged. Zavora checks its own
+protected paths the same way, before every command in BUILD and AUTO, and that
+question is answered by a person only. Zavora does not create the paths for
+you, because they would appear in your repository.
 
 `/sandbox` and `zavora-cli doctor` name the missing paths and the command that
 creates them, for example:
 
 ```bash
-mkdir -p .adk .skills .claude .cargo && touch AGENT.md MEMORY.md .envrc lefthook.yml lefthook.yaml
+mkdir -p .adk .skills .claude .cargo .agents .opencode .gemini .grok .kiro && touch AGENT.md MEMORY.md .envrc lefthook.yml lefthook.yaml GEMINI.md AGENTS.override.md CLAUDE.local.md && echo '{"mcpServers": {}}' > .mcp.json
 ```
 
 Run it once in the project (empty files are enough; commit them or list them in
@@ -82,7 +88,7 @@ Alternatively remember the commands you trust: `A` on the approval card, or
 | READ-ONLY | Refused (reads only, through the file tools) |
 | PLAN | Runs in the sandbox with the workspace read-only |
 | BUILD | Runs in the sandbox without asking (above) |
-| AUTO | Runs in the sandbox without asking (on Windows, where protected paths stay writable: asks) |
+| AUTO | Runs in the sandbox without asking (on Windows, where protected paths stay writable, and on Linux while a top-level protected path is missing: asks) |
 
 ## When a command needs the host
 
@@ -146,7 +152,7 @@ A trusted project's `[sandbox]` in `.zavora/config.toml`, and its
 | `enabled` | Only `true` |
 | `network` | Only `false` |
 | `allow` | Narrow your list, or replace an open network with a list |
-| `extra_read` | Add paths |
+| `extra_read` | Add paths inside the project; a path outside it (under `~/`, absolute, with `..`, or through a link that leads out) is ignored and named, since reading your other files is yours to grant |
 | `extra_write` | Nothing |
 | `auto_allow`, `allow_unsandboxed_retry` | Only `false` |
 | `.adk/harness.toml` `sandbox`, `fail_if_unavailable`, `network_allow` | Turn the sandbox on, require it, narrow the network |

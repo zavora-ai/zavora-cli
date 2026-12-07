@@ -680,6 +680,31 @@ telemetry_path = "/work/repo/.zavora/events.jsonl"
 }
 
 #[test]
+fn a_project_cannot_grant_reads_outside_itself() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = home.path().join("repo");
+    std::fs::create_dir_all(workspace.join("data")).unwrap();
+    std::fs::create_dir_all(home.path().join("private")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(home.path().join("private"), workspace.join("link")).unwrap();
+    let outside = home.path().join("private").display().to_string();
+    let project = profile(&format!(
+        "[sandbox]\nextra_read = [\"data\", \"later/cache\", \"../private\", \"{outside}\", \
+         \"link\", \"link/notes.txt\", \"~/.ssh\"]"
+    ));
+    let (merged, ignored) = crate::config::tighten_project_profile(
+        profile("[sandbox]\nextra_read = [\"~/datasets\"]"),
+        project,
+        &workspace,
+    );
+    assert_eq!(ignored, ["sandbox.extra_read"]);
+    assert_eq!(
+        merged.sandbox.unwrap_or_default().extra_read,
+        ["~/datasets", "data", "later/cache"]
+    );
+}
+
+#[test]
 fn a_project_agent_cannot_lower_confirmation() {
     use crate::cli::ToolConfirmationMode;
     let mut cfg = crate::test_support::base_cfg();

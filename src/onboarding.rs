@@ -381,10 +381,10 @@ pub fn format_summary(result: &OnboardingResult) -> String {
 pub fn run_onboarding_wizard(existing: Option<&ProfileConfig>) -> Result<OnboardingResult> {
     // The API key is read keystroke by keystroke, which needs a terminal.
     if !io::stdin().is_terminal() {
-        bail!(
+        return Err(crate::error::input_error(
             "`zavora-cli setup` needs an interactive terminal. Run it in a terminal, or set a \
-             provider key such as ANTHROPIC_API_KEY in the environment instead."
-        );
+             provider key such as ANTHROPIC_API_KEY in the environment instead.",
+        ));
     }
     println!();
     println!("Welcome to zavora! Let's set up your AI provider.");

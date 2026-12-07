@@ -494,9 +494,9 @@ impl SecretGuard {
         ToolGuardrailResult::deny(
             format!(
                 "the new content contains a redaction placeholder ({PLACEHOLDER_PREFIX}…]) copied \
-                 from a redacted tool result; the file holds the real value, which you were not \
-                 shown. Change the text around it with {} instead of rewriting it, or ask the \
-                 user for the value",
+                 from a redacted tool result: it stands for a value you were not shown, and \
+                 writing it would store the placeholder instead of that value. Change the text \
+                 around the value with {} instead of rewriting it, or ask the user for the value",
                 if tool == "write_file" {
                     "edit_file"
                 } else {

@@ -158,7 +158,7 @@ project profile and your own profile both set something, this decides:
 | `mcp_servers[].auth_bearer_env`, `mcp_servers[].oauth` | Ignored; the server is kept without your credentials |
 | An MCP server with the name of one of yours | Ignored; your definition stays |
 | `tool_confirmation_mode` | Applies only when stricter than yours (`never` < `mcp-only` < `always`) |
-| `sandbox` | Only restricts: it may turn the sandbox on, deny the network, narrow your host list, add read-only paths, turn off unasked commands and retries on the host; `extra_write` and anything wider are ignored ([`SANDBOX.md`](SANDBOX.md#what-a-project-may-change)) |
+| `sandbox` | Only restricts: it may turn the sandbox on, deny the network, narrow your host list, add read-only paths inside the project, turn off unasked commands and retries on the host; `extra_write`, `extra_read` outside the project and anything wider are ignored ([`SANDBOX.md`](SANDBOX.md#what-a-project-may-change)) |
 | `mode` | Applies only when stricter than yours (`auto` < `ask` < `plan` < `read_only`); a stricter `tool_confirmation_mode` also floors your `mode` |
 | `guardrail_input_mode`, `guardrail_output_mode` | Apply only when stricter than yours (`disabled` < `observe` < `redact` < `block`) |
 | `session_db_url`, `telemetry_path`, `retrieval_doc_path` | Apply only when the path stays inside the project |

@@ -28,6 +28,8 @@ pub struct HeadlessOptions {
     pub read_stdin: bool,
     pub no_stdin: bool,
     pub always_approve: bool,
+    /// `--mode` (or `ZAVORA_MODE`) was given for this run.
+    pub explicit_mode: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -179,7 +181,39 @@ async fn run_headless_to<W: Write>(
     } = run;
     let started = Instant::now();
     let mut tool_calls = 0usize;
+    // A new prompt waits until the session's held calls are decided: the
+    // model is not called, so nothing is billed or stored after the held turn.
+    if !prompt.is_empty() && crate::governed::held::holds(runner.run_config()) {
+        let waiting = crate::governed::held::pending(cfg).await?;
+        if !waiting.is_empty() {
+            let pending = crate::governed::held::pending_json(&waiting);
+            eprintln!(
+                "note: session '{}' has calls waiting for a decision, so this prompt was not \
+                 sent; decide them, resume the session, then ask again",
+                cfg.session_id
+            );
+            let elapsed = started.elapsed().as_millis();
+            match format {
+                OutputFormat::Text => writeln!(
+                    writer,
+                    "{}",
+                    crate::governed::held::pending_text_from_json(cfg, &pending)
+                )?,
+                OutputFormat::Json => {
+                    write_result_document(writer, metadata, "", elapsed, 0, &pending)?
+                }
+                OutputFormat::StreamJson => {
+                    write_event(writer, 0, "init", metadata, json!({"buffered": true}))?;
+                    write_result_event(writer, 1, metadata, "", elapsed, 0, &pending)?;
+                }
+            }
+            finish_held(writer, cfg, &pending)?;
+        }
+    }
     restore_held_session(runner, cfg).await?;
+    // The calls this run resumes: an approved one must complete.
+    let resumed =
+        crate::governed::held::held_call_ids(cfg, runner.session_service().as_ref()).await;
 
     let answer = if format == OutputFormat::StreamJson
         && !buffered_output_required(cfg.guardrail_output_mode)
@@ -229,7 +263,9 @@ async fn run_headless_to<W: Write>(
         let pending = held_calls(runner, cfg).await?;
         if pending.is_empty() {
             fail_on_error_only_response(&answer, &runtime_errors)?;
+            fail_on_unfinished(runner, cfg, &resumed).await?;
         }
+        let answer = plan_approval_answer(runner, cfg, &resumed, answer).await;
         let answer = apply_guardrail(cfg, telemetry, "output", cfg.guardrail_output_mode, &answer)?;
         write_result_event(
             writer,
@@ -240,14 +276,24 @@ async fn run_headless_to<W: Write>(
             tool_calls,
             &pending,
         )?;
-        finish_held(writer, &pending)?;
+        finish_held(writer, cfg, &pending)?;
         answer
     } else {
         let (answer, captured_tool_calls) =
             run_buffered(runner, cfg, prompt, retrieval, telemetry).await?;
+        let answer = plan_approval_answer(runner, cfg, &resumed, answer).await;
         tool_calls = captured_tool_calls;
         let pending = held_calls(runner, cfg).await?;
         let answer = apply_guardrail(cfg, telemetry, "output", cfg.guardrail_output_mode, &answer)?;
+        if pending.is_empty()
+            && let Err(error) = fail_on_unfinished(runner, cfg, &resumed).await
+        {
+            if format == OutputFormat::Text {
+                writeln!(writer, "{answer}")?;
+                writer.flush()?;
+            }
+            return Err(error);
+        }
         match format {
             OutputFormat::Text => {
                 writeln!(writer, "{answer}")?;
@@ -255,7 +301,7 @@ async fn run_headless_to<W: Write>(
                     writeln!(
                         writer,
                         "{}",
-                        crate::governed::held::pending_text_from_json(&pending)
+                        crate::governed::held::pending_text_from_json(cfg, &pending)
                     )?;
                 }
             }
@@ -289,7 +335,7 @@ async fn run_headless_to<W: Write>(
                 )?;
             }
         }
-        finish_held(writer, &pending)?;
+        finish_held(writer, cfg, &pending)?;
         answer
     };
 
@@ -423,6 +469,7 @@ async fn held_calls(runner: &Runner, cfg: &RuntimeConfig) -> Result<Vec<Value>> 
         let pending = crate::governed::held::pending(cfg).await?;
         crate::governed::held::keep_session(cfg, runner.session_service(), !pending.is_empty())
             .await?;
+        crate::governed::held::keep_mode(cfg, !pending.is_empty());
         if !pending.is_empty() && crate::governed::held::keeps_copies(cfg) {
             eprintln!("{}", crate::governed::held::kept_note(cfg));
         }
@@ -432,13 +479,54 @@ async fn held_calls(runner: &Runner, cfg: &RuntimeConfig) -> Result<Vec<Value>> 
     Ok(Vec::new())
 }
 
+/// The answer of a resumed run an approved plan ended: the model is not
+/// called again until the session's next prompt, so the run says so instead of
+/// reporting no response.
+async fn plan_approval_answer(
+    runner: &Runner,
+    cfg: &RuntimeConfig,
+    resumed: &[String],
+    answer: String,
+) -> String {
+    if answer != NO_TEXTUAL_RESPONSE || resumed.is_empty() {
+        return answer;
+    }
+    crate::governed::held::plan_approval_note(cfg, runner.session_service().as_ref(), resumed)
+        .await
+        .unwrap_or(answer)
+}
+
+/// Fails a run in which a call it resumed was approved and did not complete:
+/// the approved action did not happen, so the run did not succeed. A run that
+/// holds calls again reports those instead (exit code 20).
+async fn fail_on_unfinished(
+    runner: &Runner,
+    cfg: &RuntimeConfig,
+    resumed: &[String],
+) -> Result<()> {
+    let unfinished = crate::governed::held::unfinished_approved_calls(
+        cfg,
+        runner.session_service().as_ref(),
+        resumed,
+    )
+    .await;
+    if unfinished.is_empty() {
+        return Ok(());
+    }
+    Err(crate::governed::held::unfinished_error(&unfinished))
+}
+
 /// Ends a run that held calls with the error that exits with code 20.
-fn finish_held<W: Write>(writer: &mut W, pending: &[Value]) -> Result<()> {
+fn finish_held<W: Write>(writer: &mut W, cfg: &RuntimeConfig, pending: &[Value]) -> Result<()> {
     if pending.is_empty() {
         return Ok(());
     }
     writer.flush()?;
-    Err(crate::governed::held::held_error(pending.len()))
+    // The result document or event already lists the held calls.
+    Err(crate::error::reported(crate::governed::held::held_error(
+        cfg,
+        pending.len(),
+    )))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -512,7 +600,7 @@ pub fn write_structured_error(
     let error = json!({
         "category": category.code(),
         "message": message,
-        "hint": category.hint(),
+        "hint": category.hint_for(err),
         "exit_code": category.exit_code()
     });
     let value = json!({

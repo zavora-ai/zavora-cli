@@ -4,7 +4,8 @@ This document describes how `zavora-cli` registers MCP toolsets from profile con
 
 ## Profile Schema
 
-MCP servers are configured per profile in `.zavora/config.toml`.
+MCP servers are configured per profile in `~/.zavora/config.toml`, or in a
+trusted project's `.zavora/config.toml` ([`FOLDER_TRUST.md`](FOLDER_TRUST.md)).
 
 ```toml
 [profiles.default]
@@ -142,8 +143,8 @@ edits under `.zavora`, `.agents`, `.mcp.json` and `.adk` need approval
 | No approval flag | No | Held: the tool error names the call's number and the command that approves it; the client calls the tool again with the same arguments once it is approved |
 
 `--approve-tool` and profile `always_allow` patterns answer the mode without
-asking, as standing rules ([`PERMISSIONS.md`](PERMISSIONS.md)). Unlike in a
-headless `ask`, `--approve-tool` here never answers an `always_ask` rule: for a
+asking, as standing rules ([`PERMISSIONS.md`](PERMISSIONS.md)). As on every
+surface, `--approve-tool` never answers an `always_ask` rule: for a
 client without elicitation such a call is held until `zavora-cli approvals
 approve` decides it, or the server runs with `--always-approve`. An elicitation
 that is not answered within the confirmation timeout (300 s) holds the call. A

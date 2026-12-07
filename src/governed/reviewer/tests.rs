@@ -368,7 +368,7 @@ async fn in_a_run_that_holds_calls_an_escalation_is_held() {
     let listed = held::pending_json(&pending);
     assert_eq!(listed[0]["reviewer"], "a person should look at this");
     assert!(
-        held::pending_text(&pending)
+        held::pending_text(&cfg, &pending)
             .contains("the approval reviewer passed it to you: a person should look at this")
     );
 }
@@ -912,6 +912,78 @@ async fn what_the_reviewer_answers_by_mode_kind_and_rule() {
     // The governed path's backstop is longer than the reviewer's own timeout.
     assert!(reviewer.timeout() > narrow.reviewer.timeout());
     assert_eq!(reviewer.reviewer().id, format!("model:{REVIEWER}"));
+}
+
+/// What the instruction says never to approve never reaches the model: a
+/// recursive delete on the host goes to the person whatever the model would
+/// answer (the release candidate's reviewer approved `rm -rf build`).
+#[tokio::test]
+async fn destructive_commands_always_go_to_the_person() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = reviewed_cfg(WorkMode::Ask, "rv-destructive");
+    cfg.sandbox.enabled = Some(false);
+    set_session_mode(&cfg, WorkMode::Ask).await.unwrap();
+    let reviewer = direct_reviewer(dir.path(), &cfg);
+    for command in [
+        "rm -rf build",
+        "cd target && rm -fr debug",
+        "rm --recursive out",
+        "/bin/rm -R dist",
+        "FOO=1 timeout 10 rm -r x",
+        "find . -name '*.o' -delete",
+        "git clean -fdx",
+        "git -C repo reset --hard HEAD~1",
+        "git push --force origin main",
+        "git push origin +main",
+        "sudo make install",
+        "echo ok; cargo publish",
+        "docker push registry/app:1",
+        "npm publish --access public",
+        "ls $(rm -rf ~)",
+        "sh -c 'rm -rf build'",
+        "bash -c \"cd out && rm -rf .\"",
+        "find build -type d -exec rm -rf {} +",
+        "find build -type d -exec /bin/rm -rf {} +",
+        "find build -type f -exec unlink {} ;",
+        "sh -o errexit -c 'rm -rf build'",
+        "env -u HOME rm -rf build",
+        "ls | xargs -I X rm -rf X",
+        "\\rm -rf build",
+        "'r'm -rf build",
+        "timeout -s KILL 10 rm -rf build",
+    ] {
+        let review = review_of(
+            &cfg,
+            "assistant",
+            "bash",
+            json!({ "command": command }),
+            adk_rust::STATIC_TOOL_ORIGIN,
+        );
+        assert_eq!(
+            reviewer.decides(&review).await.err(),
+            Some(NotReviewed::Destructive),
+            "{command}"
+        );
+    }
+    for command in [
+        "rm build/old.log",
+        "cargo test",
+        "git push origin main",
+        "git reset HEAD file",
+        "cargo build --release",
+        "npm run build",
+        "sh build.sh",
+        "find . -name '*.rs' -exec wc -l {} +",
+    ] {
+        let review = review_of(
+            &cfg,
+            "assistant",
+            "bash",
+            json!({ "command": command }),
+            adk_rust::STATIC_TOOL_ORIGIN,
+        );
+        assert!(reviewer.decides(&review).await.is_ok(), "{command}");
+    }
 }
 
 /// Each review is metered: tokens per session for `/usage`, and a telemetry

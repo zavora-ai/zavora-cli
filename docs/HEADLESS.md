@@ -120,7 +120,8 @@ and exit code. Exit codes are stable:
 ## Tool approvals
 
 Automation never waits for an interactive approval. The session's mode decides
-what needs one ([`MODES.md`](MODES.md)); choose it for the run with `--mode`.
+what needs one ([`MODES.md`](MODES.md)); choose it for the run with `--mode`,
+which a session with a recorded mode overrides, with a note on stderr.
 `ask` and background agents hold a call that needs approval
 ([Held calls](#held-calls)); `workflow`, `release-plan`, `agents run`,
 `agents parallel`, `teams run` and `ralph` refuse it with a tool error naming
@@ -144,8 +145,9 @@ prints. `--always-approve` (alias `--yolo`) approves every call that needs
 approval, MCP tools included; it is intended only for an already isolated
 environment, and the sandbox stays on. Profile `permission_rules.always_deny`
 and the mode's refusals still refuse. A call an `always_ask` (or
-`require_confirm_tool`) rule holds is answered only by `--approve-tool` naming
-it or `--always-approve`. A deny or ask pattern the governed tool path cannot
+`require_confirm_tool`) rule holds, or an edit of a protected path, is answered
+only by a person or `--always-approve`, never by `--approve-tool`: `ask` holds
+it, and the refusing commands refuse it. A deny or ask pattern the governed tool path cannot
 enforce, such as `read_file:*.env`, stops the command before it runs, with exit
 code `42`. See [`PERMISSIONS.md`](PERMISSIONS.md).
 
@@ -176,10 +178,12 @@ and the command exits with code `20`. Nothing waits on a terminal.
 | Output | Held calls appear as |
 |---|---|
 | `text` | The answer, then `Held for approval (N):` with one numbered line per call |
-| `json` | `"success": false` and `"pending_approvals": [{"number", "id", "tool", "args", "fingerprint", "requested_at"}]` in the result document; an entry whose arguments held a secret adds `"redacted": ["<kind>", ...]`, and one the approval reviewer passed on adds `"reviewer": "<its reason>"` |
+| `json` | `"success": false` and `"pending_approvals": [{"number", "id", "tool", "args", "fingerprint", "requested_at"}]` in the result document, the only document the run writes; an entry whose arguments held a secret adds `"redacted": ["<kind>", ...]`, and one the approval reviewer passed on adds `"reviewer": "<its reason>"` |
 | `stream-json` | The same `pending_approvals` list in the `result` event |
 
-Then, from any process with the same `HOME`, project, profile and session:
+Then, from any process with the same `HOME`, project, profile and session. The
+commands the run prints name its `--session-id` when it is not the default one;
+pass it to every `approvals` command:
 
 ```bash
 zavora-cli approvals list
@@ -196,20 +200,30 @@ its number or `id`: its listed fingerprint is redacted and names nothing.
 `approve` and `deny` take the call's number from `list`, its `id` or its
 fingerprint. `resume` continues the session without a new message: approved calls run,
 denied ones return the reason to the model, and the model carries on. It exits
-with `20` again if the model's next calls are held. Held calls and decisions are
+with `20` again if the model's next calls are held. An approved call that does
+not complete when resumed — an `edit_file` whose file changed after the run read
+it, for example — fails the resume with exit code `12`, naming the call and why;
+nothing was done for it, so check the workspace and ask again. Without `--mode`,
+`resume` continues in the mode the run held its calls in, so an approved
+`exit_plan_mode` from a `--mode plan` run leaves PLAN
+([`MODES.md`](MODES.md#leaving-plan)). Held calls and decisions are
 kept in `~/.zavora/approvals.db`, keyed by app, user and session. A decision binds
 to the call's fingerprint — the agent, the tool, its publisher and the exact
 arguments — so approving one command never approves another.
 
 The resumed run reads the held call from the session's stored history; the
-model is not asked for the call again:
+model is not asked for the call again. The files the session's runs read are
+recorded in `~/.zavora/read-records.db`, so an `edit_file` held after a
+`read_file` runs in the process that resumes it:
 
 | Session backend | Where the held session is kept |
 |---|---|
 | `--session-backend sqlite` | The configured database (`--session-db-url`), as every session |
-| `memory` (the default) | A copy in `~/.zavora/held-sessions/<project>.db` (one file per project, named by the SHA-256 of the project root), written when the run stops with held calls and removed once none is left. The run says so on stderr |
+| `memory` (the default) | A copy in `~/.zavora/held-sessions/<project>.db` (one file per project, named by the SHA-256 of the project root), written when the run stops with held calls and removed once none is left, together with the session's read records. The run says so on stderr |
 
-`resume`, and the next `ask` of the session, continue from the kept copy. A
+`resume`, and the next `ask` of the session, continue from the kept copy. A new
+`ask` while a call of the session waits for a decision is not sent: it lists the
+waiting calls and exits with `20` without a model call. A
 `resume` whose session holds nothing to resume — no stored history in this
 project, or no held call left in it — fails before any model call with exit
 code `11` and says which.
@@ -217,7 +231,8 @@ code `11` and says which.
 `--always-approve` still answers every call (a retry outside the sandbox
 excepted, see [`SANDBOX.md`](SANDBOX.md)), and `--approve-tool PATTERN` answers
 the calls the mode holds, so a run with either holds less. A call held by an
-`always_ask` rule is held even with `--approve-tool`, for an explicit decision.
+`always_ask` rule, or an edit of a protected path, is held even with
+`--approve-tool`, for an explicit decision.
 
 With `--reviewer` (or `[reviewer] enabled = true` in your configuration), the
 [approval reviewer](APPROVAL_REVIEWER.md) answers a call the mode holds before
@@ -226,7 +241,8 @@ reads, and a call it passes on is held as above, with its reason under
 `reviewer`. A reviewer that times out, fails or answers anything but a verdict
 passes the call on, so the run holds exactly what it would hold without one.
 It never answers an `always_ask` rule's call, a protected path, a retry outside
-the sandbox or `exit_plan_mode`.
+the sandbox, `exit_plan_mode`, or a command that deletes recursively, discards or
+force-pushes history, uses `sudo` or publishes.
 
 ```bash
 zavora-cli --reviewer --mode auto --output-format json ask "Run the tests and fix what fails"

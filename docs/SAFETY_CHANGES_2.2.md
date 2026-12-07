@@ -16,7 +16,7 @@ has every setting with before and after examples, and
 | File tools | `fs_read`, `fs_write`, `file_edit`, path checks against the working directory | `read_file`, `write_file`, `edit_file`, `apply_patch`, confined to the workspace (`..`, absolute paths and symlinks refused); `edit_file` needs a fresh read of the file |
 | A cloned repository | Its configuration, hooks, agents, plugins, skills and MCP servers loaded at once | Nothing of it loads until you trust the folder ([`FOLDER_TRUST.md`](FOLDER_TRUST.md)) |
 | Deny rules | Enforced by the wrapper | Enforced on the governed path, over every approval, `--always-approve` included |
-| Ask rules | `always_allow` beat `always_ask` | `always_ask` beats every standing approval |
+| Ask rules | `always_allow` beat `always_ask`; `--approve-tool` answered them | `always_ask` beats every standing approval and `--approve-tool`; a person or `--always-approve` answers it |
 | Approvals | `Y`, `T` (trust a tool for the session), `N` | `Y`, `T` (this session), `A` (every session, in `~/.zavora/rules/`), `E` (edit the arguments), `N`; an approval binds to the exact call |
 | `--always-approve` | Trusted every tool for the process | Answers every call that needs approval; deny rules, PLAN and READ-ONLY still refuse, the sandbox stays on, a retry on the host also needs `--allow-unsandboxed` |
 | Headless `ask` that needs an approval | Refused the call, carried on, exit 0 | Holds the call and exits with code 20; `zavora-cli approvals` decides, `approvals resume` continues ([`HEADLESS.md`](HEADLESS.md#held-calls)) |
@@ -32,7 +32,7 @@ has every setting with before and after examples, and
 | | macOS | Linux | Windows |
 |---|---|---|---|
 | Sandbox | Seatbelt, built in | bubblewrap: install it (`sudo apt install bubblewrap`); on Ubuntu 24.04 also `sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0` | Restricted token through Git for Windows' `sh` |
-| Commands in BUILD | Run without asking | Ask until the project's protected paths (`.git`, `.adk`, `AGENTS.md`, ...) exist; `/sandbox` names them and the one command that creates them | Always ask: the restricted token does not confine reads or the network |
+| Commands in BUILD | Run without asking; creating a missing protected path (`.agents/`, `.mcp.json`, ...) is refused | Ask until the project's protected paths (`.git`, `.adk`, `.agents`, `.mcp.json`, `AGENTS.md`, ...) exist, in BUILD and AUTO; `/sandbox` names them and the one command that creates them | Always ask: the restricted token does not confine reads or the network |
 | Without a working sandbox | — | No shell for the assistant; file tools still work. `--no-sandbox` runs commands on the host, each asking | Same as Linux |
 | Network inside a command | Off | Off | Open (not confined) |
 

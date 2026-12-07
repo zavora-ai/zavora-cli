@@ -78,13 +78,14 @@ first answer stands.
 | Call | Deny rule | Mode (BUILD / AUTO) | Standing rule | OS sandbox | Reviewer | You |
 |---|---|---|---|---|---|---|
 | Edit in the workspace | Refuses if it matches | Asks / runs | May allow | — | May answer (BUILD) | Decide the rest |
-| Edit of `.zavora/`, `.agents/`, `.mcp.json`, `.adk/` | Refuses if it matches | Asks | Never | — | Never | Always |
+| Edit of a Zavora protected path (`.zavora/`, `.agents/`, `.mcp.json`, `.adk/`, [the rest](SANDBOX.md)) | Refuses if it matches | Asks | Never | — | Never | Always |
 | Edit of `.git/`, `AGENTS.md`, `CLAUDE.md`, `.envrc` and the other protected paths | Refuses if it matches | Asks | Never | — | Never | Always |
 | Command in the OS sandbox | Refuses if it matches | Runs, unless hosts or the network are allowed | May allow | Runs it unasked | May answer when it asks | Decide the rest |
 | Command on the host (`--no-sandbox`) | Refuses if it matches | Asks | May allow | — | May answer | Decide the rest |
+| A command that deletes recursively (`rm -r`, `find -delete`, `git clean`), discards or force-pushes history (`git reset --hard`, `git push --force`), uses `sudo`, or publishes (`npm`/`cargo publish`, `docker push`) | Refuses if it matches | Asks | May allow | — | Never | Always |
 | Retry on the host (`unsandboxed: true`) | Refuses if it matches | Asks | Never | — | Never | Always, on its own card |
 | Zavora tool or MCP tool with effects | Refuses if it matches | Asks | May allow | — | May answer | Decide the rest |
-| A call an `always_ask` rule or `--require-confirm-tool` names | Refuses if it matches | — | Never | — | Never | Always (or `--approve-tool`) |
+| A call an `always_ask` rule or `--require-confirm-tool` names | Refuses if it matches | — | Never | — | Never | Always (or `--always-approve`) |
 | `exit_plan_mode` (PLAN) | — | Asks | Never | — | Never | Always |
 | A specialist's or subagent's call | Refuses if it matches | Asks | May allow | — | Never | Decide the rest |
 
@@ -131,6 +132,14 @@ that the call is passed to you.
   refusal, [`GUARDRAIL_POLICY.md`](GUARDRAIL_POLICY.md#secrets-in-tool-results)).
 - A call an `always_ask` rule or `require_confirm_tool` holds.
 - An edit of a protected path, Zavora's or the harness's.
+- A shell command its instruction says never to approve, found by its words
+  in every command of a list, pipeline or substitution: a recursive delete
+  (`rm -r`, `rm -rf`, `find ... -delete`, `find ... -exec rm`, `git clean`, also inside `sh -c '...'`), `git reset --hard`, a
+  force push or remote delete (`git push --force`, `-f`, `+ref`, `--delete`),
+  `sudo`, `doas` or `su`, and publishing (`npm`, `pnpm`, `yarn`, `cargo` or
+  `gem publish`, `docker` or `podman push`, `twine upload`). The match is
+  lexical: a command that hides its program (`$CMD`, `eval`, a script) is left
+  to the model.
 - A retry on the host, `exit_plan_mode`, memory writes and payments.
 - A call `--approve-tool` or `--always-approve` already answers.
 - A specialist's or subagent's call, and a team member's (teams keep the team

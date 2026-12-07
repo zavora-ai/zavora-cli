@@ -37,6 +37,26 @@ pub struct EssentialCapability {
     pub requires_authorization: bool,
 }
 
+/// The crates.io version of each MCP server linked into Zavora, named once:
+/// `essentials status`, the catalogue's install recipes and the servers'
+/// `serverInfo` read it, and a test checks it against `Cargo.lock`. Bump it
+/// with the dependency in `Cargo.toml`.
+macro_rules! bundled_version {
+    (docx) => {
+        "3.0.0"
+    };
+    (slides) => {
+        "0.2.0"
+    };
+    (excel) => {
+        "0.3.0"
+    };
+    (pdf) => {
+        "3.1.1"
+    };
+}
+pub(crate) use bundled_version;
+
 const ESSENTIALS: &[EssentialCapability] = &[
     EssentialCapability {
         id: "docx-mcp",
@@ -44,7 +64,7 @@ const ESSENTIALS: &[EssentialCapability] = &[
         delivery: EssentialDelivery::BuiltIn,
         executable: "docx-mcp-server",
         package: "docx-mcp-server",
-        version: "2.2.0",
+        version: bundled_version!(docx),
         requires_authorization: false,
     },
     EssentialCapability {
@@ -53,7 +73,7 @@ const ESSENTIALS: &[EssentialCapability] = &[
         delivery: EssentialDelivery::BuiltIn,
         executable: "slides-mcp-server",
         package: "slides-mcp-server",
-        version: "0.1.0",
+        version: bundled_version!(slides),
         requires_authorization: false,
     },
     EssentialCapability {
@@ -62,7 +82,7 @@ const ESSENTIALS: &[EssentialCapability] = &[
         delivery: EssentialDelivery::BuiltIn,
         executable: "excel-mcp-server",
         package: "excel-mcp-server",
-        version: "0.2.2",
+        version: bundled_version!(excel),
         requires_authorization: false,
     },
     EssentialCapability {
@@ -71,7 +91,7 @@ const ESSENTIALS: &[EssentialCapability] = &[
         delivery: EssentialDelivery::BuiltIn,
         executable: "mcp-pdf",
         package: "mcp-pdf",
-        version: "3.1.0",
+        version: bundled_version!(pdf),
         requires_authorization: false,
     },
     EssentialCapability {
@@ -326,7 +346,7 @@ async fn serve_builtin(id: &str) -> Result<()> {
                 .await?;
         }
         "mcp-pdf" => {
-            mcp_pdf::server::PdfServer
+            Named::new(mcp_pdf::server::PdfServer, "mcp-pdf", bundled_version!(pdf))
                 .serve(stdio())
                 .await?
                 .waiting()
@@ -335,6 +355,61 @@ async fn serve_builtin(id: &str) -> Result<()> {
         _ => bail!("'{id}' is not a built-in essential server"),
     }
     Ok(())
+}
+
+/// A linked server that reports its own name and version in `serverInfo`
+/// (docx, slides and excel do; mcp-pdf 3.1.1 reports `rmcp`).
+#[cfg(feature = "bundled-artifacts")]
+struct Named<S> {
+    inner: S,
+    info: rmcp::model::Implementation,
+}
+
+#[cfg(feature = "bundled-artifacts")]
+impl<S> Named<S> {
+    fn new(inner: S, name: &str, version: &str) -> Self {
+        Self {
+            inner,
+            info: rmcp::model::Implementation::new(name, version),
+        }
+    }
+}
+
+#[cfg(feature = "bundled-artifacts")]
+impl<S: rmcp::Service<rmcp::RoleServer>> rmcp::Service<rmcp::RoleServer> for Named<S> {
+    async fn handle_request(
+        &self,
+        request: rmcp::model::ClientRequest,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::ServerResult, rmcp::ErrorData> {
+        match self.inner.handle_request(request, context).await? {
+            rmcp::model::ServerResult::InitializeResult(mut result) => {
+                result.server_info = self.info.clone();
+                Ok(rmcp::model::ServerResult::InitializeResult(result))
+            }
+            other => Ok(other),
+        }
+    }
+
+    async fn handle_notification(
+        &self,
+        notification: rmcp::model::ClientNotification,
+        context: rmcp::service::NotificationContext<rmcp::RoleServer>,
+    ) -> Result<(), rmcp::ErrorData> {
+        self.inner.handle_notification(notification, context).await
+    }
+
+    fn get_info(&self) -> rmcp::model::ServerConfig {
+        let mut info = self.inner.get_info();
+        info.server_info = self.info.clone();
+        info
+    }
+
+    fn supported_protocol_versions(
+        &self,
+    ) -> std::borrow::Cow<'static, [rmcp::model::ProtocolVersion]> {
+        self.inner.supported_protocol_versions()
+    }
 }
 
 #[cfg(not(feature = "bundled-artifacts"))]
@@ -347,6 +422,27 @@ async fn serve_builtin(id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// D18 (2.2.0 release candidate): the catalogue named versions other than
+    /// the linked ones. Each bundled version is the one `Cargo.lock` links.
+    #[test]
+    fn bundled_versions_are_the_linked_ones() {
+        let lock = include_str!("../Cargo.lock");
+        for (package, version) in [
+            ("docx-mcp-server", bundled_version!(docx)),
+            ("slides-mcp-server", bundled_version!(slides)),
+            ("excel-mcp-server", bundled_version!(excel)),
+            ("mcp-pdf", bundled_version!(pdf)),
+        ] {
+            let entry = format!("name = \"{package}\"\nversion = \"{version}\"");
+            assert!(lock.contains(&entry), "{package} {version} is not linked");
+            let entry = ESSENTIALS
+                .iter()
+                .find(|entry| entry.package == package)
+                .expect("an essential");
+            assert_eq!(entry.version, version);
+        }
+    }
 
     #[test]
     fn essentials_have_unique_catalog_ids() {

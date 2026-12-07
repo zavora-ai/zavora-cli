@@ -74,7 +74,7 @@ first:
 | Approval | Answers |
 |---|---|
 | `--always-approve` | Every call that needs approval, except `exit_plan_mode`, which always shows the plan, and a retry on the host, which also needs `--allow-unsandboxed` |
-| `--approve-tool PATTERN` | Matching calls, an ask rule's included |
+| `--approve-tool PATTERN` | Matching calls; never an ask rule or an edit of a protected path, which only you or `--always-approve` answer |
 | Profile `permission_rules.always_allow` | Matching calls the mode holds, as standing rules; never an `always_ask` rule |
 | `A`, `/permissions allow` | Standing rules kept in `~/.zavora/rules/` |
 | `T` | Standing rules for this session |

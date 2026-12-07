@@ -8,9 +8,9 @@
 cargo run -- server serve --host 127.0.0.1 --port 8787
 ```
 
-- Default bind: `127.0.0.1:8787`. `--host` takes an IP address, not a hostname.
+- Default bind: `127.0.0.1:8787`. `--host` takes an IP address, or `localhost` for `127.0.0.1`; anything else exits with code `42`.
 - Active profile/runtime config still applies (provider, model, retrieval, guardrails, sessions, tool approvals). The server never asks about folder trust: in an untrusted folder it starts without the project's configuration and says so on stderr; start it with `--trust` or run `zavora-cli trust grant` first ([`FOLDER_TRUST.md`](FOLDER_TRUST.md)).
-- A non-loopback bind is refused unless `ZAVORA_SERVER_AUTH_TOKEN` is set. With a token, every endpoint except `/healthz` requires `Authorization: Bearer <token>`; `/healthz` stays open and adds the app name and profile only for an authenticated caller.
+- A non-loopback bind is refused unless `ZAVORA_SERVER_AUTH_TOKEN` is set: the command exits with code `42` before it starts anything, and prints the listening line only once the address is bound. With a token, every endpoint except `/healthz` requires `Authorization: Bearer <token>`; `/healthz` stays open and adds the app name and profile only for an authenticated caller.
 - The server never waits for a tool approval: a call that needs one is held, and the request answers `409 Conflict` with the held calls ([Held calls](#held-calls)). Tools approved when the server starts run without a decision, for example `zavora-cli --approve-tool write_file server serve`. See [`PERMISSIONS.md`](PERMISSIONS.md).
 
 ## Endpoints
@@ -82,10 +82,12 @@ approval for ([`GOVERNED_CORE.md`](GOVERNED_CORE.md)), instead of refusing it. T
 
 1. `POST /v1/ask` answers `409 Conflict` with the held calls.
 2. An operator lists them (`GET /v1/approvals`) and decides each one
-   (`POST /v1/approvals/{id}/approve` or `/deny`).
+   (`POST /v1/approvals/{id}/approve` or `/deny` with the server's token; without
+   one, as the server's user with `zavora-cli --session-id S approvals approve N`).
 3. `POST /v1/sessions/{id}/resume` continues the session without a new message:
    approved calls run, denied ones report the reason to the model, and the model
-   carries on. A run that holds calls again answers `409` again.
+   carries on. A run that holds calls again answers `409` again, and an approved
+   call that does not complete answers `422`.
 
 With the [approval reviewer](APPROVAL_REVIEWER.md) on (`--reviewer` when the
 server starts, or `[reviewer]` in its profile), the reviewer answers a held call
@@ -154,6 +156,10 @@ outside the sandbox; without a token, any local process could give it.
 }
 ```
 
+On a server without `ZAVORA_SERVER_AUTH_TOKEN`, where the decision endpoints
+answer `403`, `error` names `zavora-cli --session-id build-42 approvals approve N`
+(or `deny N`) instead.
+
 `pending_approvals` has the shape of the headless result's list (with
 `reviewer` on a call the approval reviewer passed on). Each call's
 `args` and `fingerprint` have secrets replaced by `[REDACTED:<kind>]`, and an
@@ -161,9 +167,9 @@ entry that held one names the kinds in `redacted`
 ([`GUARDRAIL_POLICY.md`](GUARDRAIL_POLICY.md#outside-the-model));
 `GET /v1/approvals` lists them the same way. `id`, the SHA-256 of the real
 fingerprint, names the call in a URL. A fingerprint carries
-the call's whole arguments, so it is not used in paths. A run answers `409`
-while any call of its session waits for a decision, including one an earlier
-request held, as a headless `ask` exits with `20`.
+the call's whole arguments, so it is not used in paths. A new prompt to a
+session whose calls wait for a decision answers `409` before any model call,
+with an empty `answer`, as a headless `ask` exits with `20`.
 
 ### `GET /v1/approvals?session_id=S&user_id=U`
 
@@ -187,18 +193,22 @@ An approval is refused while the kill switch is on; a denial is recorded.
 Continues session `{id}`; the optional body names the user (`{"user_id": "…"}`).
 Response: the `/v1/ask` response, or `409` when calls are held again. A session
 with nothing to resume answers `404` without a model call: one the server has
-neither in its sessions nor in a kept copy, or one with no held call left.
+neither in its sessions nor in a kept copy, or one with no held call left. An
+approved call that does not complete when resumed — an `edit_file` whose file
+changed after the session read it, for example — answers `422` with an `error`
+naming the call and why; nothing was done for it.
 
 ### Status codes
 
 | Code | When |
 |---:|---|
 | `200` | The run finished; a decision was recorded; the list was read |
-| `400` | Empty prompt, prompt over the limit, an input guardrail refusal, or an invalid body |
+| `400` | Empty prompt, prompt over the limit, an input guardrail refusal, or an invalid body (not JSON, or not the fields the endpoint takes), always as `{"error": "..."}` |
 | `401` | A token is configured and the request does not present it |
 | `403` | A decision on a server without `ZAVORA_SERVER_AUTH_TOKEN`; an output guardrail refusal |
 | `404` | No such held call in the named session; resuming a session with nothing to resume |
 | `409` | The run held calls for approval |
+| `422` | A resumed approved call did not complete |
 | `500` | The run or the approval store failed |
 | `503` | The kill switch is on (asks, resumes and approvals) |
 

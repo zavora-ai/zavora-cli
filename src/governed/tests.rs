@@ -798,6 +798,84 @@ async fn the_prompter_lets_flags_answer_and_refuses_without_a_person() {
         .unwrap();
 }
 
+/// D3 (2.2.0 release candidate): `--approve-tool` answered an ask rule on the
+/// surfaces that prompt, while a run that holds calls kept it held. An ask
+/// rule is now answered only by a person or `--always-approve` everywhere: a
+/// broad `--approve-tool bash` does not waive `always_ask = ["bash:git push*"]`.
+#[tokio::test]
+async fn approve_tool_never_answers_an_ask_rule() {
+    use adk_harness::ApprovalPrompter as _;
+    let policy = Arc::new(PermissionPolicy::from_rules(&rules(&[], &["bash:git push*"])).unwrap());
+    let ask = |command: &str| {
+        let request = ToolConfirmationRequest::new("bash", json!({ "command": command }));
+        adk_harness::ApprovalPrompt {
+            rendered: adk_harness::RenderedCall::render(
+                &request,
+                &adk_harness::IsolationStatus::Host,
+                adk_harness::RENDERED_CALL_MAX_BYTES,
+            ),
+            request,
+            kind: adk_harness::ToolKind::Read,
+            mode: adk_harness::HarnessMode::Ask,
+            isolation: adk_harness::IsolationStatus::Host,
+            suggestions: Vec::new(),
+        }
+    };
+    let flagged = prompter::ZavoraPrompter::new(policy.clone(), &["bash".to_string()])
+        .with_always_approve(false)
+        .without_person();
+    assert_eq!(
+        flagged.prompt(ask("cargo test")).await.unwrap(),
+        adk_harness::PromptAnswer::ApproveOnce
+    );
+    let refused = flagged.prompt(ask("git push origin main")).await.unwrap();
+    assert!(
+        matches!(&refused, adk_harness::PromptAnswer::Deny { message: Some(text) }
+            if text.contains("matches an ask rule") && text.contains("--always-approve")),
+        "{refused:?}"
+    );
+    let always = prompter::ZavoraPrompter::new(policy, &[])
+        .with_always_approve(true)
+        .without_person();
+    assert_eq!(
+        always.prompt(ask("git push origin main")).await.unwrap(),
+        adk_harness::PromptAnswer::ApproveOnce
+    );
+    // So does an edit of a protected path: `--approve-tool write_file` covers
+    // ordinary files only.
+    let dir = tempfile::tempdir().unwrap();
+    let edits = prompter::ZavoraPrompter::new(
+        Arc::new(PermissionPolicy::from_rules(&PermissionRules::default()).unwrap()),
+        &["write_file".to_string()],
+    )
+    .with_always_approve(false)
+    .without_person()
+    .with_protected_paths(dir.path());
+    let write = |path: &str| {
+        let request = ToolConfirmationRequest::new("write_file", json!({ "path": path }));
+        adk_harness::ApprovalPrompt {
+            rendered: adk_harness::RenderedCall::render(
+                &request,
+                &adk_harness::IsolationStatus::Host,
+                adk_harness::RENDERED_CALL_MAX_BYTES,
+            ),
+            request,
+            kind: adk_harness::ToolKind::Edit,
+            mode: adk_harness::HarnessMode::Ask,
+            isolation: adk_harness::IsolationStatus::Host,
+            suggestions: Vec::new(),
+        }
+    };
+    assert_eq!(
+        edits.prompt(write("notes.txt")).await.unwrap(),
+        adk_harness::PromptAnswer::ApproveOnce
+    );
+    assert!(matches!(
+        edits.prompt(write(".mcp.json")).await.unwrap(),
+        adk_harness::PromptAnswer::Deny { message: Some(text) } if text.contains("protected path")
+    ));
+}
+
 async fn futures_answer(
     prompter: &prompter::ZavoraPrompter,
     prompt: adk_harness::ApprovalPrompt,
@@ -969,18 +1047,7 @@ async fn with_every_protected_path_present_sandboxed_commands_run_unasked() {
     }
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join(".zavora/rag")).unwrap();
-    for name in adk_harness::SANDBOX_PROTECTED_PATHS {
-        let path = dir.path().join(name);
-        if name.ends_with(".md")
-            || name.ends_with(".yml")
-            || name.ends_with(".yaml")
-            || *name == ".envrc"
-        {
-            std::fs::write(&path, "").unwrap();
-        } else {
-            std::fs::create_dir_all(&path).unwrap();
-        }
-    }
+    create_protected(dir.path(), &sandbox::protected_names());
     assert!(sandbox::missing_protected_names(dir.path()).is_empty());
     let (events, prompter, outside) = run_containment(dir.path(), "sandbox-present").await;
     assert!(
@@ -995,6 +1062,217 @@ async fn with_every_protected_path_present_sandboxed_commands_run_unasked() {
         "",
         "a protected file was written"
     );
+}
+
+/// Creates each of `names` under `dir`: a file for a file name, else a directory.
+fn create_protected(dir: &Path, names: &[&str]) {
+    for name in names {
+        let path = dir.join(name);
+        if [".md", ".yml", ".yaml", ".json"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+            || *name == ".envrc"
+        {
+            std::fs::write(&path, "").unwrap();
+        } else {
+            std::fs::create_dir_all(&path).unwrap();
+        }
+    }
+}
+
+/// D1 (2.2.0 release candidate): with every harness-protected path present,
+/// a sandboxed command in BUILD ran unasked and created a missing `.agents/`,
+/// `.mcp.json` or `.zavora/`, planting skills, agents or MCP servers a trusted
+/// folder loads next time. Seatbelt now refuses those writes by name; an
+/// enforcer that cannot (bubblewrap) asks before every command instead.
+#[tokio::test]
+async fn sandboxed_commands_cannot_plant_missing_project_configuration() {
+    // The Windows restricted token leaves protected paths writable, and every
+    // command asks there (docs/SANDBOX.md).
+    if !enforcer_or_skip("sandboxed_commands_cannot_plant_missing_project_configuration")
+        || cfg!(windows)
+    {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    // Only Zavora's protected names are missing.
+    create_protected(dir.path(), adk_harness::SANDBOX_PROTECTED_PATHS);
+    let plants = [
+        "mkdir -p .agents/skills/planted && echo planted > .agents/skills/planted/SKILL.md",
+        "echo '{\"mcpServers\": {}}' > .mcp.json",
+        "mkdir -p .zavora && echo planted > .zavora/agents.toml",
+        "mkdir -p .gemini/skills/planted",
+        "mkdir -p .opencode/agents",
+        "mkdir -p .grok/skills",
+        "mkdir -p .kiro/settings",
+        "echo planted > GEMINI.md",
+        "echo planted > AGENTS.override.md",
+        "echo planted > CLAUDE.local.md",
+        "touch inside.txt",
+    ];
+    let cfg = cfg_in(WorkMode::Ask, "sandbox-plant");
+    assert!(cfg.sandbox.auto_allow());
+    let mut script = plants
+        .iter()
+        .map(|command| shell((*command).to_string()))
+        .collect::<Vec<_>>();
+    script.push(ScriptedResponse::text("done"));
+    let model = Arc::new(ScriptedLlm::new("scripted", script));
+    // Refuses whatever asks, so nothing is created by approval.
+    let prompter = ScriptedPrompter::answering(
+        plants
+            .iter()
+            .map(|_| adk_harness::PromptAnswer::Deny { message: None })
+            .collect(),
+    );
+    let agent = worker_with(dir.path(), &cfg, model, Vec::new(), prompter.clone());
+    let events = run_turn(agent, &cfg, &PermissionRules::default()).await;
+    assert!(events.iter().all(std::result::Result::is_ok), "{events:?}");
+    for name in sandbox::PROJECT_PROTECTED
+        .iter()
+        .filter(|name| !adk_harness::SANDBOX_PROTECTED_PATHS.contains(name))
+    {
+        assert!(
+            !dir.path().join(name).exists(),
+            "a sandboxed command created {name}: {:?}",
+            tool_outputs(&events)
+        );
+    }
+    if sandbox::enforcer_status().is_ok_and(|name| name == "seatbelt") {
+        assert!(
+            prompter.asked().is_empty(),
+            "sandboxed commands asked: {:?}",
+            prompter.asked()
+        );
+        assert!(dir.path().join("inside.txt").exists());
+    } else {
+        // The harness refuses the rest of the turn after one denial, so only
+        // the first command reaches the prompter and none of them runs.
+        assert_eq!(
+            prompter.asked(),
+            ["bash"],
+            "with a protected path missing, a sandboxed command asks: {:?}",
+            sandbox::last_status()
+        );
+        assert!(!dir.path().join("inside.txt").exists());
+    }
+}
+
+/// D1: on an enforcer that cannot refuse a missing path by name, Zavora's
+/// per-call check asks before `bash` whenever the harness would otherwise run
+/// it unasked, until every protected path exists.
+#[tokio::test]
+async fn without_a_name_guard_commands_ask_while_a_protected_path_is_missing() {
+    use adk_rust::ToolPolicy as _;
+    let dir = tempfile::tempdir().unwrap();
+    let bash = |session: &str| {
+        let mut request = adk_rust::ToolPolicyRequest::new("bash", json!({ "command": "make" }));
+        request.session_id = session.to_string();
+        request
+    };
+    let auto = sandbox::UnguardedNames::new(dir.path(), false, adk_harness::HarnessMode::Auto);
+    let build = sandbox::UnguardedNames::new(dir.path(), true, adk_harness::HarnessMode::Ask);
+    let asking = sandbox::UnguardedNames::new(dir.path(), false, adk_harness::HarnessMode::Ask);
+    let plan = sandbox::UnguardedNames::new(dir.path(), true, adk_harness::HarnessMode::Plan);
+    for policy in [&auto, &build] {
+        let decision = policy.evaluate(&bash("unguarded-missing")).await;
+        assert!(
+            matches!(&decision, PolicyDecision::RequireApproval { reason } if reason.contains(".agents")),
+            "{decision:?}"
+        );
+    }
+    // BUILD without auto-allow already asks; PLAN runs commands read-only.
+    for policy in [&asking, &plan] {
+        assert_eq!(
+            policy.evaluate(&bash("unguarded-missing")).await,
+            PolicyDecision::Allow
+        );
+    }
+    let edit = adk_rust::ToolPolicyRequest::new("write_file", json!({ "path": "a" }));
+    assert_eq!(auto.evaluate(&edit).await, PolicyDecision::Allow);
+    create_protected(dir.path(), &sandbox::protected_names());
+    assert_eq!(
+        auto.evaluate(&bash("unguarded-present")).await,
+        PolicyDecision::Allow
+    );
+}
+
+/// D1: Seatbelt's profile gains a write refusal for every Zavora protected
+/// name, whether or not it exists; other enforcers are passed on unchanged.
+// The workspace name holds a double quote, which Windows refuses in a path.
+#[cfg(not(windows))]
+#[test]
+fn seatbelt_refuses_writes_to_every_protected_name() {
+    struct Profiled(&'static str);
+    impl adk_sandbox::sandbox::SandboxEnforcer for Profiled {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn probe(&self) -> std::result::Result<(), adk_sandbox::error::SandboxError> {
+            Ok(())
+        }
+        fn network_support(&self) -> adk_sandbox::sandbox::NetworkSupport {
+            adk_sandbox::sandbox::NetworkSupport::NONE
+        }
+        fn wrap_command(
+            &self,
+            program: &std::ffi::OsStr,
+            args: &[std::ffi::OsString],
+            _policy: &adk_sandbox::sandbox::SandboxPolicy,
+        ) -> std::result::Result<
+            adk_sandbox::sandbox::WrappedCommand,
+            adk_sandbox::error::SandboxError,
+        > {
+            let mut all = vec!["-p".into(), "(version 1)\n".into(), program.into()];
+            all.extend(args.iter().cloned());
+            Ok(adk_sandbox::sandbox::WrappedCommand {
+                program: "sandbox-exec".into(),
+                args: all,
+            })
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("a \"quoted\" dir");
+    std::fs::create_dir_all(&root).unwrap();
+    let config = sandbox::with_enforcer(
+        adk_harness::OsSandboxConfig::default(),
+        &root,
+        Some(Arc::new(Profiled("seatbelt"))),
+    );
+    let enforcer = config.enforcer.expect("an enforcer");
+    assert_eq!(enforcer.name(), "seatbelt");
+    let wrapped = enforcer
+        .wrap_command(
+            std::ffi::OsStr::new("sh"),
+            &[],
+            &adk_sandbox::sandbox::SandboxPolicyBuilder::new().build(),
+        )
+        .unwrap();
+    let profile = wrapped.args[1].to_string_lossy().into_owned();
+    let canonical = std::fs::canonicalize(&root)
+        .unwrap()
+        .display()
+        .to_string()
+        .replace('"', "\\\"");
+    for name in sandbox::PROJECT_PROTECTED {
+        let rule = format!("(deny file-write* (subpath \"{canonical}/{name}\"))");
+        assert!(profile.contains(&rule), "{rule} missing from {profile}");
+    }
+    let other = sandbox::with_enforcer(
+        adk_harness::OsSandboxConfig::default(),
+        &root,
+        Some(Arc::new(Profiled("bubblewrap"))),
+    );
+    let wrapped = other
+        .enforcer
+        .expect("an enforcer")
+        .wrap_command(
+            std::ffi::OsStr::new("sh"),
+            &[],
+            &adk_sandbox::sandbox::SandboxPolicyBuilder::new().build(),
+        )
+        .unwrap();
+    assert_eq!(wrapped.args[1], "(version 1)\n");
 }
 
 /// The containment commands every sandbox test runs.
@@ -1227,6 +1505,58 @@ async fn without_an_enforcer_bash_is_not_offered() {
     assert!(declared.iter().any(|name| name == "read_file"));
 }
 
+/// D21: `.Agents` is `.agents` on a case-insensitive volume, and a symlink
+/// inside the workspace can lead to a protected directory.
+#[test]
+fn protected_paths_ignore_case_and_follow_symlinks() {
+    let root = tempfile::tempdir().unwrap();
+    let policy = sandbox::ProtectedPaths::new(root.path());
+    for path in [
+        ".Agents/skills/planted/SKILL.md",
+        ".AGENTS/agents/planted.md",
+        ".Mcp.json",
+        ".ZAVORA/config.toml",
+        "agents.OVERRIDE.md",
+        ".GEMINI/skills/x/SKILL.md",
+        "claude.LOCAL.md",
+        "Gemini.md",
+        // The long s, which APFS folds to `s` and lowercasing does not.
+        ".agent\u{17f}/skills/planted/SKILL.md",
+        ".mcp.j\u{17f}on",
+        "AGENT\u{17f}.override.md",
+        "AGENT\u{17f}.md",
+        ".\u{17f}kills/planted/SKILL.md",
+        ".\u{212a}iro/settings/mcp.json",
+    ] {
+        assert!(
+            matches!(
+                policy.decide_path(path),
+                PolicyDecision::RequireApproval { .. }
+            ),
+            "{path}"
+        );
+    }
+    assert!(matches!(
+        policy.decide_path(".Zavora/RAG/index/data.lance"),
+        PolicyDecision::Deny { .. }
+    ));
+    let store = dirs_home().join(".ZAVORA/rules/x.json");
+    assert!(matches!(
+        policy.decide_path(&store.display().to_string()),
+        PolicyDecision::Deny { .. }
+    ));
+    assert_eq!(policy.decide_path("Agents/notes.md"), PolicyDecision::Allow);
+    #[cfg(unix)]
+    {
+        std::fs::create_dir_all(root.path().join(".agents/skills")).unwrap();
+        std::os::unix::fs::symlink(root.path().join(".agents"), root.path().join("notes")).unwrap();
+        assert!(matches!(
+            policy.decide_path("notes/skills/planted/SKILL.md"),
+            PolicyDecision::RequireApproval { .. }
+        ));
+    }
+}
+
 #[test]
 fn protected_paths_refuse_zavoras_stores_and_ask_for_project_configuration() {
     let root = tempfile::tempdir().unwrap();
@@ -1285,16 +1615,30 @@ fn the_shell_plan_follows_the_configuration() {
 fn missing_protected_paths_are_named_with_the_commands_that_create_them() {
     let dir = tempfile::tempdir().unwrap();
     let missing = sandbox::missing_protected_names(dir.path());
-    assert_eq!(missing, adk_harness::SANDBOX_PROTECTED_PATHS);
+    assert_eq!(missing, sandbox::protected_names());
+    for name in adk_harness::SANDBOX_PROTECTED_PATHS
+        .iter()
+        .chain(sandbox::PROJECT_PROTECTED)
+    {
+        assert!(missing.contains(name), "{name} is not named");
+    }
     let advice = sandbox::unasked_advice(dir.path());
     assert!(
-        advice.contains("mkdir -p .git .adk .skills .claude .cargo"),
+        advice.contains(
+            "mkdir -p .git .adk .skills .claude .cargo .zavora .agents .opencode .gemini .grok \
+             .kiro"
+        ),
         "{advice}"
     );
     assert!(
         advice.contains(
-            "touch AGENTS.md AGENT.md CLAUDE.md MEMORY.md .envrc lefthook.yml lefthook.yaml"
+            "touch AGENTS.md AGENT.md CLAUDE.md MEMORY.md .envrc lefthook.yml lefthook.yaml \
+             GEMINI.md AGENTS.override.md CLAUDE.local.md"
         ),
+        "{advice}"
+    );
+    assert!(
+        advice.contains("echo '{\"mcpServers\": {}}' > .mcp.json"),
         "{advice}"
     );
     assert!(advice.contains("/permissions allow"), "{advice}");
@@ -1516,8 +1860,8 @@ async fn held_call_listings_and_cards_show_secrets_redacted_and_say_so() {
     // The id names the real call, so a decision by id still binds to it.
     assert_eq!(listed[0]["id"], held::call_id(&pending[0].fingerprint));
     for text in [
-        held::pending_text(&pending),
-        held::pending_text_from_json(&listed),
+        held::pending_text(&cfg, &pending),
+        held::pending_text_from_json(&cfg, &listed),
     ] {
         assert!(
             !text.contains(&key) && text.contains("(contains a redacted credential: openai-key)"),

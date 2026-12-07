@@ -106,10 +106,15 @@ The linked worksheet stack has a strict upstream publish order because each loca
 path dependency is replaced by its matching registry version when Cargo packages
 the next crate:
 
-1. Publish `zavora-xlsx` 0.1.2 from the sibling `zavora-xlsx` repository.
-2. Package and publish `excel-mcp-server` 0.2.2 from
+1. Publish `zavora-xlsx` 0.2.0 from the sibling `zavora-xlsx` repository.
+2. Package and publish `excel-mcp-server` 0.3.0 from
    `mcp-servers/worksheet-mcp`.
 3. Package Zavora only after both versions are visible in the registry index.
+
+The linked servers' versions are named once, in `bundled_version!` in
+`src/essentials.rs`; bump them there with the dependency in `Cargo.toml`
+(`essentials::tests::bundled_versions_are_the_linked_ones` checks both agree
+with `Cargo.lock`).
 
 Then release Zavora:
 

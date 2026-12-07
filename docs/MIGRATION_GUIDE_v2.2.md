@@ -14,21 +14,22 @@ ending in one `*`. A pattern with `*` elsewhere in its content was matched by
 Zavora's own glob before; it is now refused when the configuration loads:
 
 ```text
-[INPUT] profile 'default' in '.zavora/config.toml': invalid permission rule
+[INPUT] profile 'default' in '~/.zavora/config.toml': invalid permission rule
 'fs_read:*.env' in permission_rules.always_deny: a content pattern may end in one
-'*' (a prefix, such as 'execute_bash:git push*' or 'fs_write:.github/*') or have
+'*' (a prefix, such as 'bash:git push*' or 'write_file:.github/*') or have
 none (an exact value); a '*' anywhere else is not supported. ...
 ```
 
-The command exits with code `42`. Rewrite the rule:
+The command exits with code `42`; `zavora-cli doctor` reports the rule as its
+first finding and checks the rest. Rewrite the rule:
 
 | 2.1 | 2.2 | Why |
 |---|---|---|
-| `always_deny = ["fs_read:*.env"]` | Remove it: `fs_read` already refuses `.env`, `.env.local`, `.env.development` and `.env.production`. For another file, `always_deny = ["fs_read:config/secrets.toml"]` | Suffix globs are not supported; name exact paths |
-| `always_deny = ["fs_write:*/migrations/*"]` | `always_deny = ["fs_write:db/migrations/*", "fs_write:api/migrations/*"]` | One prefix per directory |
-| `always_ask = ["execute_bash:git * --force"]` | `always_ask = ["execute_bash:git push*"]` | Ask for the whole command family; a shell rule is a command prefix |
-| `always_deny = ["execute_bash:*rm -rf*"]` | `always_deny = ["execute_bash:rm *"]` | Each command of a list or pipeline is matched on its own, so the prefix still refuses `cd x && rm -rf y` |
-| `always_deny = ["github_ops:pr_create"]` | `always_deny = ["github_ops"]` | Only `execute_bash`, `fs_read`, `fs_write` and `file_edit` have content; this rule never matched before |
+| `always_deny = ["fs_read:*.env"]` | Remove it: `read_file` already refuses `.env`, `.env.local`, `.env.development` and `.env.production`. For another file, `always_deny = ["read_file:config/secrets.toml"]` | Suffix globs are not supported; name exact paths |
+| `always_deny = ["fs_write:*/migrations/*"]` | `always_deny = ["write_file:db/migrations/*", "write_file:api/migrations/*"]` | One prefix per directory |
+| `always_ask = ["execute_bash:git * --force"]` | `always_ask = ["bash:git push*"]` | Ask for the whole command family; a shell rule is a command prefix |
+| `always_deny = ["execute_bash:*rm -rf*"]` | `always_deny = ["bash:rm *"]` | Each command of a list or pipeline is matched on its own, so the prefix still refuses `cd x && rm -rf y` |
+| `always_deny = ["github_ops:pr_create"]` | `always_deny = ["github_ops"]` | Only `bash`, `read_file`, `write_file` and `edit_file` (and their 2.1 names) have content; this rule never matched before |
 
 Before (2.1; refused by 2.2 when it loads):
 
@@ -42,27 +43,35 @@ After (2.2; every rule is enforced on every call):
 
 ```toml
 [profiles.default.permission_rules]
-always_deny = ["execute_bash:rm *"]
-always_ask = ["execute_bash:git push*"]
+always_deny = ["bash:rm *"]
+always_ask = ["bash:git push*"]
 ```
 
-`always_allow`, `approve_tool`, `/allow` and `/deny` keep their 2.1 patterns.
+The 2.1 names (`execute_bash`, `fs_read`, `fs_write`, `file_edit`) still match
+until 3.0, with one note per process. `always_allow`, `approve_tool`, `/allow`
+and `/deny` keep their 2.1 patterns.
 
 ## Ask rules ask every time
 
 | | 2.1 | 2.2 |
 |---|---|---|
-| `always_ask` content patterns (`execute_bash:git push*`) | Not evaluated per call | Evaluated on every call |
+| `always_ask` content patterns (`bash:git push*`) | Not evaluated per call | Evaluated on every call |
 | `always_ask` and `always_allow` both match | Allow wins; no prompt | Ask wins; you are asked |
 | Session trust (`T`, `/allow`, `/agent`) for a tool with an ask rule | Skips the prompt | Does not; `T` approves that call only |
-| Headless run, ask rule, no flag | Refused | Refused, naming `--approve-tool` |
-| `--approve-tool NAME` or `--always-approve` | Runs | Runs |
+| Headless run, ask rule | Refused | `ask`, background agents and the servers hold the call for a person; `workflow`, `agents run`, `teams run` and `ralph` refuse it, naming `--always-approve` |
+| `--approve-tool NAME` | Runs | Does not answer an ask rule: you are asked, or the call is held |
+| `--always-approve` | Runs | Runs |
 
 ```bash
-# 2.1: --approve-tool fs_write also skipped the ask rule's prompt in the Workspace.
-# 2.2: the Workspace asks on every matching call; in a headless run the flag answers it.
-zavora-cli --approve-tool execute_bash ask "Push the release branch"
+# 2.1: --approve-tool execute_bash also answered the ask rule on `git push`.
+# 2.2: an ask rule is answered by a person, or by --always-approve; the push is
+# held, and `zavora-cli approvals approve 1` then `approvals resume` runs it.
+zavora-cli ask "Push the release branch"
 ```
+
+An ask rule is a decision you asked to make yourself, so a broad
+`--approve-tool bash` does not waive a narrower `always_ask = ["bash:git push*"]`.
+The same holds for an edit of a protected path ([`SANDBOX.md`](SANDBOX.md)).
 
 ## Kill switch
 
@@ -259,7 +268,7 @@ or a credential assignment reaches the model with the value replaced:
 | The model sees `OPENAI_API_KEY=sk-…` from a configuration file or a command's output | The model sees `OPENAI_API_KEY=[REDACTED:openai-key]`; the file is unchanged |
 | Held-call listings and approval cards show the arguments as they are | They show secrets as `[REDACTED:<kind>]`, say so, and offer no `E` for such a call; name a held call by its number or `id` |
 | `stream-json` tool details and telemetry carry what the tool returned | They carry the redacted text |
-| A write of text the model copied from a result goes through | A write whose new content holds a `[REDACTED:<kind>]` placeholder is refused, so a secret on disk is never replaced by one |
+| A write of text the model copied from a result goes through | A `write_file`, `edit_file` or `apply_patch` whose new content holds a `[REDACTED:<kind>]` placeholder is refused, so those tools never replace a secret on disk with one; a shell command or an MCP tool is not checked ([`GUARDRAIL_POLICY.md`](GUARDRAIL_POLICY.md)) |
 
 To screen less, set `guardrail_tool_result_mode` in your own configuration or
 pass `--guardrail-tool-result-mode` (`ZAVORA_GUARDRAIL_TOOL_RESULT_MODE`); a

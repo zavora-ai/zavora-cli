@@ -9,7 +9,10 @@
 //! | `ask`, `server serve`, `mcp serve` | Not asked unless `--always-approve`: the run holds the call ([`super::held`]), or `mcp serve` asks through elicitation ([`super::mcp`]) |
 //!
 //! Before a person is asked, `--always-approve` and `--approve-tool` answer;
-//! a retry on the host (`unsandboxed: true`) is never answered by a flag alone. `A` remembers the rule the harness offers
+//! `--approve-tool` never answers a call an ask rule covers (`always_ask`,
+//! `require_confirm_tool`, `tool_confirmation_mode = "always"`), which only a
+//! person or `--always-approve` does, as in a run that holds calls; a retry on
+//! the host (`unsandboxed: true`) is never answered by a flag alone. `A` remembers the rule the harness offers
 //! for the call, with the harness's scope (every session for commands and
 //! tools; this session for edits); `T` remembers the same rule for this
 //! session only ([`super::rules`]). A rule never answers a deny or a permission
@@ -51,6 +54,8 @@ pub struct ZavoraPrompter {
     session_rules: Option<(Arc<dyn StandingRuleStore>, RuleOwner)>,
     /// `--allow-unsandboxed`.
     allow_unsandboxed: bool,
+    /// The workspace's protected paths, whose edits a person answers.
+    protected: Option<super::sandbox::ProtectedPaths>,
 }
 
 impl ZavoraPrompter {
@@ -68,7 +73,16 @@ impl ZavoraPrompter {
             person: true,
             session_rules: None,
             allow_unsandboxed: false,
+            protected: None,
         }
+    }
+
+    /// The workspace rooted at `root`: an edit of a protected path there is
+    /// answered only by a person or `--always-approve`.
+    #[must_use]
+    pub fn with_protected_paths(mut self, root: &std::path::Path) -> Self {
+        self.protected = Some(super::sandbox::ProtectedPaths::new(root));
+        self
     }
 
     /// `--allow-unsandboxed`: with an approval flag, a run with nobody to ask
@@ -147,9 +161,37 @@ impl ZavoraPrompter {
                     .any(|name| pattern.matches(name, content.as_deref()))
             })
         };
+        if self.always_approve() {
+            return Some(PromptAnswer::ApproveOnce);
+        }
+        // An ask rule or a protected path waits for a person (or
+        // `--always-approve`) on every surface; a broad `--approve-tool` never
+        // waives a narrower ask rule.
+        if self.person_only(tool, args).is_some() {
+            return None;
+        }
         // 2.1's read-only command shortcut is gone: in the sandbox such
         // commands run unasked anyway, and on the host every command asks.
-        (self.always_approve() || matches(&self.approve_tools)).then_some(PromptAnswer::ApproveOnce)
+        matches(&self.approve_tools).then_some(PromptAnswer::ApproveOnce)
+    }
+
+    /// Why only a person (or `--always-approve`) answers the call, if so: an
+    /// ask rule covers it, or it edits a protected path.
+    fn person_only(&self, tool: &str, args: &Value) -> Option<&'static str> {
+        let asks = |decision: adk_rust::PolicyDecision| {
+            matches!(decision, adk_rust::PolicyDecision::RequireApproval { .. })
+        };
+        if asks(
+            self.policy
+                .decide(&adk_rust::ToolPolicyRequest::new(tool, args.clone())),
+        ) {
+            return Some("matches an ask rule");
+        }
+        let protected = self.protected.as_ref()?;
+        super::sandbox::edit_paths(tool, args)
+            .iter()
+            .any(|path| asks(protected.decide_path(path)))
+            .then_some("edits a protected path")
     }
 
     /// The answer for a retry on the host (`bash` with `unsandboxed: true`):
@@ -305,13 +347,22 @@ impl ApprovalPrompter for ZavoraPrompter {
             return Ok(answer);
         }
         if !self.can_ask() {
-            return Ok(PromptAnswer::Deny {
-                message: Some(format!(
+            let message = if let Some(why) = self.person_only(&tool, &args) {
+                format!(
+                    "Tool '{tool}' {why}, which only a person or --always-approve answers, \
+                     and this run has no one to ask and does not hold calls; run it where you \
+                     can approve it, or start it with --always-approve"
+                )
+            } else {
+                format!(
                     "Tool '{tool}' needs approval (mode: {}), and this run has no one to ask \
                      and does not hold calls; start it with --approve-tool {tool} \
                      or --always-approve, or set a mode that allows it",
                     prompt.mode
-                )),
+                )
+            };
+            return Ok(PromptAnswer::Deny {
+                message: Some(message),
             });
         }
         let agent = agent_label(&prompt.request);
