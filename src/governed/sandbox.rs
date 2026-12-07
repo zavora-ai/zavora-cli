@@ -573,7 +573,9 @@ pub fn unreadable_patch(tool: &str, args: &Value) -> Option<String> {
 pub fn acted_on(directory: &Path, path: &str) -> String {
     let lexical = normalize(&directory.join(path));
     let real = resolve(&lexical);
-    if real == lexical {
+    // Resolving also rewrites the directory itself (`/tmp` to `/private/tmp`,
+    // a drive and `\\?\` prefix on Windows), which is no link in `path`.
+    if real == lexical || real == normalize(&resolve(directory).join(path)) {
         lexical.display().to_string()
     } else {
         format!("{} (a link to {})", lexical.display(), real.display())
