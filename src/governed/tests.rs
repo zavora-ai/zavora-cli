@@ -2283,7 +2283,8 @@ async fn a_call_runs_only_from_the_directory_it_was_held_in() {
     );
     // One decision would answer both calls, in one directory.
     let error = in_root.record_pending(&scope, &request).await.unwrap_err();
-    assert!(error.to_string().contains("/work/r/sub"), "{error}");
+    let held_in = sub.display().to_string();
+    assert!(error.to_string().contains(&held_in), "{error}");
 
     listing
         .decide(&scope, &fingerprint, ToolApproval::approve())
@@ -2298,7 +2299,8 @@ async fn a_call_runs_only_from_the_directory_it_was_held_in() {
     ] {
         let error = refused.unwrap_err().to_string();
         assert!(
-            error.contains("held in /work/r/sub") && error.contains("Resume it from /work/r/sub"),
+            error.contains(&format!("held in {held_in}"))
+                && error.contains(&format!("Resume it from {held_in}")),
             "{error}"
         );
     }
