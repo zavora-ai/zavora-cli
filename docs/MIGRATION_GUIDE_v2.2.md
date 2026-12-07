@@ -211,6 +211,30 @@ always_deny = ["bash:rm -rf*"]
 | `server serve` refuses a call that needs approval; `/v1/ask` answers `200` with the refusal in `answer` | `/v1/ask` answers `409` with `pending_approvals`; decide with `POST /v1/approvals/{id}/approve` or `/deny` (needs `ZAVORA_SERVER_AUTH_TOKEN`) and continue with `POST /v1/sessions/{id}/resume`. Clients that read only `200` responses should handle `409` |
 | `mcp serve` exposes `fs_read`, `fs_write`, `file_edit`, `execute_bash`, `glob`, `grep` and the other built-ins, and refuses unapproved changes | It exposes `read_file`, `write_file`, `edit_file`, `apply_patch`, `glob`, `grep`, `bash` (sandboxed) and the other built-ins; the session's mode decides each call, a client with elicitation is asked, and any other client gets a held call to approve with `zavora-cli --session-id S approvals approve N` |
 
+## Secrets in tool results are redacted
+
+Every build screens tool results for secrets before the model sees them. A file,
+command output or MCP result that holds a provider key, a token, a private key
+or a credential assignment reaches the model with the value replaced:
+
+| 2.1 | 2.2 |
+|---|---|
+| The model sees `OPENAI_API_KEY=sk-…` from a configuration file or a command's output | The model sees `OPENAI_API_KEY=[REDACTED:openai-key]`; the file is unchanged |
+| Held-call listings and approval cards show the arguments as they are | They show secrets as `[REDACTED:<kind>]`, say so, and offer no `E` for such a call; name a held call by its number or `id` |
+| `stream-json` tool details and telemetry carry what the tool returned | They carry the redacted text |
+| A write of text the model copied from a result goes through | A write whose new content holds a `[REDACTED:<kind>]` placeholder is refused, so a secret on disk is never replaced by one |
+
+To screen less, set `guardrail_tool_result_mode` in your own configuration or
+pass `--guardrail-tool-result-mode` (`ZAVORA_GUARDRAIL_TOOL_RESULT_MODE`); a
+project's configuration may only make it stricter:
+
+```toml
+[profiles.default]
+guardrail_tool_result_mode = "observe"
+```
+
+[`GUARDRAIL_POLICY.md`](GUARDRAIL_POLICY.md#secrets-in-tool-results) lists every
+kind detected, what is left alone, and what is not detected.
 
 ## RAG replaces `retrieval_backend`
 

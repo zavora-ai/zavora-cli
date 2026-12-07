@@ -7,6 +7,7 @@ This document captures the GA hardening controls for secret handling, dependency
 - Provider keys come from the environment or the OS credential vault (`zavora-cli setup`); a plaintext `api_key` in a profile is still read but produces a warning.
 - `.env.example` intentionally contains empty provider credential placeholders.
 - Guardrail policies can be configured to block/redact sensitive terms at input/output boundaries.
+- Tool results are screened for secrets before the model and the session see them (`guardrail_tool_result_mode`, default `redact`): provider keys, AWS, GitHub, Slack, Google and Stripe keys, bearer tokens, PEM private keys, credential assignments and connection-string passwords become `[REDACTED:<kind>]`. Held-call listings, approval cards, the `mcp serve` elicitation, `stream-json` tool details, telemetry and logs are redacted the same way, in every mode. A write that would store a placeholder in a file is refused. Detection is best-effort; [`GUARDRAIL_POLICY.md`](GUARDRAIL_POLICY.md#secrets-in-tool-results) lists what is and is not detected.
 - Telemetry events should avoid raw sensitive payload capture; use summarized outcomes where possible.
 - Session database URLs are redacted in CLI output/logging/failed-command telemetry by default; use `--show-sensitive-config` only for controlled local diagnostics.
 

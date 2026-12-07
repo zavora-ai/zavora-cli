@@ -59,6 +59,7 @@ pub(crate) fn base_cfg() -> RuntimeConfig {
         telemetry_path: ".zavora/test-telemetry.jsonl".to_string(),
         guardrail_input_mode: GuardrailMode::Disabled,
         guardrail_output_mode: GuardrailMode::Disabled,
+        guardrail_tool_result_mode: GuardrailMode::Redact,
         guardrail_terms: vec!["secret".to_string(), "password".to_string()],
         guardrail_redact_replacement: "[REDACTED]".to_string(),
         mcp_servers: Vec::new(),

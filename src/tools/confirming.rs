@@ -237,6 +237,9 @@ pub async fn ask_person(agent: &str, action: &str, detail: &str) -> ApprovalDeci
 
 /// [`ask_person`] with the governed core's extra answers: `a` (remember for
 /// every session) and `e` (edit the arguments), and a full-detail view.
+///
+/// Every card passes here, so no card shows a secret: the detail is redacted,
+/// and `e` is offered only for arguments that hold none.
 pub async fn ask_person_card(
     agent: &str,
     action: &str,
@@ -246,6 +249,22 @@ pub async fn ask_person_card(
     if HEADLESS_MODE.load(Ordering::SeqCst) {
         return ApprovalDecision::Deny.into();
     }
+    let (mut detail, mut kinds) = crate::guardrail::secrets::redact(detail);
+    let mut options = options;
+    if let Some(args) = &options.edit_args {
+        let (_, found) = crate::guardrail::secrets::redact(args);
+        if !found.is_empty() {
+            options.edit_args = None;
+            kinds.extend(found);
+        }
+    }
+    if !kinds.is_empty() {
+        detail.push_str(&format!(
+            "\n{}",
+            crate::guardrail::secrets::card_note(&kinds)
+        ));
+    }
+    let detail = detail.as_str();
     let approval_sender = { APPROVAL_SENDER.lock().unwrap().clone() };
     if let Some(sender) = approval_sender {
         let (response_tx, response_rx) = tokio::sync::oneshot::channel();
@@ -927,8 +946,11 @@ impl Tool for ConfirmingTool {
                 // be computed here rather than taken from the model.
                 crate::tools::capability::describe_enable_request(&args)
             } else {
-                crate::text::truncate(&args.to_string(), 300, "…")
+                // Redacted before it is cut, so a cut never leaves part of a secret.
+                let (shown, _) = crate::guardrail::secrets::redact_json(&args);
+                crate::text::truncate(&shown.to_string(), 300, "…")
             };
+            let (detail, _) = crate::guardrail::secrets::redact(&detail);
             let (response_tx, response_rx) = tokio::sync::oneshot::channel();
             if sender
                 .send(ApprovalRequest {

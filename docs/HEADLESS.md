@@ -180,7 +180,7 @@ and the command exits with code `20`. Nothing waits on a terminal.
 | Output | Held calls appear as |
 |---|---|
 | `text` | The answer, then `Held for approval (N):` with one numbered line per call |
-| `json` | `"success": false` and `"pending_approvals": [{"number", "id", "tool", "args", "fingerprint", "requested_at"}]` in the result document |
+| `json` | `"success": false` and `"pending_approvals": [{"number", "id", "tool", "args", "fingerprint", "requested_at"}]` in the result document; an entry whose arguments held a secret adds `"redacted": ["<kind>", ...]` |
 | `stream-json` | The same `pending_approvals` list in the `result` event |
 
 Then, from any process with the same `HOME`, project, profile and session:
@@ -191,6 +191,11 @@ zavora-cli approvals approve 1
 zavora-cli approvals deny 2 --reason "use the staging database"
 zavora-cli approvals resume
 ```
+
+Listings show `args` and `fingerprint` with secrets replaced by
+`[REDACTED:<kind>]` ([`GUARDRAIL_POLICY.md`](GUARDRAIL_POLICY.md#outside-the-model));
+the call itself, and the decision, keep the real arguments. Name such a call by
+its number or `id`: its listed fingerprint is redacted and names nothing.
 
 `approve` and `deny` take the call's number from `list`, its `id` or its
 fingerprint. `resume` continues the session without a new message: approved calls run,

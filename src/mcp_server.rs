@@ -31,6 +31,9 @@ pub struct McpServePolicy {
     rules: PermissionRules,
     approve_tools: Vec<String>,
     policy: Arc<PermissionPolicy>,
+    /// Screens results for secrets (`guardrail_tool_result_mode`) and refuses
+    /// writes of redaction placeholders.
+    secrets: Arc<crate::guardrail::secrets::SecretGuard>,
 }
 
 impl Default for McpServePolicy {
@@ -56,15 +59,35 @@ impl McpServePolicy {
             rules,
             approve_tools,
             policy: Arc::new(policy),
+            secrets: Arc::new(crate::guardrail::secrets::SecretGuard::for_config(
+                None, None,
+            )),
         }
     }
 
     pub fn from_config(cfg: &crate::config::RuntimeConfig, always_approve: bool) -> Self {
-        Self::new(
+        let mut policy = Self::new(
             crate::tool_surface::effective_permission_rules(cfg),
             cfg.approve_tool.clone(),
             always_approve,
-        )
+        );
+        policy.secrets = Arc::new(crate::guardrail::secrets::SecretGuard::for_config(
+            Some(cfg),
+            None,
+        ));
+        policy
+    }
+
+    /// `result` as the client may see it, or the reason it is withheld.
+    fn screened(&self, name: &str, result: Value) -> Result<Value, String> {
+        use adk_guardrail::ToolResultGuardrailResult;
+        match self.secrets.screen_result(name, &result) {
+            ToolResultGuardrailResult::Allow => Ok(result),
+            ToolResultGuardrailResult::Revise { result, .. } => Ok(result),
+            ToolResultGuardrailResult::Withhold { reason, .. } => Err(format!(
+                "tool '{name}' ran, but its result was withheld: {reason}"
+            )),
+        }
     }
 
     /// The arguments a call runs with, or the reason it is refused.
@@ -85,7 +108,8 @@ impl McpServePolicy {
             "mcp-serve",
             "mcp-serve",
             adk_rust::ApprovalScope::new("zavora-cli", "mcp-client", "mcp-serve"),
-        );
+        )
+        .with_screen(self.secrets.as_ref());
         let call_id = format!(
             "mcp-serve-{}",
             NEXT_CALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -215,15 +239,23 @@ impl ServerHandler for ZavoraMcpServer {
 
             match tool.execute(ctx, args).await {
                 Ok(result) => {
+                    let failed = result.get("error").is_some()
+                        || result.get("status").and_then(Value::as_str) == Some("error");
+                    let result = match self.policy.screened(&tool_name, result) {
+                        Ok(result) => result,
+                        Err(withheld) => {
+                            return Ok(
+                                CallToolResult::error(vec![ContentBlock::text(withheld)]).into()
+                            );
+                        }
+                    };
                     let text = if result.is_string() {
                         result.as_str().unwrap_or("").to_string()
                     } else {
                         serde_json::to_string_pretty(&result).unwrap_or_default()
                     };
                     // Built-in tools report failure in their JSON rather than as
-                    // `Err`; MCP clients read `isError`, so translate it.
-                    let failed = result.get("error").is_some()
-                        || result.get("status").and_then(Value::as_str) == Some("error");
+                    // `Err`; MCP clients read `isError`, so `failed` translates it.
                     // rmcp 3 lets call_tool answer with a completed result, a
                     // request for client input, or a task handle. These tools
                     // always run to completion here, so the result converts
@@ -236,7 +268,18 @@ impl ServerHandler for ZavoraMcpServer {
                     }
                     .into())
                 }
-                Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(e.to_string())]).into()),
+                // A tool's error can quote what it read, so it is screened too.
+                Err(e) => {
+                    let text = match self
+                        .policy
+                        .screened(&tool_name, Value::String(e.to_string()))
+                    {
+                        Ok(Value::String(text)) => text,
+                        Ok(other) => other.to_string(),
+                        Err(withheld) => withheld,
+                    };
+                    Ok(CallToolResult::error(vec![ContentBlock::text(text)]).into())
+                }
             }
         }
     }

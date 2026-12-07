@@ -759,3 +759,40 @@ fn the_governed_core_settings_file_is_a_project_input_whose_change_asks_again() 
     let second = inventory_of(dir.path());
     assert_ne!(first.fingerprint["hooks"], second.fingerprint["hooks"]);
 }
+
+/// Tool results are screened by default (`redact`): a project may make that
+/// stricter (`block`), never looser, while your own configuration may turn it
+/// down to `observe` or `disabled`.
+#[test]
+fn a_project_can_only_tighten_the_tool_result_guardrail() {
+    use crate::cli::GuardrailMode;
+    let workspace = Path::new("/work/repo");
+    let merge = |user: &str, project: &str| {
+        let user = profile(&if user.is_empty() {
+            String::new()
+        } else {
+            format!("guardrail_tool_result_mode = \"{user}\"")
+        });
+        let project = profile(&format!("guardrail_tool_result_mode = \"{project}\""));
+        let (merged, ignored) = crate::config::tighten_project_profile(user, project, workspace);
+        (
+            merged.guardrail_tool_result_mode,
+            ignored.contains(&"guardrail_tool_result_mode".to_string()),
+        )
+    };
+    // Unset means `redact`: `observe` and `disabled` would loosen it.
+    assert_eq!(merge("", "observe"), (None, true));
+    assert_eq!(merge("", "disabled"), (None, true));
+    assert_eq!(merge("", "redact"), (Some(GuardrailMode::Redact), false));
+    assert_eq!(merge("", "block"), (Some(GuardrailMode::Block), false));
+    assert_eq!(merge("block", "redact"), (Some(GuardrailMode::Block), true));
+    // Your own `observe` or `disabled` stands until a project asks for more.
+    assert_eq!(
+        merge("disabled", "observe"),
+        (Some(GuardrailMode::Observe), false)
+    );
+    assert_eq!(
+        merge("observe", "disabled"),
+        (Some(GuardrailMode::Observe), true)
+    );
+}

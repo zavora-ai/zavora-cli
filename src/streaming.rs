@@ -193,6 +193,19 @@ pub fn event_text(event: &Event) -> String {
     }
 }
 
+/// The event's text as a client sees it. Live tool output (a tool-progress
+/// chunk, such as `bash` stdout while the command runs) reaches the client
+/// before the tool-result guardrail runs, so it is redacted here; the result
+/// the model gets is screened by the guardrail itself.
+pub fn shown_text(event: &Event) -> String {
+    let text = event_text(event);
+    if event.tool_progress_stream().is_some() {
+        crate::guardrail::secrets::redact(&text).0
+    } else {
+        text
+    }
+}
+
 pub fn extract_tool_failure_message(response: &Value) -> Option<String> {
     if let Some(message) = response.get("error").and_then(Value::as_str) {
         return Some(message.to_string());
@@ -234,8 +247,10 @@ pub fn emit_tool_lifecycle_events(event: &Event, telemetry: &TelemetrySink) {
             Part::FunctionResponse {
                 function_response, ..
             } => {
+                // Logs and telemetry never carry a secret, in any mode.
                 if let Some(error_message) =
                     extract_tool_failure_message(&function_response.response)
+                        .map(|message| crate::guardrail::secrets::redact(&message).0)
                 {
                     tracing::warn!(
                         tool = %function_response.name,
@@ -303,7 +318,7 @@ pub async fn run_prompt(
                 continue;
             }
         };
-        let text = event_text(&event);
+        let text = shown_text(&event);
 
         tracing::debug!(
             author = %event.author,
@@ -390,7 +405,10 @@ pub async fn run_prompt_to_ui(
         if let Some(content) = event.content() {
             for part in &content.parts {
                 match part {
+                    // Details are redacted before they are cut, so a cut never
+                    // leaves part of a secret, whatever the tool-result mode.
                     Part::FunctionCall { name, args, id, .. } if name != "transfer_to_agent" => {
+                        let (args, _) = crate::guardrail::secrets::redact_json(args);
                         let detail = crate::text::truncate(&args.to_string(), 140, "…");
                         let _ = tx.send(UiEvent::ToolStarted {
                             call_id: id.clone(),
@@ -404,9 +422,15 @@ pub async fn run_prompt_to_ui(
                         ..
                     } => {
                         let failure = extract_tool_failure_message(&function_response.response);
-                        let detail = failure.clone().unwrap_or_else(|| {
-                            crate::text::truncate(&function_response.response.to_string(), 140, "…")
-                        });
+                        let detail = match &failure {
+                            Some(message) => crate::guardrail::secrets::redact(message).0,
+                            None => {
+                                let (response, _) = crate::guardrail::secrets::redact_json(
+                                    &function_response.response,
+                                );
+                                crate::text::truncate(&response.to_string(), 140, "…")
+                            }
+                        };
                         let _ = tx.send(UiEvent::ToolFinished {
                             call_id: id.clone(),
                             name: function_response.name.clone(),
@@ -418,7 +442,7 @@ pub async fn run_prompt_to_ui(
                 }
             }
         }
-        let text = event_text(&event);
+        let text = shown_text(&event);
         let delta = tracker.ingest_parts(
             &event.author,
             &text,
@@ -491,7 +515,7 @@ pub async fn run_prompt_streaming(
                 continue;
             }
         };
-        let text = event_text(&event);
+        let text = shown_text(&event);
 
         if event.author == "user" {
             continue;
@@ -578,8 +602,10 @@ pub async fn run_prompt_streaming(
                                             if let Some(text) =
                                                 args_obj.get("text").and_then(|v| v.as_str())
                                             {
+                                                let (text, _) =
+                                                    crate::guardrail::secrets::redact(text);
                                                 let preview =
-                                                    crate::text::truncate(text, 50, "...");
+                                                    crate::text::truncate(&text, 50, "...");
                                                 Some(format!("Storing: {}", preview))
                                             } else {
                                                 Some("Storing memory".to_string())

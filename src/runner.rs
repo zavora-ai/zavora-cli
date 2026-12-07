@@ -10,6 +10,7 @@ use anyhow::{Context, Result};
 use serde_json::json;
 
 use crate::config::RuntimeConfig;
+use crate::guardrail::secrets::{SecretGuard, guardrail_set};
 use crate::provider::{resolve_model, resolve_planner_model};
 use crate::session::{build_session_service, ensure_session_exists};
 use crate::telemetry::TelemetrySink;
@@ -46,6 +47,7 @@ fn safe_agent_tool_name(name: &str) -> String {
 fn build_configured_subagents(
     runtime_cfg: Option<&RuntimeConfig>,
     tools: &[Arc<dyn Tool>],
+    secret_guard: &Arc<SecretGuard>,
 ) -> Vec<ConfiguredSubagent> {
     let Some(cfg) = runtime_cfg.filter(|cfg| cfg.agent_name == "default") else {
         return Vec::new();
@@ -103,7 +105,8 @@ fn build_configured_subagents(
             )
             .instruction(instruction)
             .model(model)
-            .tool_execution_strategy(adk_rust::ToolExecutionStrategy::Auto);
+            .tool_execution_strategy(adk_rust::ToolExecutionStrategy::Auto)
+            .tool_guardrails(guardrail_set(secret_guard));
         for tool in scoped_tools {
             builder = builder.tool(tool);
         }
@@ -311,6 +314,9 @@ fn build_worker_agent(
     role: WorkerRole,
 ) -> Result<Arc<dyn Agent>> {
     let governed = crate::governance::GOVERNED_CORE && role == WorkerRole::Root;
+    // Every agent that runs tools screens their results for secrets before its
+    // model sees them; the governed worker gets the same guard from its builder.
+    let secret_guard = Arc::new(SecretGuard::for_config(runtime_cfg, telemetry));
     let instruction = if let Some(cfg) = runtime_cfg {
         let os_name = std::env::consts::OS;
         let cwd = std::env::current_dir()
@@ -488,7 +494,9 @@ fn build_worker_agent(
     let search_subagent = build_search_subagent_for_provider(runtime_cfg, model.clone());
     let mut capability_subagents = runtime_cfg
         .filter(|cfg| cfg.agent_name == "default")
-        .map(|_| crate::agents::capability::build_specialist_agents(model.clone(), tools))
+        .map(|_| {
+            crate::agents::capability::build_specialist_agents(model.clone(), tools, &secret_guard)
+        })
         .transpose()?
         .unwrap_or_default();
     if let Some(cfg) = runtime_cfg {
@@ -501,7 +509,7 @@ fn build_worker_agent(
         capability_subagents.retain(|agent| !overridden.contains(agent.name()));
         capability_subagents.retain(|agent| crate::config::child_agent_allowed(cfg, agent.name()));
     }
-    let configured_subagents = build_configured_subagents(runtime_cfg, tools);
+    let configured_subagents = build_configured_subagents(runtime_cfg, tools, &secret_guard);
 
     // Property 3: a name the prompt advertises must be a name the runtime can
     // serve. The v2 prompt advertised three workflow agents that were never
@@ -706,7 +714,8 @@ fn build_worker_agent(
             .model(model)
             .tool_confirmation_policy(tool_confirmation_policy)
             .tool_timeout(tool_timeout)
-            .tool_execution_strategy(adk_rust::ToolExecutionStrategy::Auto);
+            .tool_execution_strategy(adk_rust::ToolExecutionStrategy::Auto)
+            .tool_guardrails(guardrail_set(&secret_guard));
         if let Some(max_turns) = runtime_cfg.and_then(|cfg| cfg.agent_max_turns) {
             builder = builder.max_iterations(max_turns.max(1));
         }

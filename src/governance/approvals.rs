@@ -148,9 +148,11 @@ impl ApprovalHandler {
                  --always-approve, or set a mode that allows it"
             ));
         } else {
-            let detail = content
-                .clone()
-                .unwrap_or_else(|| crate::text::truncate(&request.args.to_string(), 300, "…"));
+            // Redacted before it is cut, so a cut never leaves part of a secret.
+            let detail = content.clone().unwrap_or_else(|| {
+                let (shown, _) = crate::guardrail::secrets::redact_json(&request.args);
+                crate::text::truncate(&shown.to_string(), 300, "…")
+            });
             // Team members are plain agents with no standing rules: a person
             // may approve once, trust the tool for the session, or edit the call.
             let answer = confirming::ask_person_card(
@@ -257,9 +259,10 @@ impl adk_rust::ToolConfirmationHandler for ApprovalHandler {
         } else if !can_ask {
             ApprovalDecision::Deny
         } else {
+            let (shown, _) = crate::guardrail::secrets::redact_json(&request.args);
             let detail = format!(
                 "{reason} (this approval covers this call only)\n{}",
-                crate::text::truncate(&request.args.to_string(), 300, "…")
+                crate::text::truncate(&shown.to_string(), 300, "…")
             );
             confirming::ask_person(&agent, &tool, &detail).await
         };

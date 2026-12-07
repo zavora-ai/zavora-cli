@@ -438,12 +438,35 @@ impl MockAnthropic {
                     "message_start",
                     serde_json::json!({ "type": "message_start", "message": { "id": "msg", "type": "message", "role": "assistant", "model": "mock", "content": [], "stop_reason": null, "stop_sequence": null, "usage": { "input_tokens": 1, "output_tokens": 1 } } }),
                 );
-                if body.contains("held.txt") {
+                if body.contains("held.txt") || body.contains("deploy-notes.txt") {
                     sse += &text(if body.contains("tool_result") {
                         "done"
                     } else {
                         Self::NOT_RESUMED
                     });
+                } else if body.contains("store the deploy key") {
+                    // A held edit whose content carries a key.
+                    let input = serde_json::json!({
+                        "path": "deploy-notes.txt",
+                        "content": format!("OPENAI_API_KEY={}\n", deploy_key()),
+                    })
+                    .to_string();
+                    sse += &event(
+                        "content_block_start",
+                        serde_json::json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "tool_use", "id": "toolu_secret", "name": "write_file", "input": {} } }),
+                    );
+                    sse += &event(
+                        "content_block_delta",
+                        serde_json::json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "input_json_delta", "partial_json": input } }),
+                    );
+                    sse += &event(
+                        "content_block_stop",
+                        serde_json::json!({ "type": "content_block_stop", "index": 0 }),
+                    );
+                    sse += &event(
+                        "message_delta",
+                        serde_json::json!({ "type": "message_delta", "delta": { "stop_reason": "tool_use", "stop_sequence": null }, "usage": { "output_tokens": 1 } }),
+                    );
                 } else if body.contains("write the file") {
                     count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     sse += &event(
@@ -497,6 +520,23 @@ impl MockAnthropic {
             .cloned()
             .unwrap_or_default()
     }
+}
+
+/// A key-shaped value made at run time, so no key-shaped literal sits in the
+/// repository.
+#[cfg(feature = "governed-core")]
+fn deploy_key() -> String {
+    const ALNUM: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let body: String = (0..46)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ALNUM[(state % ALNUM.len() as u64) as usize] as char
+        })
+        .collect();
+    format!("sk-{body}Q7")
 }
 
 #[cfg(feature = "governed-core")]
@@ -1203,4 +1243,67 @@ fn mcp_serve_asks_a_client_that_supports_elicitation() {
         );
         assert_eq!(home.path().join(file).exists(), runs, "{file}");
     }
+}
+
+/// `server serve` lists a held call whose arguments carry a key with the key
+/// redacted, in the `409` and in `GET /v1/approvals`, and says so; approved by
+/// its id, the call writes the real value, and nothing the server logs carries
+/// the key.
+#[cfg(feature = "governed-core")]
+#[test]
+fn the_server_lists_a_held_call_with_its_secrets_redacted() {
+    use serde_json::json;
+    let home = tempfile::tempdir().unwrap();
+    let mock = MockAnthropic::start();
+    let server = ServerUnderTest::start(home.path(), &mock.url);
+    let key = deploy_key();
+    let hidden = |text: &str| text.replace(&key, "<secret>");
+
+    let (status, body) = server.authed(
+        "POST",
+        "/v1/ask",
+        Some(json!({ "prompt": "store the deploy key", "session_id": "secret" })),
+    );
+    assert_eq!(status, 409, "{}", hidden(&body.to_string()));
+    let held = &body["pending_approvals"][0];
+    assert_eq!(
+        held["args"]["content"],
+        "OPENAI_API_KEY=[REDACTED:openai-key]\n"
+    );
+    assert_eq!(held["redacted"], json!(["openai-key"]));
+    assert!(
+        !body.to_string().contains(&key),
+        "{}",
+        hidden(&body.to_string())
+    );
+    let id = held["id"].as_str().expect("an id").to_string();
+
+    let (status, listed) = server.authed("GET", "/v1/approvals?session_id=secret", None);
+    assert_eq!(status, 200);
+    assert_eq!(listed["pending_approvals"][0]["id"], id.as_str());
+    assert!(
+        !listed.to_string().contains(&key),
+        "{}",
+        hidden(&listed.to_string())
+    );
+
+    let (status, _) = server.authed(
+        "POST",
+        &format!("/v1/approvals/{id}/approve"),
+        Some(json!({ "session_id": "secret" })),
+    );
+    assert_eq!(status, 200);
+    let (status, body) = server.authed("POST", "/v1/sessions/secret/resume", None);
+    assert_eq!(status, 200, "{}", hidden(&body.to_string()));
+    assert_eq!(body["answer"], "done");
+    assert_eq!(
+        std::fs::read_to_string(home.path().join("deploy-notes.txt")).unwrap_or_default(),
+        format!("OPENAI_API_KEY={key}\n"),
+        "a tool writes what it is asked to write"
+    );
+    assert!(
+        !server.stderr().contains(&key),
+        "{}",
+        hidden(&server.stderr())
+    );
 }

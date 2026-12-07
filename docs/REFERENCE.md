@@ -105,6 +105,7 @@ The output and input options (`-o`, `-f`, `--stdin`, `--no-stdin`,
 | `--telemetry-enabled true\|false` | `ZAVORA_TELEMETRY_ENABLED` | `telemetry_enabled` | `true` |
 | `--telemetry-path PATH` | `ZAVORA_TELEMETRY_PATH` | `telemetry_path` | `.zavora/telemetry/events.jsonl` |
 | `--guardrail-input-mode`, `--guardrail-output-mode` | `ZAVORA_GUARDRAIL_INPUT_MODE`, `ZAVORA_GUARDRAIL_OUTPUT_MODE` | `guardrail_input_mode`, `guardrail_output_mode` | `disabled` |
+| `--guardrail-tool-result-mode redact\|block\|observe\|disabled` | `ZAVORA_GUARDRAIL_TOOL_RESULT_MODE` | `guardrail_tool_result_mode` | `redact`: secrets in tool results become `[REDACTED:<kind>]` before the model sees them; see [`GUARDRAIL_POLICY.md`](GUARDRAIL_POLICY.md#secrets-in-tool-results) |
 | `--guardrail-term T` (repeatable), `--guardrail-redact-replacement S` | `ZAVORA_GUARDRAIL_TERM`, `ZAVORA_GUARDRAIL_REDACT_REPLACEMENT` | `guardrail_terms`, `guardrail_redact_replacement` | built-in terms, `[REDACTED]` |
 | `--max-prompt-chars N` | `ZAVORA_MAX_PROMPT_CHARS` | `max_prompt_chars` | 256000 (0 removes the limit) |
 | `--log-filter FILTER` | `RUST_LOG` | — | `error`; logs go to stderr |
@@ -135,7 +136,8 @@ At the top level of `~/.zavora/config.toml` (ignored in a project's file):
 A trusted project's `.zavora/config.toml` cannot set `approve_tool`,
 `permission_rules.always_allow`, `api_key`, `ollama_host`, `trusted_folders`, or
 an MCP server's `auth_bearer_env`/`oauth`; can set `tool_confirmation_mode`, `mode` and the
-guardrail modes only to something stricter, and `session_db_url`,
+guardrail modes only to something stricter (for `guardrail_tool_result_mode`, stricter
+than `redact` unless your own configuration chose less), and `session_db_url`,
 `telemetry_path` and `retrieval_doc_path` only inside the project, and `rag_store`
 only to `project`, `user`, or a directory inside the project. The full
 table is in [`FOLDER_TRUST.md`](FOLDER_TRUST.md#a-trusted-folders-configuration-only-tightens).

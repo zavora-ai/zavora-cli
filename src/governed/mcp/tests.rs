@@ -243,3 +243,87 @@ async fn approve_tool_answers_the_mode_without_holding() {
     assert!(dir.path().join("named.txt").exists());
     assert!(mcp.pending().await.unwrap().is_empty());
 }
+
+/// A key-shaped value made at run time.
+fn generated_key(seed: u64) -> String {
+    const ALNUM: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let body: String = (0..46)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ALNUM[(state % ALNUM.len() as u64) as usize] as char
+        })
+        .collect();
+    format!("sk-{body}Q7")
+}
+
+/// Results reach an MCP client screened as a model's are, a placeholder is
+/// never written, and the elicitation shows the arguments redacted.
+#[tokio::test]
+async fn clients_get_results_with_secrets_redacted() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = generated_key(9);
+    std::fs::write(
+        dir.path().join("settings.yaml"),
+        format!("openai_api_key: {key}\n"),
+    )
+    .unwrap();
+    let mcp = server(dir.path(), &cfg_in(WorkMode::Ask, "secrets"));
+    let (text, failed) = mcp
+        .call("read_file", json!({ "path": "settings.yaml" }), false)
+        .await;
+    assert!(!failed && text.contains("[REDACTED:openai-key]") && !text.contains(&key));
+
+    let (text, failed) = mcp
+        .call(
+            "write_file",
+            json!({ "path": "out.txt", "content": "openai_api_key: [REDACTED:openai-key]" }),
+            false,
+        )
+        .await;
+    assert!(failed && text.contains("redaction placeholder"), "{text}");
+    assert!(
+        mcp.pending().await.unwrap().is_empty(),
+        "a refused write was held"
+    );
+    assert!(!dir.path().join("out.txt").exists());
+
+    let mut blocking = cfg_in(WorkMode::Ask, "secrets-block");
+    blocking.guardrail_tool_result_mode = crate::cli::GuardrailMode::Block;
+    let mcp = server(dir.path(), &blocking);
+    let (text, failed) = mcp
+        .call("read_file", json!({ "path": "settings.yaml" }), false)
+        .await;
+    assert!(
+        failed && text.contains("withheld: the result contains openai-key") && !text.contains(&key)
+    );
+
+    let request = adk_rust::ToolConfirmationRequest::new(
+        "write_file",
+        json!({ "path": "deploy.txt", "content": format!("OPENAI_API_KEY={key}\n") }),
+    );
+    let prompt = adk_harness::ApprovalPrompt {
+        rendered: adk_harness::RenderedCall::render(
+            &request,
+            &adk_harness::IsolationStatus::Host,
+            adk_harness::RENDERED_CALL_MAX_BYTES,
+        ),
+        request,
+        kind: adk_harness::ToolKind::Read,
+        mode: adk_harness::HarnessMode::Ask,
+        isolation: adk_harness::IsolationStatus::Host,
+        suggestions: Vec::new(),
+    };
+    let message = elicitation_message(&prompt);
+    assert!(!message.contains(&key));
+    assert!(
+        message.contains("OPENAI_API_KEY=[REDACTED:openai-key]"),
+        "{message}"
+    );
+    assert!(
+        message.contains("Contains a redacted credential (openai-key)"),
+        "{message}"
+    );
+}

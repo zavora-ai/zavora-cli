@@ -15,6 +15,10 @@
 //! Arguments from the client never approve anything: `approved` and
 //! `allow_dangerous` are removed before the call is decided, and the harness
 //! tools have no approval argument.
+//!
+//! Results reach the client screened for secrets by `guardrail_tool_result_mode`,
+//! as a model's results are, and the elicitation message shows the call's
+//! arguments with secrets redacted.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -37,6 +41,7 @@ use serde_json::{Value, json};
 use super::prompter::ZavoraPrompter;
 use crate::config::RuntimeConfig;
 use crate::governance::rules::PermissionPolicy;
+use crate::guardrail::secrets::SecretGuard;
 
 /// The tools an MCP client never sees: changing the mode is the operator's
 /// decision, and `harness_help` describes the model's loop.
@@ -109,7 +114,8 @@ impl ElicitingPrompter {
     }
 }
 
-/// The text the client's user sees for a held call.
+/// The text the client's user sees for a held call, with secrets in its
+/// arguments redacted.
 pub fn elicitation_message(prompt: &ApprovalPrompt) -> String {
     let unsandboxed = prompt.request.tool_name == "bash"
         && prompt
@@ -118,22 +124,27 @@ pub fn elicitation_message(prompt: &ApprovalPrompt) -> String {
             .get("unsandboxed")
             .and_then(Value::as_bool)
             == Some(true);
+    // The whole body is shown, which is what lets a truncated call be approved.
+    let view = super::prompter::redacted_view(prompt);
     let mut message = format!(
         "Zavora asks to run {} (mode: {}).\n\n{}\n{}",
-        prompt.request.tool_name,
-        prompt.mode,
-        prompt.rendered.title,
-        // The whole body is shown, which is what lets a truncated call be approved.
-        prompt.rendered.expand()
+        prompt.request.tool_name, prompt.mode, view.title, view.body
     );
     if unsandboxed {
         message.push_str(
             "\n\nOUTSIDE THE SANDBOX: this runs on the host with the server user's permissions \
              and network.",
         );
-        if let Some(reason) = prompt.request.args.get("reason").and_then(Value::as_str) {
+        if let Some(reason) = view.args.get("reason").and_then(Value::as_str) {
             message.push_str(&format!("\nWhy: {reason}"));
         }
+    }
+    if !view.kinds.is_empty() {
+        message.push_str(&format!(
+            "\n\nContains a redacted credential ({}): the call runs with the real value, which \
+             is not shown here.",
+            crate::guardrail::secrets::kind_list(&view.kinds)
+        ));
     }
     message.push_str("\n\nSet approve to true and accept to run this call once.");
     message
@@ -209,6 +220,8 @@ pub struct GovernedMcpServer {
     /// Whether the session was made for this process, rather than named with
     /// `--session-id`: its held calls end with the process.
     per_process: bool,
+    /// Screens results for secrets and refuses writes of redaction placeholders.
+    secrets: Arc<SecretGuard>,
 }
 
 impl GovernedMcpServer {
@@ -301,6 +314,7 @@ impl GovernedMcpServer {
         eliciting: Option<Arc<ElicitingPrompter>>,
         tool_timeout: Duration,
     ) -> Self {
+        let secrets = Arc::new(SecretGuard::for_config(Some(&cfg), None));
         let tools = harness
             .runtime()
             .toolset()
@@ -326,6 +340,7 @@ impl GovernedMcpServer {
             eliciting,
             tool_timeout,
             per_process: false,
+            secrets,
         }
     }
 
@@ -355,7 +370,9 @@ impl GovernedMcpServer {
         };
         let invocation_id = format!("mcp-{}", uuid_like());
         let function_call_id = format!("mcp-call-{}", uuid_like());
-        let gate = ToolGate::new(&config, &self.agent_name, &invocation_id, self.scope());
+        // The write-back check: a placeholder from a redacted result is never written.
+        let gate = ToolGate::new(&config, &self.agent_name, &invocation_id, self.scope())
+            .with_screen(self.secrets.as_ref());
         let acting = gate.acting_context().clone();
         let call = GovernedCall::for_tool(tool.as_ref(), function_call_id.as_str(), args);
         let (mut args, confirmation) = match adk_rust::authorize_tool_call(&gate, call).await {
@@ -390,15 +407,24 @@ impl GovernedMcpServer {
         });
         match tokio::time::timeout(self.tool_timeout, tool.execute(ctx, args)).await {
             Ok(Ok(result)) => {
+                let failed = result.get("error").is_some()
+                    || result.get("status").and_then(Value::as_str) == Some("error");
+                let result = match self.screened(name, result) {
+                    Ok(result) => result,
+                    Err(withheld) => return (withheld, true),
+                };
                 let text = match result.as_str() {
                     Some(text) => text.to_string(),
                     None => serde_json::to_string_pretty(&result).unwrap_or_default(),
                 };
-                let failed = result.get("error").is_some()
-                    || result.get("status").and_then(Value::as_str) == Some("error");
                 (text, failed)
             }
-            Ok(Err(error)) => (error.to_string(), true),
+            // A tool's error can quote what it read, so it is screened too.
+            Ok(Err(error)) => match self.screened(name, Value::String(error.to_string())) {
+                Ok(Value::String(text)) => (text, true),
+                Ok(other) => (other.to_string(), true),
+                Err(withheld) => (withheld, true),
+            },
             Err(_) => (
                 format!(
                     "tool '{name}' did not finish within {}s",
@@ -406,6 +432,19 @@ impl GovernedMcpServer {
                 ),
                 true,
             ),
+        }
+    }
+
+    /// `result` as the client may see it: by `guardrail_tool_result_mode`,
+    /// with secrets redacted, or withheld (`Err` with the reason).
+    fn screened(&self, name: &str, result: Value) -> std::result::Result<Value, String> {
+        use adk_guardrail::ToolResultGuardrailResult;
+        match self.secrets.screen_result(name, &result) {
+            ToolResultGuardrailResult::Allow => Ok(result),
+            ToolResultGuardrailResult::Revise { result, .. } => Ok(result),
+            ToolResultGuardrailResult::Withhold { reason, .. } => Err(format!(
+                "tool '{name}' ran, but its result was withheld: {reason}"
+            )),
         }
     }
 

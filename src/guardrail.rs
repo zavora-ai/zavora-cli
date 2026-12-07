@@ -5,6 +5,8 @@ use crate::cli::GuardrailMode;
 use crate::config::RuntimeConfig;
 use crate::telemetry::TelemetrySink;
 
+pub mod secrets;
+
 pub const DEFAULT_GUARDRAIL_TERMS: &[&str] = &[
     "password",
     "secret",
