@@ -301,12 +301,18 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
   a standing path prefix that is not a directory needs the path inside the
   workspace without `..`; a multi-file patch is answered only by a pattern
   naming `apply_patch` or a standing directory rule covering every file.
-- Zavora's protected names (`.zavora/`, `.agents/`, `.mcp.json`, `GEMINI.md`,
-  and the rest of `docs/SANDBOX.md`'s list) are protected in every directory of
-  the workspace, not only at its root: Zavora reads them from the directory it
-  starts in. Edits of a subdirectory's `.zavora/` ask, its `.zavora/rag/` is
-  refused, the sandbox keeps existing ones read-only four directories deep, and
-  on macOS a command cannot create one at any depth or in any case.
+- Zavora's configuration names (`.zavora/`, `.agents/`, `.mcp.json`,
+  `GEMINI.md`, and the rest of `docs/SANDBOX.md`'s list) are protected from the
+  file tools in every directory of the workspace, not only at its root: Zavora
+  reads them from the directory it starts in. Edits of a subdirectory's
+  `.zavora/` ask, and its `.zavora/rag/` is refused.
+- The sandbox no longer refuses commands that write Zavora's configuration
+  names, at the root or below it, so `git checkout`, `git pull`, `git stash
+  pop` and `tar -x` work on repositories that track a `GEMINI.md`, `.mcp.json`
+  or `.agents/` (D29): folder trust decides what a run loads. It keeps the
+  root's `.zavora/` and the harness's names read-only, and on macOS a command
+  that writes one is stopped (`Killed: 9`, exit 137) instead of reporting
+  success with files missing.
 - A trusted project's `[sandbox] extra_read` may name only paths inside the
   project; a path outside it (`~/`, absolute, `..`, or a link that leads out)
   is ignored and named, so a cloned repository cannot grant reads of your

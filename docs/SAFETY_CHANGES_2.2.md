@@ -33,7 +33,7 @@ has every setting with before and after examples, and
 | | macOS | Linux | Windows |
 |---|---|---|---|
 | Sandbox | Seatbelt, built in | bubblewrap: install it (`sudo apt install bubblewrap`); on Ubuntu 24.04 also `sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0` | Restricted token through Git for Windows' `sh` |
-| Commands in BUILD | Run without asking; creating a missing protected path (`.agents/`, `.mcp.json`, ...) is refused | Ask until the project's protected paths (`.git`, `.adk`, `.agents`, `.mcp.json`, `AGENTS.md`, ...) exist, in BUILD and AUTO; `/sandbox` names them and the one command that creates them | Always ask: the restricted token does not confine reads or the network |
+| Commands in BUILD | Run without asking; writing a root-level protected path (`.zavora/`, `AGENTS.md`, ...) stops the command | Ask until the root's protected paths (`.git`, `.adk`, `.zavora`, `AGENTS.md`, ...) exist, in BUILD and AUTO; `/sandbox` names them and the one command that creates them | Always ask: the restricted token does not confine reads or the network |
 | Without a working sandbox | — | No shell for the assistant; file tools still work. `--no-sandbox` runs commands on the host, each asking | Same as Linux |
 | Network inside a command | Off | Off | Open (not confined) |
 

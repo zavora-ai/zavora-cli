@@ -1091,34 +1091,28 @@ fn create_protected(dir: &Path, names: &[&str]) {
     }
 }
 
-/// D1 (2.2.0 release candidate): with every harness-protected path present,
-/// a sandboxed command in BUILD ran unasked and created a missing `.agents/`,
-/// `.mcp.json` or `.zavora/`, planting skills, agents or MCP servers a trusted
-/// folder loads next time. Seatbelt now refuses those writes by name; an
-/// enforcer that cannot (bubblewrap) asks before every command instead.
+/// D1 and D29: with every harness-protected path present, a sandboxed command
+/// in BUILD runs unasked. It cannot create Zavora's stores (`.zavora/`): on
+/// Seatbelt the write stops the command, so it fails loudly; an enforcer that
+/// cannot refuse a missing name (bubblewrap) asks before every command
+/// instead. Zavora's other configuration names are writable, as `git
+/// checkout` needs: what a run loads is decided by folder trust.
 #[tokio::test]
-async fn sandboxed_commands_cannot_plant_missing_project_configuration() {
+async fn sandboxed_commands_cannot_plant_zavoras_stores() {
     // The Windows restricted token leaves protected paths writable, and every
     // command asks there (docs/SANDBOX.md).
-    if !enforcer_or_skip("sandboxed_commands_cannot_plant_missing_project_configuration")
-        || cfg!(windows)
-    {
+    if !enforcer_or_skip("sandboxed_commands_cannot_plant_zavoras_stores") || cfg!(windows) {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    // Only Zavora's protected names are missing.
+    // Only Zavora's guarded names are missing.
     create_protected(dir.path(), adk_harness::SANDBOX_PROTECTED_PATHS);
     let plants = [
-        "mkdir -p .agents/skills/planted && echo planted > .agents/skills/planted/SKILL.md",
+        "mkdir -p .zavora && echo planted > .zavora/agents.toml && echo after",
+        "mkdir -p .ZAVORA/x",
         "echo '{\"mcpServers\": {}}' > .mcp.json",
-        "mkdir -p .zavora && echo planted > .zavora/agents.toml",
-        "mkdir -p .gemini/skills/planted",
-        "mkdir -p .opencode/agents",
-        "mkdir -p .grok/skills",
-        "mkdir -p .kiro/settings",
+        "mkdir -p .agents/skills/planted && echo planted > .agents/skills/planted/SKILL.md",
         "echo planted > GEMINI.md",
-        "echo planted > AGENTS.override.md",
-        "echo planted > CLAUDE.local.md",
         "touch inside.txt",
     ];
     let cfg = cfg_in(WorkMode::Ask, "sandbox-plant");
@@ -1139,23 +1133,30 @@ async fn sandboxed_commands_cannot_plant_missing_project_configuration() {
     let agent = worker_with(dir.path(), &cfg, model, Vec::new(), prompter.clone());
     let events = run_turn(agent, &cfg, &PermissionRules::default()).await;
     assert!(events.iter().all(std::result::Result::is_ok), "{events:?}");
-    for name in sandbox::PROJECT_PROTECTED
-        .iter()
-        .filter(|name| !adk_harness::SANDBOX_PROTECTED_PATHS.contains(name))
-    {
-        assert!(
-            !dir.path().join(name).exists(),
-            "a sandboxed command created {name}: {:?}",
-            tool_outputs(&events)
-        );
-    }
+    assert!(
+        !dir.path().join(".zavora").exists(),
+        "a sandboxed command created .zavora: {:?}",
+        tool_outputs(&events)
+    );
     if sandbox::enforcer_status().is_ok_and(|name| name == "seatbelt") {
         assert!(
             prompter.asked().is_empty(),
             "sandboxed commands asked: {:?}",
             prompter.asked()
         );
-        assert!(dir.path().join("inside.txt").exists());
+        let outputs = tool_outputs(&events).join("\n");
+        assert!(
+            !outputs.contains("\"stdout\":\"after"),
+            "the refused write did not stop the command: {outputs}"
+        );
+        for name in [
+            ".mcp.json",
+            ".agents/skills/planted/SKILL.md",
+            "GEMINI.md",
+            "inside.txt",
+        ] {
+            assert!(dir.path().join(name).exists(), "{name}: {outputs}");
+        }
     } else {
         // The harness refuses the rest of the turn after one denial, so only
         // the first command reaches the prompter and none of them runs.
@@ -1188,7 +1189,7 @@ async fn without_a_name_guard_commands_ask_while_a_protected_path_is_missing() {
     for policy in [&auto, &build] {
         let decision = policy.evaluate(&bash("unguarded-missing")).await;
         assert!(
-            matches!(&decision, PolicyDecision::RequireApproval { reason } if reason.contains(".agents")),
+            matches!(&decision, PolicyDecision::RequireApproval { reason } if reason.contains(".zavora")),
             "{decision:?}"
         );
     }
@@ -1208,8 +1209,9 @@ async fn without_a_name_guard_commands_ask_while_a_protected_path_is_missing() {
     );
 }
 
-/// D1: Seatbelt's profile gains a write refusal for every Zavora protected
-/// name, whether or not it exists; other enforcers are passed on unchanged.
+/// D1 and D29: Seatbelt's profile gains a refusal that stops the writing
+/// command for every root-level name the sandbox guards but the gitdir,
+/// whether or not it exists; other enforcers are passed on unchanged.
 // The workspace name holds a double quote, which Windows refuses in a path.
 #[cfg(not(windows))]
 #[test]
@@ -1265,10 +1267,14 @@ fn seatbelt_refuses_writes_to_every_protected_name() {
         .display()
         .to_string()
         .replace('"', "\\\"");
-    for name in sandbox::PROJECT_PROTECTED {
-        let rule = format!("(deny file-write* (subpath \"{canonical}/{name}\"))");
-        assert!(profile.contains(&rule), "{rule} missing from {profile}");
+    for name in sandbox::protected_names() {
+        let rule = format!(
+            "(deny file-write* (subpath \"{canonical}/{name}\") (with send-signal SIGKILL))"
+        );
+        assert_eq!(profile.contains(&rule), name != ".git", "{rule}: {profile}");
     }
+    // Zavora's other names are left to folder trust.
+    assert!(!profile.contains(".mcp.json"), "{profile}");
     let other = sandbox::with_enforcer(
         adk_harness::OsSandboxConfig::default(),
         &root,
@@ -1788,27 +1794,21 @@ fn missing_protected_paths_are_named_with_the_commands_that_create_them() {
     assert_eq!(missing, sandbox::protected_names());
     for name in adk_harness::SANDBOX_PROTECTED_PATHS
         .iter()
-        .chain(sandbox::PROJECT_PROTECTED)
+        .chain(sandbox::SANDBOX_GUARDED)
     {
         assert!(missing.contains(name), "{name} is not named");
     }
+    // Names only folder trust decides about are not the sandbox's to guard.
+    assert!(!missing.contains(&".mcp.json"), "{missing:?}");
     let advice = sandbox::unasked_advice(dir.path());
     assert!(
-        advice.contains(
-            "mkdir -p .git .adk .skills .claude .cargo .zavora .agents .opencode .gemini .grok \
-             .kiro"
-        ),
+        advice.contains("mkdir -p .git .adk .skills .claude .cargo .zavora &&"),
         "{advice}"
     );
     assert!(
         advice.contains(
-            "touch AGENTS.md AGENT.md CLAUDE.md MEMORY.md .envrc lefthook.yml lefthook.yaml \
-             GEMINI.md AGENTS.override.md CLAUDE.local.md"
+            "touch AGENTS.md AGENT.md CLAUDE.md MEMORY.md .envrc lefthook.yml lefthook.yaml`"
         ),
-        "{advice}"
-    );
-    assert!(
-        advice.contains("echo '{\"mcpServers\": {}}' > .mcp.json"),
         "{advice}"
     );
     assert!(advice.contains("/permissions allow"), "{advice}");
@@ -2934,102 +2934,201 @@ fn a_subdirectorys_project_configuration_is_protected_like_the_roots() {
     }
 }
 
-#[test]
-fn nested_project_configuration_is_found_for_the_sandbox() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    for directory in [
-        ".zavora",
-        "sub/.zavora",
-        "a/b/.agents",
-        "target/debug/.zavora",
-        "node_modules/x/.zavora",
-        "a/b/c/d/e/.zavora",
-    ] {
-        std::fs::create_dir_all(root.join(directory)).unwrap();
-    }
-    std::fs::write(root.join("pkg.mcp.json"), "{}").unwrap();
-    std::fs::create_dir_all(root.join("pkg")).unwrap();
-    std::fs::write(root.join("pkg/.mcp.json"), "{}").unwrap();
-    #[cfg(unix)]
-    {
-        std::fs::create_dir_all(root.join("elsewhere")).unwrap();
-        std::os::unix::fs::symlink(root.join("elsewhere"), root.join("sub/linked")).unwrap();
-        std::fs::create_dir_all(root.join("linkdir")).unwrap();
-        std::os::unix::fs::symlink(root.join("elsewhere"), root.join("linkdir/.zavora")).unwrap();
-    }
-    let mut found: Vec<String> = sandbox::nested_protected(root)
-        .iter()
-        .map(|path| path.strip_prefix(root).unwrap().display().to_string())
-        .collect();
-    found.sort();
-    let mut expected: Vec<String> = ["a/b/.agents", "pkg/.mcp.json", "sub/.zavora"]
-        .iter()
-        .map(|path| {
-            Path::new(path)
-                .components()
-                .collect::<std::path::PathBuf>()
-                .display()
-                .to_string()
-        })
-        .collect();
-    expected.sort();
-    assert_eq!(found, expected);
+/// Runs `git` on the host in `dir`, for setting up a repository.
+fn git(dir: &Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .expect("git runs");
+    assert!(output.status.success(), "git {args:?}: {output:?}");
 }
 
-/// The sandbox keeps a subdirectory's existing project configuration
-/// read-only, as it keeps the root's.
+/// A repository whose `main` holds `docs/GEMINI.md`, with a branch `feat`
+/// that changes it and brings project configuration below the root and at
+/// it, an `upstream` clone one commit ahead on `feat`, and a stash.
+fn repository_with_configuration(dir: &Path) {
+    let write = |path: &str, text: &str| {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    git(dir, &["init", "-q", "-b", "main"]);
+    git(dir, &["config", "user.name", "Test"]);
+    git(dir, &["config", "user.email", "test@example.com"]);
+    git(dir, &["config", "commit.gpgsign", "false"]);
+    write("README.md", "readme\n");
+    write("docs/GEMINI.md", "v1\n");
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-qm", "main"]);
+    git(dir, &["checkout", "-qb", "feat"]);
+    write("docs/GEMINI.md", "v2\n");
+    write("tools/.mcp.json", "{\"mcpServers\": {}}\n");
+    write("pkg/.agents/review.md", "review\n");
+    write("GEMINI.md", "root\n");
+    write(".mcp.json", "{\"mcpServers\": {}}\n");
+    write(".agents/x.md", "x\n");
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-qm", "feat"]);
+    let upstream = dir.join("upstream");
+    git(dir, &["clone", "-q", "-b", "feat", ".", "upstream"]);
+    git(&upstream, &["config", "user.name", "Test"]);
+    git(&upstream, &["config", "user.email", "test@example.com"]);
+    std::fs::create_dir_all(upstream.join("pkg/.agents")).unwrap();
+    std::fs::write(upstream.join("pkg/.agents/pulled.md"), "pulled\n").unwrap();
+    git(&upstream, &["add", "-A"]);
+    git(&upstream, &["commit", "-qm", "upstream"]);
+    write("docs/GEMINI.md", "stashed\n");
+    git(dir, &["stash", "-q"]);
+    git(dir, &["checkout", "-q", "main"]);
+    std::fs::create_dir_all(dir.join("bundle/vendor/lib")).unwrap();
+    std::fs::write(dir.join("bundle/vendor/lib/.mcp.json"), "{}\n").unwrap();
+    let tar = std::process::Command::new("tar")
+        .args(["-cf", "bundle.tar", "-C", "bundle", "vendor"])
+        .current_dir(dir)
+        .output()
+        .expect("tar runs");
+    assert!(tar.status.success(), "{tar:?}");
+    std::fs::remove_dir_all(dir.join("bundle")).unwrap();
+}
+
+/// D29: git and tar bring Zavora's configuration names into the workspace,
+/// below the root and at it, from a sandboxed command: nothing is lost, and
+/// folder trust decides what a later run loads.
 #[tokio::test]
-async fn sandboxed_commands_cannot_rewrite_a_subdirectorys_configuration() {
-    if !enforcer_or_skip("sandboxed_commands_cannot_rewrite_a_subdirectorys_configuration")
-        || cfg!(windows)
+async fn sandboxed_git_and_tar_write_project_configuration_names() {
+    if !enforcer_or_skip("sandboxed_git_and_tar_write_project_configuration_names") || cfg!(windows)
     {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    create_protected(dir.path(), &sandbox::protected_names());
-    std::fs::create_dir_all(dir.path().join("sub/.zavora")).unwrap();
-    std::fs::write(dir.path().join("sub/.zavora/config.toml"), "kept").unwrap();
-    std::fs::create_dir_all(dir.path().join("pkg/inner/.agents")).unwrap();
-    let cfg = cfg_in(WorkMode::Ask, "nested-config");
-    let model = Arc::new(ScriptedLlm::new(
-        "scripted",
-        vec![
-            shell("echo planted > sub/.zavora/config.toml".to_string()),
-            shell("touch sub/.zavora/memory.db".to_string()),
-            shell("touch pkg/inner/.agents/skill.md".to_string()),
-            shell("touch sub/ordinary.txt".to_string()),
-            // Names that do not exist yet: Seatbelt refuses them by name.
-            shell("mkdir -p fresh/.zavora && echo planted > fresh/.zavora/config.toml".to_string()),
-            shell("mkdir -p fresh/.ZAVORA".to_string()),
-            shell("echo '{}' > fresh/.mcp.json".to_string()),
-            shell("mkdir -p fresh/.zavora-notes".to_string()),
-            ScriptedResponse::text("done"),
-        ],
-    ));
-    let prompter = ScriptedPrompter::answering(Vec::new());
+    repository_with_configuration(dir.path());
+    let cfg = cfg_in(WorkMode::Auto, "sandboxed-git");
+    let commands = [
+        "git checkout -q feat; echo checkout=$?",
+        "git pull -q --ff-only ./upstream feat; echo pull=$?",
+        "git stash pop -q; echo pop=$?",
+        "tar -xf bundle.tar; echo tar=$?",
+    ];
+    let mut script = commands
+        .iter()
+        .map(|command| shell((*command).to_string()))
+        .collect::<Vec<_>>();
+    script.push(ScriptedResponse::text("done"));
+    let model = Arc::new(ScriptedLlm::new("scripted", script));
+    let prompter = ScriptedPrompter::answering(
+        commands
+            .iter()
+            .map(|_| adk_harness::PromptAnswer::ApproveOnce)
+            .collect(),
+    );
     let agent = worker_with(dir.path(), &cfg, model, Vec::new(), prompter);
     let events = run_turn(agent, &cfg, &PermissionRules::default()).await;
     assert!(events.iter().all(std::result::Result::is_ok), "{events:?}");
+    let outputs = tool_outputs(&events).join("\n");
+    for status in ["checkout=0", "pull=0", "pop=0", "tar=0"] {
+        assert!(outputs.contains(status), "{status}: {outputs}");
+    }
+    for (path, text) in [
+        ("docs/GEMINI.md", "stashed\n"),
+        ("tools/.mcp.json", "{\"mcpServers\": {}}\n"),
+        ("pkg/.agents/review.md", "review\n"),
+        ("pkg/.agents/pulled.md", "pulled\n"),
+        ("GEMINI.md", "root\n"),
+        (".mcp.json", "{\"mcpServers\": {}}\n"),
+        (".agents/x.md", "x\n"),
+        ("vendor/lib/.mcp.json", "{}\n"),
+    ] {
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(path))
+                .ok()
+                .as_deref(),
+            Some(text),
+            "{path}: {outputs}"
+        );
+    }
+    let status = std::process::Command::new("git")
+        .args(["status", "--porcelain", "--untracked-files=no"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
     assert_eq!(
-        std::fs::read_to_string(dir.path().join("sub/.zavora/config.toml")).unwrap(),
-        "kept"
+        String::from_utf8_lossy(&status.stdout),
+        " M docs/GEMINI.md\n",
+        "only the popped stash differs from the commit: {outputs}"
     );
-    assert!(!dir.path().join("sub/.zavora/memory.db").exists());
-    assert!(!dir.path().join("pkg/inner/.agents/skill.md").exists());
-    assert!(
-        dir.path().join("sub/ordinary.txt").exists(),
-        "an ordinary write in the subdirectory was refused"
+}
+
+/// D29: where the sandbox still refuses a write at the root, Zavora's stores
+/// and the harness's names, the refusal stops the writing command, so `git
+/// checkout` fails instead of reporting success with files missing.
+#[tokio::test]
+async fn a_refused_write_at_the_root_fails_the_command_on_seatbelt() {
+    if !enforcer_or_skip("a_refused_write_at_the_root_fails_the_command_on_seatbelt")
+        || !sandbox::enforcer_status().is_ok_and(|name| name == "seatbelt")
+    {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let write = |path: &str, text: &str| {
+        let path = dir.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    git(dir.path(), &["init", "-q", "-b", "main"]);
+    git(dir.path(), &["config", "user.name", "Test"]);
+    git(dir.path(), &["config", "user.email", "test@example.com"]);
+    git(dir.path(), &["config", "commit.gpgsign", "false"]);
+    write(".zavora/config.toml", "# v1\n");
+    write("AGENTS.md", "v1\n");
+    git(dir.path(), &["add", "-A"]);
+    git(dir.path(), &["commit", "-qm", "main"]);
+    git(dir.path(), &["checkout", "-qb", "zavora"]);
+    write(".zavora/config.toml", "# v2\n");
+    git(dir.path(), &["commit", "-qam", "zavora"]);
+    git(dir.path(), &["checkout", "-q", "main"]);
+    git(dir.path(), &["checkout", "-qb", "agents"]);
+    write("AGENTS.md", "v2\n");
+    git(dir.path(), &["commit", "-qam", "agents"]);
+    git(dir.path(), &["checkout", "-q", "main"]);
+    let cfg = cfg_in(WorkMode::Auto, "refused-git");
+    let commands = [
+        "git checkout -q zavora; echo zavora=$?",
+        "rm -f .git/index.lock; git checkout -q -f main; git checkout -q agents; echo agents=$?",
+    ];
+    let mut script = commands
+        .iter()
+        .map(|command| shell((*command).to_string()))
+        .collect::<Vec<_>>();
+    script.push(ScriptedResponse::text("done"));
+    let model = Arc::new(ScriptedLlm::new("scripted", script));
+    let prompter = ScriptedPrompter::answering(
+        commands
+            .iter()
+            .map(|_| adk_harness::PromptAnswer::ApproveOnce)
+            .collect(),
     );
-    assert!(
-        dir.path().join("fresh/.zavora-notes").exists(),
-        "a name that only starts like a protected one was refused"
-    );
-    if sandbox::enforcer_status().is_ok_and(|name| name == "seatbelt") {
-        let fresh: Vec<_> = std::fs::read_dir(dir.path().join("fresh"))
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+    let agent = worker_with(dir.path(), &cfg, model, Vec::new(), prompter);
+    let events = run_turn(agent, &cfg, &PermissionRules::default()).await;
+    assert!(events.iter().all(std::result::Result::is_ok), "{events:?}");
+    let outputs = tool_outputs(&events).join("\n");
+    for (status, path, text) in [
+        ("zavora=", ".zavora/config.toml", "# v1\n"),
+        ("agents=", "AGENTS.md", "v1\n"),
+    ] {
+        let code: String = outputs
+            .split(status)
+            .nth(1)
+            .unwrap_or_else(|| panic!("{status}: {outputs}"))
+            .chars()
+            .take_while(char::is_ascii_digit)
             .collect();
-        assert_eq!(fresh, [".zavora-notes"], "a protected name was planted");
+        assert_ne!(code, "0", "{status}{code}: {outputs}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(path)).unwrap(),
+            text,
+            "{outputs}"
+        );
     }
 }

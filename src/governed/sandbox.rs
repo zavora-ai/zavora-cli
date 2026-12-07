@@ -32,11 +32,10 @@ pub enum ShellPlan {
 }
 
 /// Names where a planted file becomes configuration, skills, agents or
-/// instructions Zavora loads next time in a trusted folder: asked about on
-/// edit at any depth of the workspace, and read-only inside the sandbox at
-/// the root whether or not they exist, and below it where they exist
-/// ([`nested_protected`]). The harness guards its own list
-/// ([`adk_harness::SANDBOX_PROTECTED_PATHS`]) alongside these.
+/// instructions Zavora loads: an edit through a file tool asks at any depth
+/// of the workspace. Whatever writes them, a run loads them only once folder
+/// trust covers them (`governance::trust`), so the sandbox lets commands such
+/// as `git checkout` write them, except [`SANDBOX_GUARDED`].
 pub const PROJECT_PROTECTED: &[&str] = &[
     ".zavora",
     ".agents",
@@ -51,10 +50,15 @@ pub const PROJECT_PROTECTED: &[&str] = &[
     "CLAUDE.local.md",
 ];
 
-/// Every root-level protected name: the harness's, then Zavora's.
+/// Zavora's names the sandbox keeps read-only at the workspace root: its own
+/// stores (sessions, memory, file history) and configuration live there.
+pub const SANDBOX_GUARDED: &[&str] = &[".zavora"];
+
+/// Every root-level name the sandbox keeps read-only: the harness's, then
+/// Zavora's.
 pub fn protected_names() -> Vec<&'static str> {
     let mut names = adk_harness::SANDBOX_PROTECTED_PATHS.to_vec();
-    for name in PROJECT_PROTECTED {
+    for name in SANDBOX_GUARDED {
         if !names.contains(name) {
             names.push(name);
         }
@@ -68,12 +72,11 @@ const HOME_STORES: &[&str] = &[".zavora"];
 /// The sandbox for `cfg` rooted at `root`.
 pub fn os_sandbox_config(cfg: Option<&RuntimeConfig>, root: &Path) -> OsSandboxConfig {
     let settings = cfg.map(|cfg| cfg.sandbox.clone()).unwrap_or_default();
-    let mut extra_read = PROJECT_PROTECTED
+    let mut extra_read = SANDBOX_GUARDED
         .iter()
         .map(|name| root.join(name))
         .filter(|path| path.exists())
         .collect::<Vec<_>>();
-    extra_read.extend(nested_protected(root));
     // Workspace hooks run inside the sandbox through `zavora-cli hook-shim`.
     if let Ok(exe) = std::env::current_exe() {
         extra_read.push(exe);
@@ -114,56 +117,6 @@ pub(crate) fn absolute(root: &Path, path: &str) -> PathBuf {
     } else {
         root.join(expanded)
     }
-}
-
-/// How deep below the root, how many entries, and past which directories
-/// [`nested_protected`] looks: the harness's bounds for its own names.
-const NESTED_DEPTH: usize = 4;
-const NESTED_VISIT_LIMIT: usize = 20_000;
-const NESTED_SKIP: &[&str] = &["target", "node_modules", ".git"];
-
-/// The [`PROJECT_PROTECTED`] names that exist in the directories below
-/// `root`, down to [`NESTED_DEPTH`] levels: a run started in one of those
-/// directories loads them, so the sandbox keeps them read-only as it keeps
-/// the root's. Symbolic links are neither followed nor returned.
-pub fn nested_protected(root: &Path) -> Vec<PathBuf> {
-    let protected: Vec<PathBuf> = PROJECT_PROTECTED
-        .iter()
-        .map(|name| fold(Path::new(name)))
-        .collect();
-    let mut found = Vec::new();
-    let mut visited = 0;
-    let mut directories = vec![(root.to_path_buf(), 0)];
-    while let Some((directory, depth)) = directories.pop() {
-        let Ok(entries) = std::fs::read_dir(&directory) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            visited += 1;
-            if visited > NESTED_VISIT_LIMIT {
-                return found;
-            }
-            let name = entry.file_name();
-            // A link could lead the read-only grant out of the workspace.
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            if kind.is_symlink() {
-                continue;
-            }
-            if protected.contains(&fold(Path::new(&name))) {
-                if depth > 0 {
-                    found.push(entry.path());
-                }
-            } else if kind.is_dir()
-                && depth < NESTED_DEPTH
-                && !NESTED_SKIP.iter().any(|skip| name == *skip)
-            {
-                directories.push((entry.path(), depth + 1));
-            }
-        }
-    }
-    found
 }
 
 /// The shell plan before any build: what the configuration asks for.
@@ -297,8 +250,10 @@ pub fn describe(cfg: &RuntimeConfig) -> String {
         ));
     }
     lines.push(format!(
-        "protected: {} (read-only in the sandbox; edits ask), ~/.zavora (never edited by a tool)",
-        PROJECT_PROTECTED.join(", ")
+        "protected: {} (edits ask; load only once folder trust covers them), {} at the root \
+         (read-only in the sandbox), ~/.zavora (never edited by a tool)",
+        PROJECT_PROTECTED.join(", "),
+        SANDBOX_GUARDED.join(", ")
     ));
     lines.join("\n")
 }
@@ -685,11 +640,12 @@ pub(crate) fn with_enforcer(
             let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
             config.enforcer = Some(Arc::new(NameGuard {
                 inner: resolved,
-                guarded: PROJECT_PROTECTED
-                    .iter()
+                // The gitdir is the harness's to scope: git writes most of it.
+                guarded: protected_names()
+                    .into_iter()
+                    .filter(|name| *name != ".git")
                     .map(|name| root.join(name))
                     .collect(),
-                nested: protected_names_regex(&root),
             }));
         }
         // The harness resolves the machine's enforcer itself, and on Windows
@@ -703,54 +659,14 @@ pub(crate) fn with_enforcer(
     config
 }
 
-/// Seatbelt with writes refused to each of `guarded` by name, whether or not
-/// it exists: a sandboxed command cannot create `.agents/` or `.mcp.json` and
-/// so plant configuration a trusted folder loads. The harness adds the same
-/// rules for its own protected names; Seatbelt applies the last rule that
-/// matches, so the rules end the profile.
+/// Seatbelt with writes to each of `guarded` refused by name, whether or not
+/// it exists, and the writing process stopped: a refused write that only
+/// failed would let `git checkout` or `tar -x` report success with files
+/// missing. The harness adds plain refusals for its own names; Seatbelt
+/// applies the last rule that matches, so these rules end the profile.
 struct NameGuard {
     inner: Arc<dyn SandboxEnforcer>,
     guarded: Vec<PathBuf>,
-    /// The same names in every directory below the root, in any case
-    /// ([`protected_names_regex`]).
-    nested: Option<String>,
-}
-
-/// A Seatbelt regular expression matching every [`PROJECT_PROTECTED`] name in
-/// `root` or any directory below it, in any case APFS treats as the same
-/// name (`.ZAVORA`, `.agent\u{17f}`). `None` when `root` holds a character a
-/// Seatbelt regex literal cannot carry.
-fn protected_names_regex(root: &Path) -> Option<String> {
-    let root = root.to_str()?;
-    if root.chars().any(|c| c == '"' || c.is_control()) {
-        return None;
-    }
-    let escape = |c: char| {
-        if ".[]*^$()+?{}|\\".contains(c) {
-            format!("\\{c}")
-        } else {
-            c.to_string()
-        }
-    };
-    let name = |name: &str| {
-        name.chars()
-            .map(|c| match c.to_ascii_lowercase() {
-                's' => "(s|S|\u{17f})".to_string(),
-                'k' => "(k|K|\u{212a})".to_string(),
-                lower if lower.is_ascii_alphabetic() => {
-                    format!("[{lower}{}]", lower.to_ascii_uppercase())
-                }
-                _ => escape(c),
-            })
-            .collect::<String>()
-    };
-    let names = PROJECT_PROTECTED
-        .iter()
-        .map(|protected| name(protected))
-        .collect::<Vec<_>>()
-        .join("|");
-    let root = root.chars().map(escape).collect::<String>();
-    Some(format!("^{root}/(.+/)?({names})(/|$)"))
 }
 
 impl SandboxEnforcer for NameGuard {
@@ -788,12 +704,9 @@ impl SandboxEnforcer for NameGuard {
         let mut rules = profile.to_string_lossy().into_owned();
         for path in &self.guarded {
             rules.push_str(&format!(
-                "(deny file-write* (subpath {}))\n",
+                "(deny file-write* (subpath {}) (with send-signal SIGKILL))\n",
                 sbpl_literal(path)?
             ));
-        }
-        if let Some(nested) = &self.nested {
-            rules.push_str(&format!("(deny file-write* (regex #\"{nested}\"))\n"));
         }
         *profile = std::ffi::OsString::from(rules);
         Ok(wrapped)
