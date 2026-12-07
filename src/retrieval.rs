@@ -197,6 +197,12 @@ pub struct RetrievalPolicy {
     pub min_score: usize,
 }
 
+/// The line that opens the retrieved context put before a prompt.
+pub const RETRIEVED_CONTEXT_HEADER: &str = "Retrieved context (use if relevant):\n";
+
+/// The line after which the person's own request follows the retrieved context.
+pub const USER_REQUEST_MARKER: &str = "\nUser request:\n";
+
 pub fn augment_prompt_with_retrieval(
     retrieval: &dyn RetrievalService,
     prompt: &str,
@@ -242,7 +248,7 @@ pub fn augment_prompt_with_retrieval(
     }
 
     let mut out = String::new();
-    out.push_str("Retrieved context (use if relevant):\n");
+    out.push_str(RETRIEVED_CONTEXT_HEADER);
     for (index, chunk) in filtered.iter().enumerate() {
         out.push_str(&format!(
             "[{}] {} (score={})\n{}\n",
@@ -252,7 +258,7 @@ pub fn augment_prompt_with_retrieval(
             chunk.text
         ));
     }
-    out.push_str("\nUser request:\n");
+    out.push_str(USER_REQUEST_MARKER);
     out.push_str(prompt);
     Ok(out)
 }

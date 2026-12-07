@@ -180,7 +180,7 @@ and the command exits with code `20`. Nothing waits on a terminal.
 | Output | Held calls appear as |
 |---|---|
 | `text` | The answer, then `Held for approval (N):` with one numbered line per call |
-| `json` | `"success": false` and `"pending_approvals": [{"number", "id", "tool", "args", "fingerprint", "requested_at"}]` in the result document; an entry whose arguments held a secret adds `"redacted": ["<kind>", ...]` |
+| `json` | `"success": false` and `"pending_approvals": [{"number", "id", "tool", "args", "fingerprint", "requested_at"}]` in the result document; an entry whose arguments held a secret adds `"redacted": ["<kind>", ...]`, and one the approval reviewer passed on adds `"reviewer": "<its reason>"` |
 | `stream-json` | The same `pending_approvals` list in the `result` event |
 
 Then, from any process with the same `HOME`, project, profile and session:
@@ -223,6 +223,19 @@ excepted, see [`SANDBOX.md`](SANDBOX.md)), and `--approve-tool PATTERN` answers
 the calls the mode holds, so a run with either holds less. A call held by an
 `always_ask` rule is held even with `--approve-tool`, for an explicit decision.
 
+With `--reviewer` (or `[reviewer] enabled = true` in your configuration), the
+[approval reviewer](APPROVAL_REVIEWER.md) answers a call the mode holds before
+it is held: an approval runs it, a denial refuses it with a reason the model
+reads, and a call it passes on is held as above, with its reason under
+`reviewer`. A reviewer that times out, fails or answers anything but a verdict
+passes the call on, so the run holds exactly what it would hold without one.
+It never answers an `always_ask` rule's call, a protected path, a retry outside
+the sandbox or `exit_plan_mode`.
+
+```bash
+zavora-cli --reviewer --mode auto --output-format json ask "Run the tests and fix what fails"
+```
+
 Each run decides for itself whether it holds: the command marks the run's
 configuration, so one process can serve runs that hold beside runs that ask.
 
@@ -238,7 +251,8 @@ configuration, so one process can serve runs that hold beside runs that ask.
 and `approvals resume` continues the session as the workspace's agent (or the
 one `--agent` names); a resume that forgot `--agent NAME` would refuse the call
 and spend its approval. Durable workers (`agents spawn`) refuse as well until
-they can report a run waiting for approval.
+they can report a run waiting for approval; they inherit the parent's approval
+reviewer setting, so with the reviewer on they refuse only what it passes on.
 
 ## Logging
 

@@ -722,6 +722,10 @@ pub async fn dispatch_chat_command(
                     .map(crate::governance::trust::ProjectTrust::status_line)
                     .unwrap_or_else(|| "undecided".to_string())
             );
+            println!(
+                "  {DIM}Approval reviewer:{RESET} {}",
+                crate::governance::reviewer::status_line(cfg)
+            );
             println!();
             Ok(ChatCommandAction::Continue)
         }
@@ -734,6 +738,9 @@ pub async fn dispatch_chat_command(
                 print!("{}", usage.format_usage());
             } else {
                 print_chat_usage();
+            }
+            if let Some(line) = crate::governance::reviewer::usage_line(cfg) {
+                println!("  {line}\n");
             }
             Ok(ChatCommandAction::Continue)
         }

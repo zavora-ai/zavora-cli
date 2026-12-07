@@ -97,6 +97,23 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
   `ZAVORA_RAG_EMBEDDER` or profile `rag_embedder`. A hosted embedder is used
   only when selected, never because an index names it.
 
+- Approval reviewer (governed core, off by default): with `--reviewer`
+  (`ZAVORA_REVIEWER`) or `[reviewer] enabled = true`, a small model of the
+  worker's provider (`claude-haiku-5-5` for Anthropic; `--reviewer-provider`,
+  `--reviewer-model`) answers calls the mode holds before a person is asked:
+  approve once (bound to the call, no standing rule), deny with a reason the
+  agent reads, or pass to the person, whose card says why. It sees the call with
+  secrets redacted and the user's last three messages, never the agent's text or
+  tool results. It never answers deny rules, `always_ask` rules, protected
+  paths, retries on the host or `exit_plan_mode`. A timeout, a provider error or
+  an answer that is not a verdict passes the call on; a run that holds calls
+  holds it. It stops for the session after `max_consecutive_denials` (3) or
+  `max_denials` (10). `scope.modes`, `scope.calls` and `timeout_secs` narrow it;
+  a project may only turn it off or narrow it. Each review is metered into
+  `/usage` and the `reviewer.decision` telemetry event; `/status`,
+  `/permissions`, `doctor` and `profiles show` report it. See
+  `docs/APPROVAL_REVIEWER.md`.
+
 ### Security
 
 - Secrets in tool results are redacted before the model and the session see
@@ -266,6 +283,11 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
   breaks) and `docs/MODES.md` (modes, standing approvals); PERMISSIONS,
   REFERENCE, TUI, HEADLESS, SUBAGENTS, FOLDER_TRUST, README, QUICKSTART and the
   migration guide describe the governed core.
+- Added `docs/APPROVAL_REVIEWER.md` (turning it on, who answers what, what it
+  sees, what it can never approve, failure behaviour, cost, its instruction,
+  limits); PERMISSIONS (governed evaluation order), MODES, GOVERNED_CORE,
+  SECURITY_HARDENING, REFERENCE, HEADLESS, SERVER_MODE, TUI and the migration
+  guide describe it.
 
 ## [2.1.0] — 2026-08-25
 

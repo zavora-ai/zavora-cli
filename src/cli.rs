@@ -895,6 +895,30 @@ pub struct Cli {
     #[arg(long = "allow-unsandboxed")]
     pub allow_unsandboxed: bool,
 
+    /// Turn the approval reviewer on for this run (`--reviewer=false` turns
+    /// it off): a small model answers calls that would otherwise wait for
+    /// you, approving, denying or passing each to you (governed core). It
+    /// never answers deny rules, `always_ask` rules, protected paths or
+    /// retries on the host. See docs/APPROVAL_REVIEWER.md.
+    #[arg(
+        long,
+        env = "ZAVORA_REVIEWER",
+        value_parser = clap::builder::BoolishValueParser::new(),
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true"
+    )]
+    pub reviewer: Option<bool>,
+
+    /// The approval reviewer's provider (default: the worker's).
+    #[arg(long, env = "ZAVORA_REVIEWER_PROVIDER", value_enum)]
+    pub reviewer_provider: Option<Provider>,
+
+    /// The approval reviewer's model (default: the provider's small model,
+    /// `claude-haiku-5-5` for Anthropic).
+    #[arg(long, env = "ZAVORA_REVIEWER_MODEL")]
+    pub reviewer_model: Option<String>,
+
     /// Tool pattern that asks before every matching call, like
     /// `permission_rules.always_ask` (`execute_bash:git push*`). Content may end in
     /// one `*`; a `*` elsewhere in it is refused. May be repeated.

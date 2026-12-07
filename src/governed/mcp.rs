@@ -146,6 +146,11 @@ pub fn elicitation_message(prompt: &ApprovalPrompt) -> String {
             crate::guardrail::secrets::kind_list(&view.kinds)
         ));
     }
+    if let Some(note) = super::reviewer::take_note(&prompt.request.fingerprint()) {
+        message.push_str(&format!(
+            "\n\nThe approval reviewer passed this call to you: {note}"
+        ));
+    }
     message.push_str("\n\nSet approve to true and accept to run this call once.");
     message
 }
@@ -251,6 +256,25 @@ impl GovernedMcpServer {
         workspace: std::path::PathBuf,
         always_approve: bool,
     ) -> Result<Self> {
+        Self::build(cfg, workspace, always_approve, None)
+    }
+
+    /// [`new_in`](Self::new_in) with the approval reviewer asking `model`.
+    #[cfg(test)]
+    pub(crate) fn new_reviewed(
+        cfg: &RuntimeConfig,
+        workspace: std::path::PathBuf,
+        model: Arc<dyn adk_rust::Llm>,
+    ) -> Result<Self> {
+        Self::build(cfg, workspace, false, Some(model))
+    }
+
+    fn build(
+        cfg: &RuntimeConfig,
+        workspace: std::path::PathBuf,
+        always_approve: bool,
+        reviewer_model: Option<Arc<dyn adk_rust::Llm>>,
+    ) -> Result<Self> {
         let cfg = cfg.clone();
         let rules = crate::tool_surface::effective_permission_rules(&cfg);
         let policy = Arc::new(
@@ -292,8 +316,11 @@ impl GovernedMcpServer {
                 max_turns: None,
                 prompter: Some(prompter),
                 sandbox_enforcer: None,
+                reviewer_model: None,
             },
         )?;
+        let reviewer = super::reviewer::build(&cfg, &harness, &agent_name, reviewer_model)
+            .map(|reviewer| reviewer.with_always_approve(always_approve));
         Ok(Self::from_harness(
             cfg,
             agent_name,
@@ -302,9 +329,11 @@ impl GovernedMcpServer {
             policy,
             eliciting,
             tool_timeout,
+            reviewer,
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn from_harness(
         cfg: RuntimeConfig,
         agent_name: String,
@@ -313,6 +342,7 @@ impl GovernedMcpServer {
         policy: Arc<PermissionPolicy>,
         eliciting: Option<Arc<ElicitingPrompter>>,
         tool_timeout: Duration,
+        reviewer: Option<super::reviewer::ApprovalReviewer>,
     ) -> Self {
         let secrets = Arc::new(SecretGuard::for_config(Some(&cfg), None));
         let tools = harness
@@ -325,12 +355,18 @@ impl GovernedMcpServer {
             .collect();
         // Zavora's permission rules and the kill switch, composed with the
         // harness's policy the way a model-driven run's config is.
+        let run_policy: Arc<dyn adk_rust::ToolPolicy> = policy;
         let mut base = RunConfig {
-            tool_policy: Some(policy as Arc<dyn adk_rust::ToolPolicy>),
+            tool_policy: Some(run_policy.clone()),
             governance: vec![crate::governance::process_control().clone()],
             ..RunConfig::default()
         };
         harness.runtime().layer().apply(&mut base);
+        // The reviewer answers before the client's user is asked, or before a
+        // call is held; it leaves every permission rule's hold to them.
+        if let Some(reviewer) = reviewer {
+            base.tool_reviewer = Some(Arc::new(reviewer.for_run(Some(run_policy))));
+        }
         Self {
             cfg,
             agent_name,

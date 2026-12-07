@@ -236,6 +236,27 @@ guardrail_tool_result_mode = "observe"
 [`GUARDRAIL_POLICY.md`](GUARDRAIL_POLICY.md#secrets-in-tool-results) lists every
 kind detected, what is left alone, and what is not detected.
 
+## Approval reviewer (opt-in)
+
+With the governed core, a small model can answer the calls that would wait for
+you ([`APPROVAL_REVIEWER.md`](APPROVAL_REVIEWER.md)). It is off unless you turn
+it on; nothing changes for a 2.1 configuration.
+
+| 2.1 | 2.2 with the governed core |
+|---|---|
+| No equivalent; `--always-approve` answered everything or you answered each call | `--reviewer` or `[reviewer] enabled = true`: the reviewer approves a call once, denies it with a reason, or passes it to you. Deny rules, ask rules, protected paths, retries on the host and `exit_plan_mode` stay yours |
+| — | A project's `.zavora/config.toml` may turn it off or narrow it, never turn it on or choose its model |
+
+```toml
+# 2.2 with the governed core, in ~/.zavora/config.toml
+[profiles.default.reviewer]
+enabled = true
+model = "claude-haiku-5-5"
+
+[profiles.default.reviewer.scope]
+calls = ["edits", "tools"]
+```
+
 ## RAG replaces `retrieval_backend`
 
 `rag ingest` now writes a persistent index under `.zavora/rag/`, and the agent's

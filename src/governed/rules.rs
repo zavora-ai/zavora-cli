@@ -518,7 +518,12 @@ pub async fn command(cfg: &RuntimeConfig, argument: &str) -> String {
         .split_once(char::is_whitespace)
         .map_or((argument, ""), |(verb, rest)| (verb, rest.trim()));
     let result = match (verb, rest.is_empty()) {
-        ("" | "list", _) => list_text(cfg).await,
+        ("" | "list", _) => list_text(cfg).await.map(|text| {
+            format!(
+                "{text}\n\nApproval reviewer: {}",
+                crate::governance::reviewer::permissions_text(cfg)
+            )
+        }),
         ("allow", false) => grant_pattern(cfg, rest, RuleLifetime::User, false).await,
         // `/allow PATTERN`: this session only, as before the governed core.
         ("allow-session", false) => grant_pattern(cfg, rest, RuleLifetime::Session, false).await,

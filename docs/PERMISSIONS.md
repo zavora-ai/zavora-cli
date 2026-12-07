@@ -105,27 +105,33 @@ directly.
 
 ## The governed core
 
-A build with the cargo feature `governed-core` adds a third step between the two
-above: the harness's mode table. The order becomes:
+A build with the cargo feature `governed-core` decides every call on the
+governed path, with the harness's mode table between the rules and the
+approvals. The order becomes:
 
-1. Kill switch, then `always_deny`, then `always_ask` and `require_confirm_tool`
-   (unchanged; deny wins in every mode).
-2. The mode table: a call the session's mode refuses (an edit in PLAN) is
-   refused, whatever approval exists; a call it holds (an edit in BUILD) needs an
-   approval.
-3. Standing rules answer a held call: `always_allow` from your configuration,
-   rules granted with `A`, `T`, `/allow` and `/permissions allow`. Then the
-   prompter: `--always-approve`, `--approve-tool`, and otherwise the person
-   (`Y`, `T`, `A`, `E`, `N`). Sandboxed commands need none of them in BUILD; a
-   retry on the host needs a person or `--allow-unsandboxed` with a flag
-   ([`SANDBOX.md`](SANDBOX.md)). None of them answers step 1. See [`MODES.md`](MODES.md#standing-approvals).
-4. A run with nobody to ask holds what is left: `ask` and `approvals resume`
-   (exit code 20), `server serve` (HTTP `409`), and `mcp serve` for a client
-   without elicitation. A decision recorded with `zavora-cli approvals` or the
-   server's approval endpoints answers the held call, once, in the session it
-   was held in. Arguments from the model or an MCP client never approve a call.
-   Listings and cards show the call's arguments with secrets redacted; the
-   decision still binds to the real arguments.
+| Step | Check | Result |
+|---:|---|---|
+| 1 | [Kill switch](KILL_SWITCH.md) | While frozen, nothing starts; a call waiting for a decision is refused |
+| 2 | `always_deny`, the agent's `allow_tools`/`deny_tools`, edits of `~/.zavora` | Refused, in every mode, whatever approval exists |
+| 3 | The mode table | A call the mode refuses (an edit in PLAN) is refused; a call it holds (an edit in BUILD) needs an approval |
+| 4 | `pre_tool` hooks | A hook may refuse a call, never allow one |
+| 5 | `always_ask`, `require_confirm_tool`, edits of `.zavora/`, `.agents/`, `.mcp.json`, `.adk/` | Held for a person: no standing rule or reviewer answers it, only you or `--approve-tool`/`--always-approve` |
+| 6 | Standing rules: `always_allow` from your configuration, `A`, `T`, `/allow`, `/permissions allow`; the OS sandbox | Answer a call the mode holds; sandboxed commands run without one in BUILD and AUTO ([`SANDBOX.md`](SANDBOX.md)) |
+| 7 | The write-back refusal | A write of a `[REDACTED:...]` placeholder is refused ([`GUARDRAIL_POLICY.md`](GUARDRAIL_POLICY.md#secrets-in-tool-results)) |
+| 8 | A decision already recorded (`zavora-cli approvals`, the server's endpoints) | Answers the held call once, in its session |
+| 9 | [The approval reviewer](APPROVAL_REVIEWER.md) (opt-in) | Approves, denies, or passes the call on; only the worker's calls the mode holds, never step 5's, a protected path, a retry on the host or `exit_plan_mode`, and never a call step 10's flags answer |
+| 10 | `--always-approve`, `--approve-tool` | Answer the call (a retry on the host needs `--allow-unsandboxed` too) |
+| 11 | You | The approval card (`Y`, `T`, `A`, `E`, `N`), the classic prompt, or MCP elicitation |
+| 12 | Nobody to ask | Held: `ask` and `approvals resume` (exit code 20), `server serve` (HTTP `409`), `mcp serve` for a client without elicitation; refused by `workflow`, `agents run`, `ralph` |
+
+None of steps 6–11 answers a call steps 1–4 or 7 refuse. A decision binds to the
+call's fingerprint: its agent, tool, publisher and exact arguments. Arguments
+from the model or an MCP client never approve a call. Listings and cards show
+the call's arguments with secrets redacted; the decision still binds to the real
+arguments. In a run that holds calls, `--approve-tool` patterns are standing
+rules for the run (step 6). See [`MODES.md`](MODES.md#standing-approvals) and
+[`APPROVAL_REVIEWER.md`](APPROVAL_REVIEWER.md#who-answers-what) for who answers
+each kind of call.
 
 Rules, approvals, session rules and agent tool lists may name a tool by Zavora's
 name or the harness's (`execute_bash` or `bash`); each is enforced on both. A
@@ -242,6 +248,10 @@ governed core three surfaces hold it for a decision instead:
 | `ask` | Exit code 20, `pending_approvals` in the output | `zavora-cli approvals approve N`, then `approvals resume` ([`HEADLESS.md`](HEADLESS.md#held-calls)) |
 | `server serve` | HTTP `409` with `pending_approvals` | `POST /v1/approvals/{id}/approve`, then `POST /v1/sessions/{id}/resume` ([`SERVER_MODE.md`](SERVER_MODE.md#held-calls-governed-core)) |
 | `mcp serve` | Asked through elicitation; otherwise a tool error naming the call | `zavora-cli --session-id S approvals approve N`, then the client calls again ([`MCP_TOOLSET_MANAGER.md`](MCP_TOOLSET_MANAGER.md#server-mode-mcp-serve)) |
+
+With the [approval reviewer](APPROVAL_REVIEWER.md) on, it answers such a call
+first: an approval runs it, a denial refuses it, and only a call it passes on
+(or one it never answers) is held.
 
 Approve narrowly before the command name:
 

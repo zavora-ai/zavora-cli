@@ -11,6 +11,8 @@ pub enum ModelRole {
     Worker,
     Planner,
     Utility,
+    /// The approval reviewer: a small, fast model of the worker's provider.
+    Reviewer,
 }
 
 impl ModelRole {
@@ -19,6 +21,7 @@ impl ModelRole {
             Self::Worker => "worker",
             Self::Planner => "planner",
             Self::Utility => "utility",
+            Self::Reviewer => "reviewer",
         }
     }
 }
@@ -212,10 +215,13 @@ pub fn default_model(provider: Provider, role: ModelRole) -> &'static str {
     match (provider, role) {
         (Provider::Openai, ModelRole::Planner) => DEFAULT_PLANNER_MODEL,
         (Provider::Openai, ModelRole::Utility) => DEFAULT_UTILITY_MODEL,
-        (Provider::Openai, ModelRole::Worker) => DEFAULT_WORKER_MODEL,
+        // The reviewer judges safety, so it stays on the capable small model
+        // rather than the nano utility model.
+        (Provider::Openai, ModelRole::Worker | ModelRole::Reviewer) => DEFAULT_WORKER_MODEL,
         (Provider::Gemini, ModelRole::Planner) => "gemini-4-carbon",
         (Provider::Gemini, _) => "gemini-4-hydrogen",
         (Provider::Anthropic, ModelRole::Planner) => "claude-opus-5-5",
+        (Provider::Anthropic, ModelRole::Reviewer) => "claude-haiku-5-5",
         (Provider::Anthropic, _) => "claude-sonnet-5-5",
         (Provider::Deepseek, ModelRole::Planner) => "deepseek-v4-pro",
         (Provider::Deepseek, _) => "deepseek-flash",
@@ -282,6 +288,14 @@ mod tests {
                 ModelRole::Worker,
                 "gpt-5.4-mini-2026-03-17",
             ),
+            (Provider::Anthropic, ModelRole::Reviewer, "claude-haiku-5-5"),
+            (
+                Provider::Openai,
+                ModelRole::Reviewer,
+                "gpt-5.4-mini-2026-03-17",
+            ),
+            (Provider::Gemini, ModelRole::Reviewer, "gemini-4-hydrogen"),
+            (Provider::Deepseek, ModelRole::Reviewer, "deepseek-flash"),
         ];
         for (provider, role, model) in defaults {
             assert_eq!(

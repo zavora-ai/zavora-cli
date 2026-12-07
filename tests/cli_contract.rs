@@ -438,7 +438,56 @@ impl MockAnthropic {
                     "message_start",
                     serde_json::json!({ "type": "message_start", "message": { "id": "msg", "type": "message", "role": "assistant", "model": "mock", "content": [], "stop_reason": null, "stop_sequence": null, "usage": { "input_tokens": 1, "output_tokens": 1 } } }),
                 );
-                if body.contains("held.txt") || body.contains("deploy-notes.txt") {
+                if body.contains("Zavora's approval reviewer") {
+                    // The approval reviewer asks without streaming: approve one
+                    // file, pass the other on.
+                    let verdict = if body.contains("reviewed-hold.txt") {
+                        serde_json::json!({ "verdict": "escalate", "confidence": 0.9, "rationale": "the stand-in wants a person here" })
+                    } else {
+                        serde_json::json!({ "verdict": "approve", "confidence": 0.95, "rationale": "the user asked for this file" })
+                    };
+                    let message = serde_json::json!({
+                        "id": "msg_review", "type": "message", "role": "assistant", "model": "mock",
+                        "content": [{ "type": "text", "text": verdict.to_string() }],
+                        "stop_reason": "end_turn", "stop_sequence": null,
+                        "usage": { "input_tokens": 321, "output_tokens": 12 }
+                    })
+                    .to_string();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{message}",
+                        message.len()
+                    );
+                    continue;
+                } else if body.contains("reviewed-ok.txt") || body.contains("reviewed-hold.txt") {
+                    if body.contains("tool_result") {
+                        sse += &text("done");
+                    } else {
+                        let path = if body.contains("reviewed-hold.txt") {
+                            "reviewed-hold.txt"
+                        } else {
+                            "reviewed-ok.txt"
+                        };
+                        let input =
+                            serde_json::json!({ "path": path, "content": "reviewed" }).to_string();
+                        sse += &event(
+                            "content_block_start",
+                            serde_json::json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "tool_use", "id": "toolu_reviewed", "name": "write_file", "input": {} } }),
+                        );
+                        sse += &event(
+                            "content_block_delta",
+                            serde_json::json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "input_json_delta", "partial_json": input } }),
+                        );
+                        sse += &event(
+                            "content_block_stop",
+                            serde_json::json!({ "type": "content_block_stop", "index": 0 }),
+                        );
+                        sse += &event(
+                            "message_delta",
+                            serde_json::json!({ "type": "message_delta", "delta": { "stop_reason": "tool_use", "stop_sequence": null }, "usage": { "output_tokens": 1 } }),
+                        );
+                    }
+                } else if body.contains("held.txt") || body.contains("deploy-notes.txt") {
                     sse += &text(if body.contains("tool_result") {
                         "done"
                     } else {
@@ -640,6 +689,100 @@ fn a_held_call_is_approved_from_another_process_and_resumed() {
         stderr_of(&again).contains("session 'default-session' has nothing to resume"),
         "{}",
         stderr_of(&again)
+    );
+}
+
+/// With `--reviewer`, the approval reviewer (the worker's provider, its small
+/// model) answers the edit a headless `ask` would hold: an approval runs it
+/// and is recorded in telemetry; an escalation holds it, listed with the
+/// reviewer's reason. No provider key is used: the stand-in answers both.
+#[cfg(feature = "governed-core")]
+#[test]
+fn the_approval_reviewer_answers_a_held_edit_or_holds_it_for_a_person() {
+    let home = tempfile::tempdir().unwrap();
+    let mock = MockAnthropic::start();
+
+    let approved = zavora_mocked(
+        home.path(),
+        &mock.url,
+        &[
+            "--reviewer",
+            "--output-format",
+            "json",
+            "ask",
+            "please write reviewed-ok.txt",
+        ],
+    );
+    assert_exit(&approved, 0);
+    assert_eq!(
+        std::fs::read_to_string(home.path().join("reviewed-ok.txt")).unwrap_or_default(),
+        "reviewed"
+    );
+    let bodies = mock.bodies.lock().unwrap().clone();
+    let review = bodies
+        .iter()
+        .find(|body| body.contains("Zavora's approval reviewer"))
+        .expect("the reviewer was asked");
+    assert!(review.contains("claude-haiku-5-5"), "{review}");
+    let telemetry = std::fs::read_to_string(home.path().join(".zavora/telemetry/events.jsonl"))
+        .unwrap_or_default();
+    let decision = telemetry
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|record| record["event"] == "reviewer.decision")
+        .unwrap_or_else(|| panic!("no reviewer.decision record: {telemetry}"));
+    assert_eq!(decision["decision"], "approve", "{decision}");
+    assert_eq!(
+        decision["model"], "anthropic/claude-haiku-5-5",
+        "{decision}"
+    );
+    assert_eq!(decision["input_tokens"], 321, "{decision}");
+
+    let held = zavora_mocked(
+        home.path(),
+        &mock.url,
+        &[
+            "--reviewer",
+            "--session-id",
+            "reviewer-hold",
+            "--output-format",
+            "json",
+            "ask",
+            "please write reviewed-hold.txt",
+        ],
+    );
+    assert_exit(&held, 20);
+    let stdout = String::from_utf8_lossy(&held.stdout);
+    let document: serde_json::Value = serde_json::from_str(stdout.lines().next().unwrap_or("{}"))
+        .unwrap_or_else(|error| panic!("{error}: {stdout}"));
+    assert_eq!(
+        document["pending_approvals"][0]["reviewer"], "the stand-in wants a person here",
+        "{document}"
+    );
+    assert!(
+        !home.path().join("reviewed-hold.txt").exists(),
+        "a held call ran"
+    );
+
+    // Off by default: the same request without `--reviewer` asks no reviewer.
+    let before = mock.bodies.lock().unwrap().len();
+    let plain = zavora_mocked(
+        home.path(),
+        &mock.url,
+        &[
+            "--session-id",
+            "no-reviewer",
+            "ask",
+            "please write reviewed-ok.txt",
+        ],
+    );
+    assert_exit(&plain, 20);
+    let after = mock.bodies.lock().unwrap()[before..].to_vec();
+    assert!(
+        after
+            .iter()
+            .all(|body| !body.contains("Zavora's approval reviewer")),
+        "the reviewer was asked without --reviewer"
     );
 }
 

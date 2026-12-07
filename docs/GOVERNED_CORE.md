@@ -40,6 +40,7 @@ answers that those modes need the governed core.
 | Teams (`zavora-cli teams run`), durable workers | Unchanged | Unchanged: team members stay plain agents under the team runner's rules |
 | `server serve` | Refuses a call that needs approval | Holds it: `409` with the held calls, approval endpoints, and resume ([`SERVER_MODE.md`](SERVER_MODE.md#held-calls-governed-core)) |
 | `mcp serve` | Zavora's built-in tools, approved only by the server's flags | A harness worker per MCP session: the harness tools, the session's mode, the sandboxed shell; a call that needs approval is asked through MCP elicitation or held ([`MCP_TOOLSET_MANAGER.md`](MCP_TOOLSET_MANAGER.md#with-the-governed-core)) |
+| Approval reviewer | None | Opt-in (`--reviewer`, `[reviewer]`): a small model answers held calls before you are asked ([`APPROVAL_REVIEWER.md`](APPROVAL_REVIEWER.md)) |
 
 ## Tool names
 
@@ -108,8 +109,10 @@ rule or an ask rule, which are decided first:
 | `A`, `/permissions allow` | Standing rules kept in `~/.zavora/rules/` |
 | `T`, `/allow` | Standing rules for this session |
 | The OS sandbox | Sandboxed commands run without a prompt in BUILD and AUTO ([`SANDBOX.md`](SANDBOX.md)); a retry on the host is answered only on its own card, or by `--allow-unsandboxed` with an approval flag |
+| The approval reviewer (opt-in) | What the above leave of the worker's own calls, before you are asked: approve once, deny with a reason, or pass to you; never an ask rule, a protected path, a retry on the host or `exit_plan_mode` ([`APPROVAL_REVIEWER.md`](APPROVAL_REVIEWER.md)) |
 
-A run with nobody to ask holds what needs approval instead of refusing it:
+A run with nobody to ask holds what needs approval instead of refusing it (with
+the approval reviewer on, only what it passes on):
 
 | Surface | Held call | Decided with |
 |---|---|---|

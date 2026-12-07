@@ -402,7 +402,8 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
             "telemetry_enabled": cfg.telemetry_enabled,
             "guardrail_input_mode": guardrail_mode_label(cfg.guardrail_input_mode),
             "guardrail_output_mode": guardrail_mode_label(cfg.guardrail_output_mode),
-            "guardrail_tool_result_mode": guardrail_mode_label(cfg.guardrail_tool_result_mode)
+            "guardrail_tool_result_mode": guardrail_mode_label(cfg.guardrail_tool_result_mode),
+            "reviewer_enabled": cfg.reviewer.enabled()
         }),
     );
 

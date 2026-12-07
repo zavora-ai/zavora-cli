@@ -114,11 +114,22 @@ in one `*`: `bash:cargo test*` allows commands that start with `cargo test` (one
 command; chained commands are never covered), `write_file:src/*` allows writes
 inside `src`, including patches that write only there.
 
+### The approval reviewer
+
+With the approval reviewer on (`--reviewer`, or `[reviewer] enabled = true` in
+your own configuration), a small model answers what standing rules leave, before
+you are asked: in BUILD and AUTO by default, for edits, commands on the host,
+Zavora tools and MCP tools. It approves a call once, denies it with a reason the
+agent reads, or passes it to you, and the card then says why. It never answers a
+deny rule, an ask rule, an edit of a protected path, a retry on the host or
+`exit_plan_mode`; and it adds nothing to the standing rules. See
+[`APPROVAL_REVIEWER.md`](APPROVAL_REVIEWER.md).
+
 ### Managing them
 
 | Command | Does |
 |---|---|
-| `/permissions` | Lists every rule that applies to this session, numbered |
+| `/permissions` | Lists every rule that applies to this session, numbered, and the approval reviewer's state |
 | `/permissions allow PATTERN` | Allows matching calls in every session |
 | `/permissions deny PATTERN` | Refuses matching calls for this session |
 | `/permissions revoke N` | Removes rule `N` from the list (not a configuration rule) |
@@ -149,7 +160,8 @@ the client's user through MCP elicitation, or holds it for a client that cannot
 be asked ([`MCP_TOOLSET_MANAGER.md`](MCP_TOOLSET_MANAGER.md#with-the-governed-core)).
 The other automation commands (`workflow`, `agents run`, `teams run`, `ralph`)
 still refuse such a call with a message naming `--approve-tool TOOL`,
-`--always-approve`, and a mode that allows it. Choose the mode for an unattended
+`--always-approve`, and a mode that allows it. With the approval reviewer on, it
+answers first, and only what it passes on is held or refused. Choose the mode for an unattended
 run, a server or an MCP session with `--mode`:
 
 ```bash

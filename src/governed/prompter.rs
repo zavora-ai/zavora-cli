@@ -15,6 +15,9 @@
 //! session only ([`super::rules`]). A rule never answers a deny or a permission
 //! rule's ask.
 //!
+//! When the approval reviewer passed the call to the person, the card says
+//! so and why ([`super::reviewer::take_note`]).
+//!
 //! The card shows the call's arguments with secrets redacted ([`redacted_view`])
 //! and says so; the call still runs with, and the decision binds to, the real
 //! arguments. Editing (`E`) is off for such a call, since the person would edit
@@ -299,6 +302,12 @@ impl ApprovalPrompter for ZavoraPrompter {
         let redacted = !view.kinds.is_empty();
         if redacted {
             detail.push_str(&format!("\n\n{}", secrets::card_note(&view.kinds)));
+        }
+        // The approval reviewer passed this call to the person: say why.
+        if let Some(note) = super::reviewer::take_note(&prompt.request.fingerprint()) {
+            detail.push_str(&format!(
+                "\n\nThe approval reviewer passed this call to you: {note}"
+            ));
         }
         let suggestion = prompt.suggestions.first();
         let options = CardOptions {

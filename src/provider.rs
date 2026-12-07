@@ -66,6 +66,25 @@ pub fn resolve_planner_model(cfg: &RuntimeConfig) -> Result<(Arc<dyn Llm>, Provi
     )
 }
 
+/// The approval reviewer's model: `reviewer.provider` (default: the worker's
+/// provider) and `reviewer.model` (default: that provider's small model,
+/// `claude-haiku-5-5` for Anthropic). Its key is found as the worker's is, so
+/// a provider you have no key for is an error, never a fallback to another.
+///
+/// # Errors
+///
+/// Returns an error naming the missing key, or a model the provider does not
+/// serve.
+pub fn resolve_reviewer_model(cfg: &RuntimeConfig) -> Result<(Arc<dyn Llm>, Provider, String)> {
+    let provider = cfg.reviewer.provider.unwrap_or(cfg.worker_provider);
+    resolve_model_route(
+        cfg,
+        provider,
+        cfg.reviewer.model.as_deref().unwrap_or_default(),
+        ModelRole::Reviewer,
+    )
+}
+
 fn resolve_model_route(
     cfg: &RuntimeConfig,
     configured_provider: Provider,

@@ -9,6 +9,7 @@
 //! | Permission rules, the kill switch and approvals | Zavora's run config, composed with the harness policy (strictest wins) |
 //! | Workspace trust for `.adk/harness.toml` and its hooks | Zavora's folder trust, through [`FolderTrust`] |
 //! | Agent `pre_tool`/`post_tool` hooks on the harness tools | [`hook_set`], through `zavora hook-shim` |
+//! | The approval reviewer (opt-in) | [`reviewer::ApprovalReviewer`], the run's `tool_reviewer` |
 //!
 //! The shell runs on the host in this release: the OS sandbox arrives with the
 //! sandboxed shell.
@@ -37,6 +38,7 @@ use crate::tool_policy::{any_pattern_matches, matches_wildcard};
 pub mod held;
 pub mod mcp;
 pub mod prompter;
+pub mod reviewer;
 pub mod rules;
 pub mod sandbox;
 
@@ -440,6 +442,9 @@ pub struct WorkerParts {
     pub prompter: Option<Arc<dyn adk_harness::ApprovalPrompter>>,
     /// The sandbox enforcer; `None` is this machine's.
     pub sandbox_enforcer: Option<Arc<dyn adk_sandbox::sandbox::SandboxEnforcer>>,
+    /// The approval reviewer's model when `[reviewer]` turns it on; `None`
+    /// resolves the configured route ([`crate::provider::resolve_reviewer_model`]).
+    pub reviewer_model: Option<Arc<dyn Llm>>,
 }
 
 /// Builds the worker as a harness agent, for the root of Zavora's runner.
@@ -449,14 +454,22 @@ pub struct WorkerParts {
 /// Returns an error when the harness refuses the configuration, for example a
 /// tool whose name collides with a harness tool after aliasing, or a project
 /// `.adk/harness.toml` that requires the OS sandbox.
-pub fn build_worker(cfg: Option<&RuntimeConfig>, parts: WorkerParts) -> Result<Arc<dyn Agent>> {
+pub fn build_worker(cfg: Option<&RuntimeConfig>, mut parts: WorkerParts) -> Result<Arc<dyn Agent>> {
+    let reviewer_model = parts.reviewer_model.take();
+    let name = parts.name.clone();
     let worker = build_harness(cfg, parts)?;
-    Ok(match worker.runtime().confirmation_handler().cloned() {
-        Some(handler) => Arc::new(GovernedWorker {
+    let reviewer = cfg
+        .and_then(|cfg| reviewer::build(cfg, &worker, &name, reviewer_model))
+        .map(Arc::new);
+    let handler = worker.runtime().confirmation_handler().cloned();
+    Ok(if handler.is_none() && reviewer.is_none() {
+        worker.agent()
+    } else {
+        Arc::new(GovernedWorker {
             inner: worker.agent(),
             handler,
-        }),
-        None => worker.agent(),
+            reviewer,
+        })
     })
 }
 
@@ -726,14 +739,16 @@ fn warn_legacy_names(cfg: &RuntimeConfig) {
     });
 }
 
-/// The harness agent with its prompting handler installed on every run.
+/// The harness agent with its prompting handler and, when turned on, the
+/// approval reviewer installed on every run.
 ///
 /// Zavora's surfaces build the run config before the worker, so the run
 /// config carries Zavora's own approval handler; the worker replaces it with
 /// the harness's, which applies standing rules and asks the prompter.
 struct GovernedWorker {
     inner: Arc<dyn Agent>,
-    handler: Arc<dyn adk_rust::ToolConfirmationHandler>,
+    handler: Option<Arc<dyn adk_rust::ToolConfirmationHandler>>,
+    reviewer: Option<Arc<reviewer::ApprovalReviewer>>,
 }
 
 #[adk_rust::async_trait]
@@ -767,16 +782,30 @@ impl Agent for GovernedWorker {
     }
 
     fn configure_run(&self, agent_name: &str, config: &mut adk_rust::RunConfig) {
+        // The run's own policy (permission rules under the names the model
+        // calls), before the harness composes its own layer with it: the
+        // reviewer leaves every call that policy holds to the person.
+        let run_policy = config
+            .tool_policy
+            .clone()
+            .filter(|policy| !adk_harness::has_harness_layer(policy.as_ref()));
         self.inner.configure_run(agent_name, config);
+        if let Some(reviewer) = &self.reviewer
+            && config.tool_reviewer.is_none()
+        {
+            config.tool_reviewer = Some(Arc::new(reviewer.for_run(run_policy)));
+        }
         // A run marked to hold calls has nobody to ask: with no handler the
         // governed path records the call as pending and the run stops. The mark
         // is the run's own, so one process can serve runs that hold and runs
         // that ask side by side.
-        config.tool_confirmation_handler = if held::holds(config) {
-            None
-        } else {
-            Some(self.handler.clone())
-        };
+        if let Some(handler) = &self.handler {
+            config.tool_confirmation_handler = if held::holds(config) {
+                None
+            } else {
+                Some(handler.clone())
+            };
+        }
     }
 
     async fn close(&self) {
