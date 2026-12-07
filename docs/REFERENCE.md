@@ -18,7 +18,7 @@ The output and input options (`-o`, `-f`, `--stdin`, `--no-stdin`,
 | `workflow <single\|sequential\|parallel\|loop\|graph> [PROMPT]... [--max-iterations N]` | Workflow agents; see [`GRAPH_WORKFLOWS.md`](GRAPH_WORKFLOWS.md) |
 | `release-plan [GOAL]... [--releases N]` | Release-oriented plan |
 | `ralph [PROMPT]... [--phase prd\|architect\|loop] [--resume] [--output-dir DIR]` | Ralph development loop |
-| `doctor` | Provider credentials, sessions, retrieval, tools, telemetry, MCP configuration |
+| `doctor` | Provider credentials, sessions, the RAG index, tools, telemetry, MCP configuration |
 | `migrate` | Create or upgrade the SQLite session tables |
 | `setup` | Interactive provider setup; needs a terminal; writes `~/.zavora/config.toml` (or the `--config-path` file) |
 | `lsp-init` | Write `.zavora/lsp.json` (build feature `lsp`; other builds print how to enable it) |
@@ -35,8 +35,9 @@ The output and input options (`-o`, `-f`, `--stdin`, `--no-stdin`,
 | `approvals list\|approve N\|deny N [--reason R]\|resume` | Governed core: the calls held for approval in this session (`--session-id` picks another) by a headless `ask`, `server serve` or `mcp serve`, their decisions (`N` is a number from `list`, a call's `id` or its fingerprint), and continuing the run; see [`HEADLESS.md`](HEADLESS.md#held-calls) |
 | `trust show\|grant\|revoke\|list` | Folder trust: what a folder's project configuration would activate, and the recorded decisions; see [`FOLDER_TRUST.md`](FOLDER_TRUST.md) |
 | `instructions list\|show` | AGENTS.md, GEMINI.md, and CLAUDE.md context; see [`PROJECT_INSTRUCTIONS.md`](PROJECT_INSTRUCTIONS.md) |
+| `rag ingest [PATH]...\|status\|list\|search QUERY\|clear` | The project RAG index the agent's `rag_search` tool searches; `ingest` without a path re-ingests the paths ingested before; see [`RAG.md`](RAG.md) |
 | `telemetry report [--path P] [--limit N]` | Summarise the telemetry JSONL file |
-| `eval run [--dataset P] [--output P] [--benchmark-iterations N] [--fail-under X]` | Retrieval eval harness (default dataset path is relative to the repository) |
+| `eval run [--dataset P] [--output P] [--benchmark-iterations N] [--fail-under X]` | Keyword-retrieval eval harness (default dataset path is relative to the repository) |
 | `server serve [--host H] [--port P]`, `server a2a-smoke` | HTTP server, with `/v1/admin/freeze` and `/v1/admin/unfreeze` for the [kill switch](KILL_SWITCH.md) and, with the governed core, `/v1/approvals` and `/v1/sessions/{id}/resume` for held calls; see [`SERVER_MODE.md`](SERVER_MODE.md) |
 
 ### Subcommand options
@@ -59,6 +60,8 @@ The output and input options (`-o`, `-f`, `--stdin`, `--no-stdin`,
 | `mcp prompts SERVER` | `--name NAME` resolves one prompt, `--arguments JSON` |
 | `sessions show` | `--session-id ID`, `--recent N` (20) |
 | `sessions delete` | `--session-id ID`, `--force` |
+| `rag status`, `rag list` | `--json` |
+| `rag search QUERY` | `--top-k N` (5), `--json` |
 | `sessions prune` | `--keep N` (20), `--dry-run`, `--force` |
 | `skills install`, `plugins install` | `--scope workspace\|user` (workspace), `--link` |
 | `skills link\|update\|enable\|disable\|uninstall`, `plugins link\|update\|enable\|disable\|uninstall` | `--scope workspace\|user` |
@@ -76,9 +79,10 @@ The output and input options (`-o`, `-f`, `--stdin`, `--no-stdin`,
 | `--stdin`, `--no-stdin` | — | — | piped stdin is read |
 | `--always-approve` (alias `--yolo`) | — | — | off |
 | `--trust` | `ZAVORA_TRUST_WORKSPACE=1` | `trusted_folders` (user configuration, top level) | off: an undecided folder is untrusted |
-| `--worker-provider P`, `--worker-model M` | `ZAVORA_WORKER_PROVIDER`, `ZAVORA_WORKER_MODEL` | `worker_provider`, `worker_model` | detected from credentials |
-| `--provider P`, `--model M` (legacy worker aliases) | `ZAVORA_PROVIDER`, `ZAVORA_MODEL` | `provider`, `model` | `auto` |
-| `--planner-provider P`, `--planner-model M` | `ZAVORA_PLANNER_PROVIDER`, `ZAVORA_PLANNER_MODEL` | `planner_provider`, `planner_model` | detected from credentials |
+| `--provider P` (both roles) | `ZAVORA_PROVIDER` | `provider` | `auto`: detected from credentials |
+| `--worker-provider P`, `--worker-model M` | `ZAVORA_WORKER_PROVIDER`, `ZAVORA_WORKER_MODEL` | `worker_provider`, `worker_model` | the provider above; its worker default |
+| `--model M` (worker alias) | `ZAVORA_MODEL` | `model` | — |
+| `--planner-provider P`, `--planner-model M` | `ZAVORA_PLANNER_PROVIDER`, `ZAVORA_PLANNER_MODEL` | `planner_provider`, `planner_model` | the provider above; its planner default |
 | `--planner-call-budget N` | `ZAVORA_PLANNER_CALL_BUDGET` | `planner_call_budget` | 4 |
 | `--agent NAME` | `ZAVORA_AGENT` | — | selection file, else `default` |
 | `--profile NAME` | `ZAVORA_PROFILE` | — | `default` |
@@ -87,8 +91,10 @@ The output and input options (`-o`, `-f`, `--stdin`, `--no-stdin`,
 | `--session-backend memory\|sqlite` | `ZAVORA_SESSION_BACKEND` | `session_backend` | `memory` |
 | `--session-db-url URL` | `ZAVORA_SESSION_DB_URL` | `session_db_url` | `sqlite://.zavora/sessions.db` |
 | `--show-sensitive-config` | `ZAVORA_SHOW_SENSITIVE_CONFIG` | — | off |
-| `--retrieval-backend disabled\|local\|semantic` | `ZAVORA_RETRIEVAL_BACKEND` | `retrieval_backend` | `disabled` |
-| `--retrieval-doc-path`, `--retrieval-max-chunks`, `--retrieval-max-chars`, `--retrieval-min-score` | `ZAVORA_RETRIEVAL_*` | `retrieval_doc_path`, `retrieval_max_chunks`, `retrieval_max_chars`, `retrieval_min_score` | —, 3, 4000, 1 |
+| `--rag-store project\|user\|DIR` | `ZAVORA_RAG_STORE` | `rag_store` | `project`: `.zavora/rag/` at the project root; see [`RAG.md`](RAG.md#where-the-index-lives) |
+| `--rag-embedder auto\|lexical\|local\|openai\|gemini` | `ZAVORA_RAG_EMBEDDER` | `rag_embedder` | `auto`: the index's own local embedder, else `local` (build feature `rag-local`), else `lexical`; see [`RAG.md`](RAG.md#embedders) |
+| `--retrieval-backend disabled\|local\|semantic` (deprecated: [use `rag ingest`](RAG.md#migrating-from-retrieval_backend)) | `ZAVORA_RETRIEVAL_BACKEND` | `retrieval_backend` | `disabled` |
+| `--retrieval-doc-path`, `--retrieval-max-chunks`, `--retrieval-max-chars`, `--retrieval-min-score` (deprecated with `--retrieval-backend`) | `ZAVORA_RETRIEVAL_*` | `retrieval_doc_path`, `retrieval_max_chunks`, `retrieval_max_chars`, `retrieval_min_score` | —, 3, 4000, 1 |
 | `--tool-confirmation-mode never\|mcp-only\|always` | `ZAVORA_TOOL_CONFIRMATION_MODE` | `tool_confirmation_mode` | `mcp-only` |
 | `--add-dir PATH` (repeatable), `--allow-host HOST:PORT` (repeatable), `--no-sandbox`, `--allow-unsandboxed` | — | `[sandbox]` `extra_write`, `allow`, `enabled` | Governed core: grant the OS sandbox more for this run, run `bash` on the host, allow a headless retry on the host; see [`SANDBOX.md`](SANDBOX.md) |
 | `--mode read-only\|plan\|ask\|auto` (`build` = `ask`) | `ZAVORA_MODE` | `mode` | from `tool_confirmation_mode`: `never` is `auto`, else `ask`. Enforced with the [governed core](GOVERNED_CORE.md); see [`MODES.md`](MODES.md) |
@@ -130,7 +136,8 @@ A trusted project's `.zavora/config.toml` cannot set `approve_tool`,
 `permission_rules.always_allow`, `api_key`, `ollama_host`, `trusted_folders`, or
 an MCP server's `auth_bearer_env`/`oauth`; can set `tool_confirmation_mode`, `mode` and the
 guardrail modes only to something stricter, and `session_db_url`,
-`telemetry_path` and `retrieval_doc_path` only inside the project. The full
+`telemetry_path` and `retrieval_doc_path` only inside the project, and `rag_store`
+only to `project`, `user`, or a directory inside the project. The full
 table is in [`FOLDER_TRUST.md`](FOLDER_TRUST.md#a-trusted-folders-configuration-only-tightens).
 
 ### MCP server keys (`[[profiles.<name>.mcp_servers]]`)

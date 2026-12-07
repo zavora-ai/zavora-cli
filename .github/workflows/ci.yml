@@ -79,8 +79,9 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
+      # `rag-local` downloads the ONNX Runtime library at build time.
       - name: All optional features
-        run: cargo check --all-targets --features "web-fetch,lsp,oauth,browser,sandbox,rag,semantic-search,checkpoints"
+        run: cargo check --all-targets --features "web-fetch,lsp,oauth,browser,sandbox,rag,rag-local,semantic-search,checkpoints"
 
       - name: Default features only
         run: cargo check --all-targets --no-default-features

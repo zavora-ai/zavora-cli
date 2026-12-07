@@ -14,7 +14,7 @@ use crate::checkpoint::{
 };
 use crate::cli::{GuardrailMode, Provider};
 use crate::compact::{CompactStrategy, compact_session};
-use crate::config::RuntimeConfig;
+use crate::config::{ProviderSource, RuntimeConfig};
 use crate::context::{ContextUsage, compute_context_usage};
 use crate::error::format_cli_error;
 use crate::guardrail::{apply_guardrail, buffered_output_required};
@@ -1246,14 +1246,7 @@ pub async fn dispatch_chat_command(
         ChatCommand::Provider(provider_name) => {
             let new_provider = parse_provider_name(&provider_name)?;
             let mut switched_cfg = cfg.clone();
-            switched_cfg.provider = new_provider;
-            switched_cfg.worker_provider = new_provider;
-            switched_cfg.worker_model = crate::model_catalog::default_model(
-                new_provider,
-                crate::model_catalog::ModelRole::Worker,
-            )
-            .to_string();
-            switched_cfg.model = Some(switched_cfg.worker_model.clone());
+            switched_cfg.switch_provider(new_provider);
 
             match build_single_runner_for_chat(
                 &switched_cfg,
@@ -1289,6 +1282,12 @@ pub async fn dispatch_chat_command(
                         "Switched provider to {:?} (model={}). Session continuity preserved.",
                         resolved_provider, model_name
                     );
+                    if cfg.planner_provider_source == ProviderSource::ChatShared {
+                        println!(
+                            "Planner follows: {:?}/{}.",
+                            cfg.planner_provider, cfg.planner_model
+                        );
+                    }
                 }
                 Err(err) => {
                     eprintln!("{}", format_cli_error(&err, cfg.show_sensitive_config));
@@ -1370,12 +1369,7 @@ pub async fn dispatch_chat_command(
                 return Err(anyhow::anyhow!("planner provider must be explicit"));
             }
             let mut switched_cfg = cfg.clone();
-            switched_cfg.planner_provider = provider;
-            switched_cfg.planner_model = crate::model_catalog::default_model(
-                provider,
-                crate::model_catalog::ModelRole::Planner,
-            )
-            .to_string();
+            switched_cfg.switch_planner_provider(provider);
             match build_single_runner_for_chat(
                 &switched_cfg,
                 session_service.clone(),

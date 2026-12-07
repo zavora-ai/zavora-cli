@@ -1,5 +1,11 @@
 # Retrieval Abstraction
 
+> **Deprecated.** Automatic prompt retrieval (`retrieval_backend` and the other
+> `retrieval_*` settings) still works and prints a notice when used. The project
+> RAG index replaces it: `zavora-cli rag ingest` and the agent's `rag_search`
+> tool. See [`RAG.md`](RAG.md#migrating-from-retrieval_backend). This page
+> describes the deprecated behaviour.
+
 Date: 2026-02-14
 
 ## Purpose
@@ -8,7 +14,7 @@ Provide a pluggable retrieval interface that can augment prompts without couplin
 
 ## Interface
 
-Core types implemented in `/Users/jameskaranja/Developer/projects/zavora-cli/src/main.rs`:
+Core types implemented in `src/retrieval.rs`:
 
 - `trait RetrievalService`
 - `struct RetrievedChunk`

@@ -17,7 +17,12 @@ exclude = ["docs/images/*", ".kiro/*", "docs/history/*"]
 # `semantic-search` is on by default: it is a single small dependency (strsim)
 # and it powers the "did you mean" hint on a failed file_edit match, which is an
 # error path users actually hit. Without it the hint degrades to a prefix search.
-default = ["semantic-search", "bundled-artifacts"]
+# `rag` is on by default: it adds only adk-rag (its OpenAI and Gemini embedders
+# reuse reqwest and adk-gemini, already linked) and keeps the index in the SQLite
+# already linked for sessions. `rag-local` adds the in-process ONNX embedder; it
+# downloads onnxruntime at build time, has no prebuilt runtime for Intel macOS,
+# and adds over 30 crates, so it stays opt-in.
+default = ["semantic-search", "bundled-artifacts", "rag"]
 semantic-search = ["dep:strsim"]
 bundled-artifacts = [
     "dep:docx-mcp-server",
@@ -30,7 +35,8 @@ web-fetch = ["dep:reqwest", "dep:htmd"]
 oauth = ["dep:reqwest", "dep:rand", "dep:base64", "dep:open", "dep:url"]
 browser = ["dep:adk-browser"]
 sandbox = ["dep:adk-sandbox"]
-rag = ["dep:adk-rag"]
+rag = ["dep:adk-rag", "adk-rag/openai", "adk-rag/gemini"]
+rag-local = ["rag", "adk-rag/onnx"]
 
 lsp = ["dep:lsp-types"]
 # Stage 2 governed core: the worker is ADK-Rust's harness agent (modes, the

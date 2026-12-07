@@ -243,6 +243,13 @@ impl ProtectedPaths {
                  tool edits; change them yourself or with zavora-cli commands"
             ));
         }
+        // The search index `zavora-cli rag ingest` writes; the model only reads
+        // it, through `rag_search`.
+        if target.starts_with(self.root.join(".zavora").join("rag")) {
+            return PolicyDecision::deny(format!(
+                "'{path}' is the search index; `zavora-cli rag ingest` writes it, no tool does"
+            ));
+        }
         if PROJECT_PROTECTED
             .iter()
             .any(|name| target.starts_with(self.root.join(name)))

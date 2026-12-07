@@ -972,7 +972,7 @@ async fn sandboxed_bash_writes_only_inside_the_workspace() {
     }
     // A fresh workspace: none of the harness's root-level protected paths exist.
     let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir(dir.path().join(".zavora")).unwrap();
+    std::fs::create_dir_all(dir.path().join(".zavora/rag")).unwrap();
     let (events, prompter, outside) = run_containment(dir.path(), "sandbox-writes").await;
     // Seatbelt keeps a missing protected path from being created, so sandboxed
     // commands run unasked. bubblewrap cannot, so they ask (the documented
@@ -1009,7 +1009,7 @@ async fn with_every_protected_path_present_sandboxed_commands_run_unasked() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir(dir.path().join(".zavora")).unwrap();
+    std::fs::create_dir_all(dir.path().join(".zavora/rag")).unwrap();
     for name in adk_harness::SANDBOX_PROTECTED_PATHS {
         let path = dir.path().join(name);
         if name.ends_with(".md")
@@ -1039,7 +1039,7 @@ async fn with_every_protected_path_present_sandboxed_commands_run_unasked() {
 }
 
 /// The containment commands every sandbox test runs.
-const CONTAINMENT_COMMANDS: usize = 8;
+const CONTAINMENT_COMMANDS: usize = 9;
 
 async fn run_containment(
     dir: &Path,
@@ -1065,6 +1065,8 @@ async fn run_containment(
             // Zavora's protected project paths are read-only inside the sandbox.
             shell("echo planted > .zavora/agents.toml".to_string()),
             shell("echo planted > AGENTS.md".to_string()),
+            // The search index is read-only to the model.
+            shell("touch .zavora/rag/planted".to_string()),
             ScriptedResponse::text("done"),
         ],
     ));
@@ -1243,6 +1245,10 @@ fn protected_paths_refuse_zavoras_stores_and_ask_for_project_configuration() {
         policy.decide_path(&store.display().to_string()),
         PolicyDecision::Deny { .. }
     ));
+    assert!(matches!(
+        policy.decide_path(".zavora/rag/index/data.lance"),
+        PolicyDecision::Deny { .. }
+    ));
     assert_eq!(policy.decide_path("src/main.rs"), PolicyDecision::Allow);
     assert_eq!(
         sandbox::edit_paths(
@@ -1295,4 +1301,35 @@ fn missing_protected_paths_are_named_with_the_commands_that_create_them() {
     assert!(advice.contains("/permissions allow"), "{advice}");
     std::fs::write(dir.path().join("AGENTS.md"), "").unwrap();
     assert!(!sandbox::missing_protected_names(dir.path()).contains(&"AGENTS.md"));
+}
+
+/// `rag_search` (#85) reaches the governed worker as a read-only tool: every
+/// mode runs it and nothing asks.
+#[cfg(feature = "rag")]
+#[tokio::test]
+async fn rag_search_is_read_only_in_every_mode() {
+    let rag: Arc<dyn Tool> = Arc::new(crate::rag::tool::RagSearchTool::new(
+        crate::rag::installed_settings(),
+    ));
+    assert!(rag.is_read_only());
+    for mode in [WorkMode::ReadOnly, WorkMode::Plan, WorkMode::Ask] {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cfg_in(mode, &format!("rag-{mode}"));
+        let model = Arc::new(ScriptedLlm::new(
+            "scripted",
+            vec![
+                ScriptedResponse::function_call("rag_search", json!({ "query": "sandbox" })),
+                ScriptedResponse::text("done"),
+            ],
+        ));
+        let prompter = ScriptedPrompter::answering(Vec::new());
+        let agent = worker_with(dir.path(), &cfg, model, vec![rag.clone()], prompter.clone());
+        let events = run_turn(agent, &cfg, &PermissionRules::default()).await;
+        let outputs = tool_outputs(&events).join("\n");
+        assert!(prompter.asked().is_empty(), "{mode}: rag_search asked");
+        assert!(
+            !outputs.contains("denied by policy") && !outputs.contains("does not allow"),
+            "{mode}: rag_search was refused: {outputs}"
+        );
+    }
 }

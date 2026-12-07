@@ -79,7 +79,7 @@ The mouse wheel scrolls the transcript. That costs the terminal's own click-drag
 
 The worker owns the conversation, tools, and implementation. The planner is an ADK-Rust `AgentTool` with no mutation tools, available only to produce a concise plan for complex work.
 
-Each role uses the provider you configure. A role with no provider configured, or set to `auto`, uses the provider whose credential is set, checked in this order: Anthropic, OpenAI, DeepSeek, Groq, Baseten, Meta, Gemini, Ollama. With no credential set, Zavora uses Anthropic and reports the missing `ANTHROPIC_API_KEY`. Each provider has its own role defaults:
+Choose the provider with a credential alone or with `--provider` (`ZAVORA_PROVIDER`, profile `provider`); either choice routes both roles. With no provider configured, or `auto`, both roles use the provider whose credential is set, checked in this order: Anthropic, OpenAI, DeepSeek, Groq, Baseten, Meta, Gemini, Ollama. With no credential set, Zavora uses Anthropic and reports the missing `ANTHROPIC_API_KEY`. `--worker-provider` and `--planner-provider` move one role alone. Each role uses its provider's default model unless you set one:
 
 | Provider | Worker default | Planner default |
 | --- | --- | --- |
@@ -109,7 +109,13 @@ $ zavora-cli models
 
 With OpenAI on either role, `zavora-cli models` lists the OpenAI catalog by shared daily quota pool instead.
 
-Roles are set independently:
+One flag moves both roles:
+
+```bash
+zavora-cli --provider openai chat
+```
+
+Roles can also be set independently:
 
 ```bash
 zavora-cli \
@@ -127,8 +133,8 @@ Inside the workspace:
 /models                         show the catalog and quota pools
 /worker [model]                 switch the everyday model
 /planner [model]                switch the planning model
-/provider <name>                switch the worker provider
-/planner-provider <name>        switch the planner provider
+/provider <name>                switch the provider (the planner follows unless set on its own)
+/planner-provider <name>        switch the planner provider alone
 /status                         show the resolved runtime
 ```
 
@@ -176,16 +182,27 @@ session_db_url = "sqlite://.zavora/sessions.db"
 tool_confirmation_mode = "mcp-only"
 ```
 
-Worker precedence is CLI/environment, selected agent, selected profile, then role
-defaults. The planner resolves independently and only from planner-scoped
-settings — `--planner-provider`/`--planner-model`, `ZAVORA_PLANNER_*`, and
-`planner_provider`/`planner_model` in the profile. It does **not** inherit the
-worker provider or a bare `provider` setting; when unset it follows the same
-credential detection as the worker. If you move the worker to another provider and
-want the planner to follow, set the planner role explicitly.
+Each role's provider comes from the first layer that sets one — the command line
+and environment, then the selected agent (worker only), then the selected
+profile — and within a layer a role's own setting beats the shared one:
 
-The v1 `provider` and `model` settings are still accepted as worker aliases. New
-setup runs store API keys in the OS credential vault rather than project TOML.
+| Layer | Worker | Planner |
+|---|---|---|
+| Command line, environment | `--worker-provider`, then `--provider` | `--planner-provider`, then `--provider` |
+| Selected agent | the agent's `provider` | — |
+| Profile | `worker_provider`, then `provider` | `planner_provider`, then `provider` |
+| None of these | detected from credentials | detected from credentials |
+
+So `--provider openai` moves both roles even when the profile `setup` wrote names
+Anthropic for each, and `--planner-provider groq` keeps the planner on Groq
+whatever `--provider` says. A model set beside a provider stays with it: when a
+higher layer picks another provider, the role runs that provider's default model
+unless a model is also given at that layer (`--worker-model`, `--model`,
+`--planner-model`). `zavora-cli profiles show` names the setting that chose each
+role's provider.
+
+`model` and `--model` set the worker model. New setup runs store API keys in the
+OS credential vault rather than project TOML.
 
 ## Folder trust
 
@@ -206,6 +223,23 @@ zavora-cli --trust ask "Review the diff"   # trust it for one run (CI); or ZAVOR
 
 See [`docs/FOLDER_TRUST.md`](docs/FOLDER_TRUST.md).
 
+## Search your project's files
+
+`rag ingest` builds a local index of the files you name; the agent searches it
+with `rag_search` and gets passages with their path and line range. The index is
+a SQLite file under `.zavora/rag/`, and a second ingest re-reads only what
+changed.
+
+```bash
+zavora-cli rag ingest docs src
+zavora-cli rag search "how are releases tagged"
+```
+
+The default `lexical` embedder needs no key and sends nothing anywhere. A build
+with `--features rag-local` adds a local sentence model; `--rag-embedder openai`
+or `gemini` send the indexed text to that provider. See
+[`docs/RAG.md`](docs/RAG.md).
+
 ## Everyday commands
 
 ```bash
@@ -224,6 +258,7 @@ zavora-cli plugins doctor --json
 zavora-cli sessions list
 zavora-cli mcp catalog office
 zavora-cli mcp add docx-mcp
+zavora-cli rag ingest docs
 zavora-cli doctor
 ```
 
@@ -325,10 +360,10 @@ The exact instruction discovery and precedence contract is documented in [`docs/
 
 ## Tools and operating controls
 
-The standard runtime includes workspace-aware file reading and editing, glob and ripgrep search, shell execution, GitHub operations, todos, time, memory, release planning, and tool discovery. Every turn declares the whole tool surface to the model; when it grows past 15 tools, `tool_search` helps the model find the right one. Optional features add web fetching, LSP, browser automation, sandboxed code execution, and RAG.
+The standard runtime includes workspace-aware file reading and editing, glob and ripgrep search, shell execution, GitHub operations, todos, time, memory, release planning, tool discovery, and `rag_search` once a [RAG index](docs/RAG.md) exists. Every turn declares the whole tool surface to the model; when it grows past 15 tools, `tool_search` helps the model find the right one. Optional features add web fetching, LSP, browser automation, sandboxed code execution, and the local RAG embedder.
 
 ```bash
-cargo install zavora-cli --features "web-fetch,lsp,oauth,browser,sandbox,rag"
+cargo install zavora-cli --features "web-fetch,lsp,oauth,browser,sandbox,rag-local"
 ```
 
 MCP works in both directions:

@@ -162,9 +162,10 @@ project profile and your own profile both set something, this decides:
 | `mode` | Applies only when stricter than yours (`auto` < `ask` < `plan` < `read_only`); a stricter `tool_confirmation_mode` also floors your `mode` |
 | `guardrail_input_mode`, `guardrail_output_mode` | Apply only when stricter than yours (`disabled` < `observe` < `redact` < `block`) |
 | `session_db_url`, `telemetry_path`, `retrieval_doc_path` | Apply only when the path stays inside the project |
+| `rag_store` | Applies when `project`, `user`, or a directory inside the project. The RAG index itself is your data and loads in any folder; see [`RAG.md`](RAG.md#folder-trust) |
 | `permission_rules.always_deny`, `permission_rules.always_ask`, `require_confirm_tool`, `guardrail_terms` | Added to yours |
 | New `mcp_servers` | Added (listed when you trust the folder) |
-| Everything else: providers, models, planner budget, timeouts, retries, retrieval sizes, compaction, prompt limit, telemetry on/off, session ids | The project's value |
+| Everything else: providers, models, planner budget, timeouts, retries, retrieval sizes, compaction, prompt limit, telemetry on/off, session ids, `rag_embedder` | The project's value |
 
 A project agent (from `.zavora/agents.toml` or a project Markdown agent) cannot
 set a `tool_confirmation_mode` looser than your profile's.

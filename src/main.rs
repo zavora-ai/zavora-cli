@@ -339,6 +339,8 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
             cfg.mcp_servers.push(server);
         }
     }
+    #[cfg(feature = "rag")]
+    zavora_cli::rag::install_settings(zavora_cli::rag::RagSettings::from_config(&cfg, &cwd));
     let command = command_label(cli.command.as_ref().unwrap_or(&Commands::Chat));
     let telemetry = TelemetrySink::new(&cfg, command.clone());
     let headless_options = HeadlessOptions {
@@ -421,6 +423,13 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
             | Some(Commands::Ralph { .. })
             | None
     ) {
+        if cfg.retrieval_backend != RetrievalBackend::Disabled {
+            eprintln!(
+                "zavora: retrieval_backend is deprecated and will be removed; ingest the document \
+                 with `zavora-cli rag ingest <path>` and the agent searches it with rag_search \
+                 (docs/RAG.md#migrating-from-retrieval_backend)."
+            );
+        }
         let service = build_retrieval_service(&cfg)?;
         tracing::info!(
             backend = service.backend_name(),
@@ -1330,13 +1339,24 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
             InstructionCommands::List { json } => run_instructions(false, json),
             InstructionCommands::Show { json } => run_instructions(true, json),
         },
-        #[cfg(feature = "rag")]
-        Commands::Rag { command } => match command {
-            RagCommands::Ingest { path } => {
-                run_rag_ingest(&path).await?;
-                Ok(())
+        Commands::Rag { command } => {
+            #[cfg(feature = "rag")]
+            {
+                zavora_cli::rag::commands::run(
+                    &command,
+                    &zavora_cli::rag::RagSettings::from_config(&cfg, &cwd),
+                )
+                .await
             }
-        },
+            #[cfg(not(feature = "rag"))]
+            {
+                let _ = command;
+                Err(anyhow::anyhow!(
+                    "this build of zavora-cli has no RAG support (cargo feature `rag`); \
+                     reinstall with `cargo install zavora-cli --features rag`"
+                ))
+            }
+        }
         Commands::Eval { command } => match command {
             EvalCommands::Run {
                 dataset,
@@ -2000,34 +2020,6 @@ fn run_instructions(show_content: bool, json_output: bool) -> Result<()> {
             "{}",
             zavora_cli::skills::format_instructions_markdown(show_content)
         );
-    }
-    Ok(())
-}
-
-#[cfg(feature = "rag")]
-async fn run_rag_ingest(path: &str) -> Result<()> {
-    let pipeline = zavora_cli::tools::rag::build_rag_pipeline()?;
-    let p = std::path::Path::new(path);
-    if p.is_dir() {
-        let mut count = 0;
-        for entry in ignore::WalkBuilder::new(p).build().filter_map(|e| e.ok()) {
-            if entry.file_type().is_some_and(|ft| ft.is_file())
-                && let Ok(text) = std::fs::read_to_string(entry.path())
-            {
-                zavora_cli::tools::rag::ingest_document(
-                    &pipeline,
-                    &entry.path().to_string_lossy(),
-                    text,
-                )
-                .await?;
-                count += 1;
-            }
-        }
-        println!("Ingested {} files from {}", count, path);
-    } else {
-        let text = std::fs::read_to_string(p).context("failed to read file")?;
-        zavora_cli::tools::rag::ingest_document(&pipeline, path, text).await?;
-        println!("Ingested {}", path);
     }
     Ok(())
 }

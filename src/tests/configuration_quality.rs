@@ -120,6 +120,292 @@ planner_provider = "groq"
     assert_eq!(from_cli.planner_model, "gemini-4-carbon");
 }
 
+/// One row of the provider precedence table: the settings, then each role's
+/// expected provider (`None`: the detected one), model (`None`: that provider's
+/// role default) and source.
+struct RouteCase {
+    name: &'static str,
+    profile: &'static str,
+    provider: Provider,
+    worker_provider: Option<Provider>,
+    planner_provider: Option<Provider>,
+    planner_model: Option<&'static str>,
+    worker: ExpectedRoute,
+    planner: ExpectedRoute,
+}
+
+type ExpectedRoute = (Option<Provider>, Option<&'static str>, ProviderSource);
+
+/// The profile `zavora-cli setup` writes after choosing Anthropic.
+const SETUP_PROFILE: &str = r#"
+[profiles.default]
+provider = "anthropic"
+model = "claude-haiku-5-5"
+worker_provider = "anthropic"
+worker_model = "claude-haiku-5-5"
+planner_provider = "anthropic"
+planner_model = "claude-sonnet-5-5"
+"#;
+
+#[test]
+fn an_explicit_provider_routes_both_roles_unless_a_role_sets_its_own() {
+    use crate::model_catalog::{ModelRole, default_model};
+    use ProviderSource::*;
+
+    let detected = crate::provider::resolve_provider_choice(None);
+    let cases = [
+        RouteCase {
+            name: "no provider anywhere: both roles follow the credentials",
+            profile: "",
+            provider: Provider::Auto,
+            worker_provider: None,
+            planner_provider: None,
+            planner_model: None,
+            worker: (None, None, Detected),
+            planner: (None, None, Detected),
+        },
+        RouteCase {
+            name: "--provider / ZAVORA_PROVIDER routes both roles",
+            profile: "",
+            provider: Provider::Openai,
+            worker_provider: None,
+            planner_provider: None,
+            planner_model: None,
+            worker: (Some(Provider::Openai), None, SharedOption),
+            planner: (Some(Provider::Openai), None, SharedOption),
+        },
+        RouteCase {
+            name: "the profile's provider routes both roles",
+            profile: "[profiles.default]\nprovider = \"deepseek\"\n",
+            provider: Provider::Auto,
+            worker_provider: None,
+            planner_provider: None,
+            planner_model: None,
+            worker: (Some(Provider::Deepseek), None, ProfileShared),
+            planner: (Some(Provider::Deepseek), None, ProfileShared),
+        },
+        RouteCase {
+            name: "--planner-provider keeps the planner off --provider",
+            profile: "",
+            provider: Provider::Openai,
+            worker_provider: None,
+            planner_provider: Some(Provider::Groq),
+            planner_model: None,
+            worker: (Some(Provider::Openai), None, SharedOption),
+            planner: (Some(Provider::Groq), None, RoleOption),
+        },
+        RouteCase {
+            name: "the profile's planner_provider keeps the planner off its provider",
+            profile: "[profiles.default]\nprovider = \"deepseek\"\nplanner_provider = \"groq\"\n",
+            provider: Provider::Auto,
+            worker_provider: None,
+            planner_provider: None,
+            planner_model: None,
+            worker: (Some(Provider::Deepseek), None, ProfileShared),
+            planner: (Some(Provider::Groq), None, ProfileRole),
+        },
+        RouteCase {
+            name: "--provider beats the profile's role keys and leaves their models behind",
+            profile: SETUP_PROFILE,
+            provider: Provider::Openai,
+            worker_provider: None,
+            planner_provider: None,
+            planner_model: None,
+            worker: (Some(Provider::Openai), None, SharedOption),
+            planner: (Some(Provider::Openai), None, SharedOption),
+        },
+        RouteCase {
+            name: "--provider naming the profile's provider keeps the profile's models",
+            profile: SETUP_PROFILE,
+            provider: Provider::Anthropic,
+            worker_provider: None,
+            planner_provider: None,
+            planner_model: None,
+            worker: (
+                Some(Provider::Anthropic),
+                Some("claude-haiku-5-5"),
+                SharedOption,
+            ),
+            planner: (
+                Some(Provider::Anthropic),
+                Some("claude-sonnet-5-5"),
+                SharedOption,
+            ),
+        },
+        RouteCase {
+            name: "--worker-provider moves the worker alone",
+            profile: "",
+            provider: Provider::Auto,
+            worker_provider: Some(Provider::Openai),
+            planner_provider: None,
+            planner_model: None,
+            worker: (Some(Provider::Openai), None, RoleOption),
+            planner: (None, None, Detected),
+        },
+        RouteCase {
+            name: "--worker-provider leaves the planner on the profile's provider",
+            profile: "[profiles.default]\nprovider = \"deepseek\"\n",
+            provider: Provider::Auto,
+            worker_provider: Some(Provider::Openai),
+            planner_provider: None,
+            planner_model: None,
+            worker: (Some(Provider::Openai), None, RoleOption),
+            planner: (Some(Provider::Deepseek), None, ProfileShared),
+        },
+        RouteCase {
+            name: "--planner-model applies on the provider --provider chose",
+            profile: "",
+            provider: Provider::Openai,
+            worker_provider: None,
+            planner_provider: None,
+            planner_model: Some("gpt-5.4-mini-2026-03-17"),
+            worker: (Some(Provider::Openai), None, SharedOption),
+            planner: (
+                Some(Provider::Openai),
+                Some("gpt-5.4-mini-2026-03-17"),
+                SharedOption,
+            ),
+        },
+    ];
+
+    let dir = tempdir().expect("temp directory should create");
+    let path = dir.path().join("config.toml");
+    let path = path.to_string_lossy().to_string();
+    let expect = |(provider, model, source): ExpectedRoute, role: ModelRole| {
+        let provider = provider.unwrap_or(detected);
+        let model = model.unwrap_or_else(|| default_model(provider, role));
+        (provider, model.to_string(), source)
+    };
+    for case in cases {
+        std::fs::write(&path, case.profile).expect("config should write");
+        let profiles = load_profiles(&path).expect("profiles should load");
+        let mut cli = test_cli(&path, "default");
+        cli.provider = case.provider;
+        cli.worker_provider = case.worker_provider;
+        cli.planner_provider = case.planner_provider;
+        cli.planner_model = case.planner_model.map(str::to_string);
+        let cfg = resolve_runtime_config(&cli, &profiles)
+            .unwrap_or_else(|error| panic!("{}: {error}", case.name));
+
+        assert_eq!(
+            (
+                cfg.worker_provider,
+                cfg.worker_model.clone(),
+                cfg.worker_provider_source
+            ),
+            expect(case.worker, ModelRole::Worker),
+            "worker: {}",
+            case.name
+        );
+        assert_eq!(
+            (
+                cfg.planner_provider,
+                cfg.planner_model.clone(),
+                cfg.planner_provider_source
+            ),
+            expect(case.planner, ModelRole::Planner),
+            "planner: {}",
+            case.name
+        );
+    }
+}
+
+#[test]
+fn an_agents_provider_routes_the_worker_alone() {
+    let dir = tempdir().expect("temp directory should create");
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "[profiles.default]\nprovider = \"deepseek\"\n")
+        .expect("config should write");
+    let path = path.to_string_lossy().to_string();
+    let profiles = load_profiles(&path).expect("profiles should load");
+    let mut agents = implicit_agent_map();
+    agents.insert(
+        "reviewer".to_string(),
+        ResolvedAgent {
+            name: "reviewer".to_string(),
+            source: AgentSource::Local,
+            definition_path: None,
+            config: AgentFileConfig {
+                provider: Some(Provider::Openai),
+                ..AgentFileConfig::default()
+            },
+        },
+    );
+
+    let cfg = resolve_runtime_config_with_agents(
+        &test_cli(&path, "default"),
+        &profiles,
+        &agents,
+        Some("reviewer"),
+    )
+    .expect("runtime config should resolve");
+    assert_eq!(
+        (
+            cfg.worker_provider,
+            cfg.worker_model.as_str(),
+            cfg.worker_provider_source
+        ),
+        (
+            Provider::Openai,
+            crate::model_catalog::DEFAULT_WORKER_MODEL,
+            ProviderSource::Agent
+        )
+    );
+    assert_eq!(
+        (cfg.planner_provider, cfg.planner_provider_source),
+        (Provider::Deepseek, ProviderSource::ProfileShared)
+    );
+
+    // Applied to a resolved route, an agent naming another provider without a
+    // model runs on that provider's default rather than the old provider's model.
+    let mut delegated = resolve_runtime_config(&test_cli(&path, "default"), &profiles)
+        .expect("runtime config should resolve");
+    apply_agent_overrides(&mut delegated, &agents["reviewer"]);
+    assert_eq!(
+        (delegated.worker_provider, delegated.worker_model.as_str()),
+        (Provider::Openai, crate::model_catalog::DEFAULT_WORKER_MODEL)
+    );
+    assert_eq!(delegated.planner_provider, Provider::Deepseek);
+}
+
+#[test]
+fn chat_provider_switch_moves_the_planner_only_while_it_follows() {
+    let mut cfg = base_cfg();
+    cfg.worker_provider_source = ProviderSource::SharedOption;
+    cfg.planner_provider_source = ProviderSource::SharedOption;
+
+    cfg.switch_provider(Provider::Deepseek);
+    assert_eq!(
+        (
+            cfg.worker_provider,
+            cfg.worker_model.as_str(),
+            cfg.planner_provider,
+            cfg.planner_model.as_str()
+        ),
+        (
+            Provider::Deepseek,
+            "deepseek-flash",
+            Provider::Deepseek,
+            "deepseek-v4-pro"
+        )
+    );
+
+    cfg.switch_planner_provider(Provider::Groq);
+    cfg.switch_provider(Provider::Anthropic);
+    assert_eq!(
+        (
+            cfg.worker_provider,
+            cfg.planner_provider,
+            cfg.planner_provider_source
+        ),
+        (
+            Provider::Anthropic,
+            Provider::Groq,
+            ProviderSource::ChatRole
+        )
+    );
+}
+
 #[test]
 fn an_auto_profile_resolves_to_a_concrete_provider_and_its_defaults() {
     let dir = tempdir().expect("temp directory should create");

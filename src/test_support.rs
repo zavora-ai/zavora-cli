@@ -1,7 +1,7 @@
 //! Shared deterministic fixtures for crate-level unit tests.
 
 use crate::cli::{GuardrailMode, Provider, RetrievalBackend, SessionBackend, ToolConfirmationMode};
-use crate::config::{AgentSource, RuntimeConfig};
+use crate::config::{AgentSource, ProviderSource, RuntimeConfig};
 
 pub(crate) fn base_cfg() -> RuntimeConfig {
     RuntimeConfig {
@@ -26,8 +26,10 @@ pub(crate) fn base_cfg() -> RuntimeConfig {
         model: None,
         worker_provider: Provider::Openai,
         worker_model: crate::model_catalog::DEFAULT_WORKER_MODEL.to_string(),
+        worker_provider_source: ProviderSource::RoleOption,
         planner_provider: Provider::Openai,
         planner_model: crate::model_catalog::DEFAULT_PLANNER_MODEL.to_string(),
+        planner_provider_source: ProviderSource::RoleOption,
         planner_call_budget: 4,
         api_key: None,
         ollama_host: None,
@@ -42,6 +44,8 @@ pub(crate) fn base_cfg() -> RuntimeConfig {
         retrieval_max_chunks: 3,
         retrieval_max_chars: 4000,
         retrieval_min_score: 1,
+        rag_store: "project".to_string(),
+        rag_embedder: crate::cli::RagEmbedder::Auto,
         tool_confirmation_mode: ToolConfirmationMode::McpOnly,
         mode: None,
         sandbox: Default::default(),

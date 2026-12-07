@@ -13,8 +13,6 @@ pub mod glob;
 pub mod grep;
 #[cfg(feature = "lsp")]
 pub mod lsp;
-#[cfg(feature = "rag")]
-pub mod rag;
 #[cfg(feature = "sandbox")]
 pub mod sandbox;
 pub mod secret_policy;
@@ -335,11 +333,9 @@ pub fn build_builtin_tools() -> Vec<Arc<dyn Tool>> {
     #[cfg(feature = "sandbox")]
     tools.push(sandbox::build_sandbox_tool());
 
-    // Feature-gated: RAG retrieval tool
+    // Search of the project RAG index, offered once `rag ingest` has built one.
     #[cfg(feature = "rag")]
-    if let Ok(rag_tool) = rag::build_rag_tool() {
-        tools.push(rag_tool);
-    }
+    tools.extend(crate::rag::tool::agent_tool());
 
     tools
 }

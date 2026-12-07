@@ -16,6 +16,12 @@ Setup asks which provider to use and stores the API key in the operating-system 
 export ANTHROPIC_API_KEY="..."
 ```
 
+`--provider` (or `ZAVORA_PROVIDER`) picks the provider for one run instead; it moves the worker and the planner together:
+
+```bash
+zavora-cli --provider openai ask "Summarize this repository"
+```
+
 ## 2. Inspect model routing
 
 ```bash
@@ -60,7 +66,9 @@ Inside chat:
 /planner-provider openai
 ```
 
-From the shell:
+`/provider <name>` moves both roles unless the planner was set on its own; `/planner-provider` moves the planner alone.
+
+From the shell, one role at a time:
 
 ```bash
 zavora-cli \
@@ -95,7 +103,21 @@ session_backend = "sqlite"
 session_db_url = "sqlite://.zavora/sessions.db"
 ```
 
-## 6. Connect MCP capabilities
+## 6. Search your files
+
+Index the documents and code worth searching; the agent then finds passages in
+them with `rag_search`:
+
+```bash
+zavora-cli rag ingest docs src
+zavora-cli rag search "how are releases tagged"
+zavora-cli rag status
+```
+
+Run `zavora-cli rag ingest` again after changes; only changed files are read.
+[`docs/RAG.md`](docs/RAG.md) covers embedders and what leaves the machine.
+
+## 7. Connect MCP capabilities
 
 Configure a local stdio server:
 
@@ -116,7 +138,7 @@ zavora-cli mcp discover --server project-tools
 
 Zavora can also expose its own tools as an MCP server with `zavora-cli mcp serve`. Calls that change anything run only when the server was started with approval for them, for example `zavora-cli --approve-tool fs_write mcp serve`.
 
-## 7. Verify an installation
+## 8. Verify an installation
 
 These commands do not call a paid model:
 
