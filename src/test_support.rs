@@ -50,6 +50,7 @@ pub(crate) fn base_cfg() -> RuntimeConfig {
         mode: None,
         sandbox: Default::default(),
         allow_unsandboxed: false,
+        reviewer: crate::governance::reviewer::ReviewerSettings::default(),
         require_confirm_tool: Vec::new(),
         approve_tool: Vec::new(),
         tool_timeout_secs: 45,

@@ -18,6 +18,8 @@
 //! Listings show a call's arguments and fingerprint with secrets redacted
 //! (`[REDACTED:<kind>]`) and name the kinds under `redacted`; the decision
 //! still binds to the exact arguments, so a listed call is named by its `id`.
+//! A call the approval reviewer passed on carries its reason under `reviewer`
+//! in the listing of the process that held it.
 //!
 //! Resuming continues the session's history, where the held call is. With
 //! `--session-backend sqlite` the history is in the configured database. With
@@ -192,6 +194,10 @@ pub fn pending_json(pending: &[PendingApproval]) -> Vec<Value> {
                         .collect::<Vec<_>>()
                 );
             }
+            // Why the approval reviewer passed the call on, when it did in this process.
+            if let Some(note) = super::reviewer::peek_note(&call.fingerprint) {
+                entry["reviewer"] = json!(note);
+            }
             entry
         })
         .collect()
@@ -199,7 +205,13 @@ pub fn pending_json(pending: &[PendingApproval]) -> Vec<Value> {
 
 /// One line of a text listing: the arguments redacted before they are cut, so
 /// a cut never leaves part of a secret.
-fn listed_line(number: &Value, tool: &str, args: &Value, kinds: &[SecretKind]) -> String {
+fn listed_line(
+    number: &Value,
+    tool: &str,
+    args: &Value,
+    kinds: &[SecretKind],
+    reviewer: Option<&str>,
+) -> String {
     let (args, more) = secrets::redact_json(args);
     let mut line = format!(
         "  {number}. {tool} {}",
@@ -213,6 +225,12 @@ fn listed_line(number: &Value, tool: &str, args: &Value, kinds: &[SecretKind]) -
         ));
     }
     line.push('\n');
+    if let Some(note) = reviewer {
+        line.push_str(&format!(
+            "     the approval reviewer passed it to you: {}\n",
+            crate::text::truncate(note, 200, "…")
+        ));
+    }
     line
 }
 
@@ -225,6 +243,7 @@ pub fn pending_text(pending: &[PendingApproval]) -> String {
             &call.request.tool_name,
             &call.request.args,
             &[],
+            super::reviewer::peek_note(&call.fingerprint).as_deref(),
         ));
     }
     out.push_str(
@@ -254,6 +273,7 @@ pub fn pending_text_from_json(pending: &[Value]) -> String {
             call["tool"].as_str().unwrap_or("?"),
             &call["args"],
             &kinds,
+            call["reviewer"].as_str(),
         ));
     }
     out.push_str(

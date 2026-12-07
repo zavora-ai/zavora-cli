@@ -88,6 +88,14 @@ of refusing it. The run stops after the model's turn, and nothing waits:
    approved calls run, denied ones report the reason to the model, and the model
    carries on. A run that holds calls again answers `409` again.
 
+With the [approval reviewer](APPROVAL_REVIEWER.md) on (`--reviewer` when the
+server starts, or `[reviewer]` in its profile), the reviewer answers a held call
+before step 1: an approval runs it within the request, a denial is reported to
+the model, and only a call it passes on (or one it never answers, such as an
+`always_ask` rule's) is held. Such an entry carries the reviewer's reason under
+`reviewer`. Reviewer requests use the server's provider key and count against
+the run's budget.
+
 Held calls and decisions are kept in `~/.zavora/approvals.db` of the server's
 user, keyed by app, user and session, so `zavora-cli approvals` sees and decides
 the same calls ([`HEADLESS.md`](HEADLESS.md#held-calls)). A decision binds to
@@ -142,7 +150,8 @@ outside the sandbox; without a token, any local process could give it.
 }
 ```
 
-`pending_approvals` has the shape of the headless result's list. Each call's
+`pending_approvals` has the shape of the headless result's list (with
+`reviewer` on a call the approval reviewer passed on). Each call's
 `args` and `fingerprint` have secrets replaced by `[REDACTED:<kind>]`, and an
 entry that held one names the kinds in `redacted`
 ([`GUARDRAIL_POLICY.md`](GUARDRAIL_POLICY.md#outside-the-model));

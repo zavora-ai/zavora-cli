@@ -131,6 +131,8 @@ Before the Workspace opens in a folder with project configuration you have not t
 
 `/freeze [reason]` is the kill switch: no new tool call or model call starts in the process — the running turn included — until `/unfreeze`. `/status` shows whether it is on. See [`KILL_SWITCH.md`](KILL_SWITCH.md).
 
+With the governed core and the approval reviewer on (`--reviewer`), a small model answers a held call before the card appears; a card it passed on says so and why. `/status` and `/permissions` show whether it is on and this session's counts, and `/usage` adds its token line. See [`APPROVAL_REVIEWER.md`](APPROVAL_REVIEWER.md).
+
 ## BUILD and PLAN
 
 BUILD inspects, edits, runs, and verifies. PLAN reasons through the work without

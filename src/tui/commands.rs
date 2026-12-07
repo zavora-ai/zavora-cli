@@ -177,7 +177,11 @@ pub(super) async fn dispatch_tui_command(
             Ok(events) => {
                 let usage =
                     compute_context_usage(&events, &provider.to_string(), &cfg.worker_model);
-                app.push_system(format_context_markdown(&usage));
+                let mut text = format_context_markdown(&usage);
+                if let Some(line) = crate::governance::reviewer::usage_line(cfg) {
+                    text.push_str(&format!("\n\n{line}"));
+                }
+                app.push_system(text);
             }
             Err(error) => app.push_system(format!("Context inspection failed: {error}")),
         },
@@ -1175,7 +1179,7 @@ pub(super) async fn handle_memory_command(app: &mut App, subcommand: &str) {
 
 pub(super) fn format_status_markdown(cfg: &RuntimeConfig, app: &App) -> String {
     format!(
-        "## Workspace status\n\n- **Profile:** `{}`\n- **Agent:** `{}` ({})\n- **Mode:** {}\n- **Worker:** {} / `{}`\n- **Planner:** {} / `{}`\n- **Session:** `{}`\n- **Context:** {}%\n- **Auto-compact:** {}\n- **Run history:** {}\n- **Mouse capture:** {}\n- **Kill switch:** {}\n- **Folder trust:** {}",
+        "## Workspace status\n\n- **Profile:** `{}`\n- **Agent:** `{}` ({})\n- **Mode:** {}\n- **Worker:** {} / `{}`\n- **Planner:** {} / `{}`\n- **Session:** `{}`\n- **Context:** {}%\n- **Auto-compact:** {}\n- **Run history:** {}\n- **Mouse capture:** {}\n- **Kill switch:** {}\n- **Folder trust:** {}\n- **Approval reviewer:** {}",
         cfg.profile,
         cfg.agent_name,
         cfg.agent_source.label(),
@@ -1200,7 +1204,8 @@ pub(super) fn format_status_markdown(cfg: &RuntimeConfig, app: &App) -> String {
         crate::governance::status_line(),
         crate::governance::trust::current()
             .map(crate::governance::trust::ProjectTrust::status_line)
-            .unwrap_or_else(|| "undecided".to_string())
+            .unwrap_or_else(|| "undecided".to_string()),
+        crate::governance::reviewer::status_line(cfg)
     )
 }
 

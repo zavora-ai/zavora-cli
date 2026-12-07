@@ -21,6 +21,9 @@ pub async fn run_doctor(cfg: &RuntimeConfig) -> Result<()> {
     for line in crate::governed::sandbox::describe(cfg).lines() {
         println!("Sandbox: {line}");
     }
+    for line in cfg.reviewer.describe() {
+        println!("Approval reviewer: {line}");
+    }
 
     let checks = [
         ("GOOGLE_API_KEY", env_present("GOOGLE_API_KEY")),

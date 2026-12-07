@@ -806,6 +806,24 @@ pub async fn launch_worker(
         "ZAVORA_MODE",
         crate::governed::session_mode(options.cfg).await.as_str(),
     );
+    // The worker keeps this process's approval reviewer choice and route.
+    #[cfg(feature = "governed-core")]
+    {
+        let reviewer = &options.cfg.reviewer;
+        command.env(
+            "ZAVORA_REVIEWER",
+            if reviewer.enabled() { "true" } else { "false" },
+        );
+        if let Some(provider) = reviewer.provider {
+            command.env(
+                "ZAVORA_REVIEWER_PROVIDER",
+                format!("{provider:?}").to_ascii_lowercase(),
+            );
+        }
+        if let Some(model) = &reviewer.model {
+            command.env("ZAVORA_REVIEWER_MODEL", model);
+        }
+    }
     if !explicit_config && trusted {
         command.env(crate::config::PROJECT_CONFIG_ENV, &config_path);
     }

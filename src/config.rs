@@ -70,6 +70,9 @@ pub struct RuntimeConfig {
     pub sandbox: crate::governance::sandbox::SandboxSettings,
     /// `--allow-unsandboxed`: a run with nobody to ask may retry on the host.
     pub allow_unsandboxed: bool,
+    /// The governed core's approval reviewer: profile `[reviewer]` plus
+    /// `--reviewer`, `--reviewer-provider` and `--reviewer-model`.
+    pub reviewer: crate::governance::reviewer::ReviewerSettings,
     pub require_confirm_tool: Vec<String>,
     pub approve_tool: Vec<String>,
     pub tool_timeout_secs: u64,
@@ -140,6 +143,9 @@ pub struct ProfileConfig {
     pub mode: Option<crate::governance::WorkMode>,
     /// The governed core's OS sandbox (`[profiles.<name>.sandbox]`).
     pub sandbox: Option<crate::governance::sandbox::SandboxSettings>,
+    /// The governed core's approval reviewer (`[profiles.<name>.reviewer]`),
+    /// off unless turned on.
+    pub reviewer: Option<crate::governance::reviewer::ReviewerSettings>,
     #[serde(default)]
     pub require_confirm_tool: Vec<String>,
     #[serde(default)]
@@ -593,12 +599,16 @@ impl ProviderSource {
             (Self::RoleOption, ModelRole::Worker | ModelRole::Utility) => {
                 "--worker-provider / ZAVORA_WORKER_PROVIDER"
             }
+            (Self::RoleOption, ModelRole::Reviewer) => {
+                "--reviewer-provider / ZAVORA_REVIEWER_PROVIDER"
+            }
             (Self::SharedOption, _) => "--provider / ZAVORA_PROVIDER",
             (Self::Agent, _) => "the agent's provider",
             (Self::ProfileRole, ModelRole::Planner) => "profile planner_provider",
             (Self::ProfileRole, ModelRole::Worker | ModelRole::Utility) => {
                 "profile worker_provider"
             }
+            (Self::ProfileRole, ModelRole::Reviewer) => "profile reviewer.provider",
             (Self::ProfileShared, _) => "profile provider",
             (Self::Detected, _) => "detected from credentials",
             (Self::ChatShared, _) => "/provider in chat",
@@ -833,6 +843,7 @@ fn sqlite_url_stays_inside(url: &str, workspace: &Path) -> bool {
 /// | `tool_confirmation_mode`, `mode`, `guardrail_input_mode`, `guardrail_output_mode` | Only when stricter than the user's |
 /// | `guardrail_tool_result_mode` | Only when stricter than the user's, whose default is `redact` (`block` > `redact` > `observe` > `disabled`) |
 /// | `sandbox` | Only to restrict (`crate::governance::sandbox::tighten`) |
+/// | `reviewer` | Only to turn it off or narrow it; never its provider or model (`crate::governance::reviewer::tighten`) |
 /// | `session_db_url`, `telemetry_path`, `retrieval_doc_path` | Only when the path stays inside the project |
 /// | `rag_store` | `project`, `user`, or a directory inside the project |
 /// | `permission_rules.always_deny`/`always_ask`, `require_confirm_tool`, `guardrail_terms`, new `mcp_servers` | Added to the user's |
@@ -870,6 +881,7 @@ pub fn tighten_project_profile(
         tool_confirmation_mode,
         mode,
         sandbox,
+        reviewer,
         require_confirm_tool,
         approve_tool,
         tool_timeout_secs,
@@ -961,6 +973,14 @@ pub fn tighten_project_profile(
             project_sandbox,
         ));
         base.sandbox = Some(merged);
+    }
+    if let Some(project_reviewer) = reviewer {
+        let mut merged = base.reviewer.take().unwrap_or_default();
+        ignored.extend(crate::governance::reviewer::tighten(
+            &mut merged,
+            project_reviewer,
+        ));
+        base.reviewer = Some(merged);
     }
     if let Some(mode) = mode {
         let current = base.mode.unwrap_or_else(|| {
@@ -1647,6 +1667,11 @@ pub fn resolve_runtime_config_with_agents(
             cli.no_sandbox,
         ),
         allow_unsandboxed: cli.allow_unsandboxed,
+        reviewer: profile.reviewer.clone().unwrap_or_default().with_run_flags(
+            cli.reviewer,
+            cli.reviewer_provider,
+            cli.reviewer_model.clone(),
+        ),
         require_confirm_tool,
         approve_tool,
         tool_timeout_secs: cli

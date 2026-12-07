@@ -102,5 +102,8 @@ pub fn run_profiles_show(cfg: &RuntimeConfig) -> Result<()> {
         cfg.guardrail_redact_replacement
     );
     println!("MCP servers: {}", cfg.mcp_servers.len());
+    for line in cfg.reviewer.describe() {
+        println!("Approval reviewer: {line}");
+    }
     Ok(())
 }

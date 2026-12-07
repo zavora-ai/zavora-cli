@@ -10,11 +10,13 @@
 //! | Who answers a call a rule holds | `ToolConfirmationHandler` | [`approvals`] |
 //! | The kill switch | `GovernanceControl` | this module |
 //! | Modes of the governed core | `HarnessMode` (with `governed-core`) | [`mode`] |
+//! | The approval reviewer's settings and counts | `ToolReviewer` (with `governed-core`) | [`reviewer`] |
 //!
 //! [`run_config_layer`] puts the first three on a run's `RunConfig`.
 
 pub mod approvals;
 pub mod mode;
+pub mod reviewer;
 pub mod rules;
 pub mod sandbox;
 pub mod trust;

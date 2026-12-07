@@ -121,6 +121,7 @@ fn worker_with(
             max_turns: None,
             prompter: Some(prompter),
             sandbox_enforcer: None,
+            reviewer_model: None,
         },
     )
     .expect("the governed worker builds")
@@ -1208,6 +1209,7 @@ async fn without_an_enforcer_bash_is_not_offered() {
             max_turns: None,
             prompter: Some(Arc::new(ScriptedPrompter::default())),
             sandbox_enforcer: Some(Arc::new(sandbox::UnavailableEnforcer)),
+            reviewer_model: None,
         },
     )
     .expect("the worker builds without bash");
