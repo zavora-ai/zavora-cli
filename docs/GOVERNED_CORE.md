@@ -107,6 +107,10 @@ rule or an ask rule, which are decided first:
 | `T`, `/allow` | Standing rules for this session |
 | The OS sandbox | Sandboxed commands run without a prompt in BUILD and AUTO ([`SANDBOX.md`](SANDBOX.md)); a retry on the host is answered only on its own card, or by `--allow-unsandboxed` with an approval flag |
 
+A headless `ask` holds what needs approval instead of refusing it, exits with
+code 20 and lists the held calls; `zavora-cli approvals` decides and resumes
+them from another process ([`HEADLESS.md`](HEADLESS.md#held-calls)).
+
 One prompter answers for every surface: the Workspace card (`Y`, `T`, `A`, `E`,
 `N`), the classic `[y/n/t/a/e]` prompt, and, for a run with nobody to ask
 (headless, `server serve`), a refusal that says how to allow the call.

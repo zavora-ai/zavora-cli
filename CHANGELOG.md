@@ -47,6 +47,11 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
   Edits to `~/.zavora` are refused and edits to project agent, MCP and plugin
   configuration ask. Repository hooks run inside the sandbox; your own hooks on
   the host. See `docs/SANDBOX.md`.
+- Held calls (governed core): a headless `ask` holds a call that needs approval
+  instead of refusing it, lists it in `text`, `json` and `stream-json` output
+  (`pending_approvals`) and exits with code 20. `zavora-cli approvals
+  list|approve|deny|resume` decides and continues the run from any process;
+  held calls and decisions persist in `~/.zavora/approvals.db`.
 - `.adk/harness.toml` is listed and fingerprinted by folder trust; with the
   governed core its `mode` applies only when stricter and its hooks run only in
   a trusted folder. A project profile's `mode` applies only when stricter.

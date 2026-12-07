@@ -65,6 +65,9 @@ struct ResultDocument<'a> {
     model: &'a str,
     response: &'a str,
     stats: RunStats,
+    /// Calls the run held for approval (governed core); the run exits with 20.
+    #[serde(skip_serializing_if = "<[Value]>::is_empty")]
+    pending_approvals: &'a [Value],
 }
 
 pub fn should_read_stdin(force: bool, suppress: bool) -> bool {
@@ -222,7 +225,10 @@ async fn run_headless_to<W: Write>(
                 sequence += 1;
             }
         }
-        fail_on_error_only_response(&answer, &runtime_errors)?;
+        let pending = held_calls(cfg).await?;
+        if pending.is_empty() {
+            fail_on_error_only_response(&answer, &runtime_errors)?;
+        }
         let answer = apply_guardrail(cfg, telemetry, "output", cfg.guardrail_output_mode, &answer)?;
         write_result_event(
             writer,
@@ -231,21 +237,35 @@ async fn run_headless_to<W: Write>(
             &answer,
             started.elapsed().as_millis(),
             tool_calls,
+            &pending,
         )?;
+        finish_held(writer, &pending)?;
         answer
     } else {
         let (answer, captured_tool_calls) =
             run_buffered(runner, cfg, prompt, retrieval, telemetry).await?;
         tool_calls = captured_tool_calls;
+        let pending = held_calls(cfg).await?;
         let answer = apply_guardrail(cfg, telemetry, "output", cfg.guardrail_output_mode, &answer)?;
         match format {
-            OutputFormat::Text => writeln!(writer, "{answer}")?,
+            OutputFormat::Text => {
+                writeln!(writer, "{answer}")?;
+                #[cfg(feature = "governed-core")]
+                if !pending.is_empty() {
+                    writeln!(
+                        writer,
+                        "{}",
+                        crate::governed::held::pending_text_from_json(&pending)
+                    )?;
+                }
+            }
             OutputFormat::Json => write_result_document(
                 writer,
                 metadata,
                 &answer,
                 started.elapsed().as_millis(),
                 tool_calls,
+                &pending,
             )?,
             OutputFormat::StreamJson => {
                 write_event(writer, 0, "init", metadata, json!({"buffered": true}))?;
@@ -265,9 +285,11 @@ async fn run_headless_to<W: Write>(
                     &answer,
                     started.elapsed().as_millis(),
                     tool_calls,
+                    &pending,
                 )?;
             }
         }
+        finish_held(writer, &pending)?;
         answer
     };
 
@@ -378,6 +400,30 @@ fn write_event<W: Write>(
     )
 }
 
+/// The calls this run held for approval, as the output lists them.
+async fn held_calls(cfg: &RuntimeConfig) -> Result<Vec<Value>> {
+    #[cfg(feature = "governed-core")]
+    if crate::governed::held::holding() {
+        let pending = crate::governed::held::pending(cfg).await?;
+        return Ok(crate::governed::held::pending_json(&pending));
+    }
+    let _ = cfg;
+    Ok(Vec::new())
+}
+
+/// Ends a run that held calls with the error that exits with code 20.
+fn finish_held<W: Write>(writer: &mut W, pending: &[Value]) -> Result<()> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    writer.flush()?;
+    #[cfg(feature = "governed-core")]
+    return Err(crate::governed::held::held_error(pending.len()));
+    #[cfg(not(feature = "governed-core"))]
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn write_result_event<W: Write>(
     writer: &mut W,
     sequence: u64,
@@ -385,14 +431,10 @@ fn write_result_event<W: Write>(
     answer: &str,
     duration_ms: u128,
     tool_calls: usize,
+    pending: &[Value],
 ) -> Result<()> {
-    write_event(
-        writer,
-        sequence,
-        "result",
-        metadata,
-        json!({
-            "success": true,
+    let mut data = json!({
+            "success": pending.is_empty(),
             "response": answer,
             "provider": metadata.provider,
             "model": metadata.model,
@@ -401,8 +443,11 @@ fn write_result_event<W: Write>(
                 "response_chars": answer.chars().count(),
                 "tool_calls": tool_calls
             }
-        }),
-    )
+    });
+    if !pending.is_empty() {
+        data["pending_approvals"] = json!(pending);
+    }
+    write_event(writer, sequence, "result", metadata, data)
 }
 
 fn write_result_document<W: Write>(
@@ -411,11 +456,12 @@ fn write_result_document<W: Write>(
     answer: &str,
     duration_ms: u128,
     tool_calls: usize,
+    pending: &[Value],
 ) -> Result<()> {
     let document = ResultDocument {
         schema_version: HEADLESS_SCHEMA_VERSION,
         event_type: "result",
-        success: true,
+        success: pending.is_empty(),
         command: &metadata.command,
         session_id: &metadata.session_id,
         provider: &metadata.provider,
@@ -426,6 +472,7 @@ fn write_result_document<W: Write>(
             response_chars: answer.chars().count(),
             tool_calls,
         },
+        pending_approvals: pending,
     };
     write_json_line(writer, &document)
 }
@@ -501,7 +548,7 @@ mod tests {
             model: "test".into(),
         };
         let mut output = Vec::new();
-        write_result_document(&mut output, &metadata, "hello", 7, 2).unwrap();
+        write_result_document(&mut output, &metadata, "hello", 7, 2, &[]).unwrap();
         let value: Value = serde_json::from_slice(&output).unwrap();
         assert_eq!(value["schema_version"], HEADLESS_SCHEMA_VERSION);
         assert_eq!(value["type"], "result");

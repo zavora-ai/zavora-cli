@@ -218,7 +218,9 @@ sandbox with the workspace read-only ([`MODES.md`](MODES.md), [`SANDBOX.md`](SAN
 
 `ask`, `workflow`, `release-plan`, `agents run`, `agents parallel`, durable agent
 workers, `teams run`, `ralph`, `server serve`, and `mcp serve` never wait for an
-approval. A call that would ask is refused, and the refusal is returned to the
+approval. With the governed core, `ask` holds such a call instead of refusing
+it, exits with code 20, and `zavora-cli approvals` continues the run
+([`HEADLESS.md`](HEADLESS.md#held-calls)). A call that would ask is refused, and the refusal is returned to the
 model (and, for the server, to the HTTP caller). Approve narrowly before the
 command name:
 

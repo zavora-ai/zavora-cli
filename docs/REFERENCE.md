@@ -32,6 +32,7 @@ The output and input options (`-o`, `-f`, `--stdin`, `--no-stdin`,
 | `sessions list\|show\|delete\|prune` | Session lifecycle (`delete` and `prune` need `--force`; `prune --dry-run` previews) |
 | `skills search\|list\|info\|validate\|install\|link\|update\|enable\|disable\|uninstall` | Skills; `search` and registry installs read a local registry (`ZAVORA_SKILLS_REGISTRY`, `./skills-registry`, `../skills-registry`, `~/.zavora/registries/skills`) |
 | `plugins` (alias `extensions`) `list\|info\|validate\|install\|link\|update\|enable\|disable\|uninstall\|doctor` | Cross-CLI plugins; see [`PLUGINS.md`](PLUGINS.md) |
+| `approvals list\|approve N\|deny N [--reason R]\|resume` | Governed core: the calls a headless `ask` held for approval in this session (`--session-id` picks another), their decisions, and continuing the run; see [`HEADLESS.md`](HEADLESS.md#held-calls) |
 | `trust show\|grant\|revoke\|list` | Folder trust: what a folder's project configuration would activate, and the recorded decisions; see [`FOLDER_TRUST.md`](FOLDER_TRUST.md) |
 | `instructions list\|show` | AGENTS.md, GEMINI.md, and CLAUDE.md context; see [`PROJECT_INSTRUCTIONS.md`](PROJECT_INSTRUCTIONS.md) |
 | `rag ingest [PATH]...\|status\|list\|search QUERY\|clear` | The project RAG index the agent's `rag_search` tool searches; `ingest` without a path re-ingests the paths ingested before; see [`RAG.md`](RAG.md) |
@@ -230,5 +231,6 @@ governed core.
 | 10 | Provider or configuration failure |
 | 11 | Session or storage failure |
 | 12 | Tool, MCP, or retrieval failure |
+| 20 | The run held calls for approval (governed core); `zavora-cli approvals` lists, decides and resumes them |
 | 42 | Invalid or missing input, including a prompt over `--max-prompt-chars` |
 | 70 | Internal failure |

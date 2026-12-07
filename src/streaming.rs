@@ -280,11 +280,7 @@ pub async fn run_prompt(
     telemetry: &TelemetrySink,
 ) -> Result<String> {
     let mut stream = runner
-        .run_str(
-            &cfg.user_id,
-            &cfg.session_id,
-            Content::new("user").with_text(prompt),
-        )
+        .run_str(&cfg.user_id, &cfg.session_id, user_content(prompt))
         .await
         .context("failed to start runner stream")?;
 
@@ -369,11 +365,7 @@ pub async fn run_prompt_to_ui(
     tx: tokio::sync::mpsc::UnboundedSender<UiEvent>,
 ) -> Result<String> {
     let mut stream = runner
-        .run_str(
-            &cfg.user_id,
-            &cfg.session_id,
-            Content::new("user").with_text(prompt),
-        )
+        .run_str(&cfg.user_id, &cfg.session_id, user_content(prompt))
         .await
         .context("failed to start runner stream")?;
     let mut tracker = AuthorTextTracker::default();
@@ -461,11 +453,7 @@ pub async fn run_prompt_streaming(
     telemetry: &TelemetrySink,
 ) -> Result<String> {
     let mut stream = runner
-        .run_str(
-            &cfg.user_id,
-            &cfg.session_id,
-            Content::new("user").with_text(prompt),
-        )
+        .run_str(&cfg.user_id, &cfg.session_id, user_content(prompt))
         .await
         .context("failed to start runner stream")?;
 
@@ -715,4 +703,14 @@ pub async fn run_prompt_streaming_with_retrieval(
     };
     let enriched = augment_prompt_with_retrieval(retrieval, prompt, policy)?;
     run_prompt_streaming(runner, cfg, &enriched, telemetry).await
+}
+
+/// The user's content for `prompt`; an empty prompt resumes a run that held
+/// calls, with no new message.
+fn user_content(prompt: &str) -> Content {
+    if prompt.is_empty() {
+        Content::new("user")
+    } else {
+        Content::new("user").with_text(prompt)
+    }
 }
