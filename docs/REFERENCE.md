@@ -28,17 +28,17 @@ The output and input options (`-o`, `-f`, `--stdin`, `--no-stdin`,
 | `teams list\|show\|validate\|topology\|run\|schema` | Governed teams; see [`TEAMS.md`](TEAMS.md) |
 | `capabilities list\|search\|info\|enable\|disable` | Capability packs |
 | `essentials status` | Prepackaged MCP servers and managed companions |
-| `mcp catalog\|add\|remove\|enable\|disable\|auth\|list\|discover\|info\|doctor\|resources\|prompts\|protocol\|serve` | MCP client configuration and diagnostics; MCP server mode; see [`MCP_TOOLSET_MANAGER.md`](MCP_TOOLSET_MANAGER.md) |
+| `mcp catalog\|add\|remove\|enable\|disable\|auth\|list\|discover\|info\|doctor\|resources\|prompts\|protocol\|serve` | MCP client configuration and diagnostics; MCP server mode (with the governed core, a harness worker per MCP session that asks through elicitation or holds calls); see [`MCP_TOOLSET_MANAGER.md`](MCP_TOOLSET_MANAGER.md#server-mode-mcp-serve) |
 | `sessions list\|show\|delete\|prune` | Session lifecycle (`delete` and `prune` need `--force`; `prune --dry-run` previews) |
 | `skills search\|list\|info\|validate\|install\|link\|update\|enable\|disable\|uninstall` | Skills; `search` and registry installs read a local registry (`ZAVORA_SKILLS_REGISTRY`, `./skills-registry`, `../skills-registry`, `~/.zavora/registries/skills`) |
 | `plugins` (alias `extensions`) `list\|info\|validate\|install\|link\|update\|enable\|disable\|uninstall\|doctor` | Cross-CLI plugins; see [`PLUGINS.md`](PLUGINS.md) |
-| `approvals list\|approve N\|deny N [--reason R]\|resume` | Governed core: the calls a headless `ask` held for approval in this session (`--session-id` picks another), their decisions, and continuing the run; see [`HEADLESS.md`](HEADLESS.md#held-calls) |
+| `approvals list\|approve N\|deny N [--reason R]\|resume` | Governed core: the calls held for approval in this session (`--session-id` picks another) by a headless `ask`, `server serve` or `mcp serve`, their decisions (`N` is a number from `list`, a call's `id` or its fingerprint), and continuing the run from the session's stored history (`resume` exits with `11` when the session holds nothing to resume); see [`HEADLESS.md`](HEADLESS.md#held-calls) |
 | `trust show\|grant\|revoke\|list` | Folder trust: what a folder's project configuration would activate, and the recorded decisions; see [`FOLDER_TRUST.md`](FOLDER_TRUST.md) |
 | `instructions list\|show` | AGENTS.md, GEMINI.md, and CLAUDE.md context; see [`PROJECT_INSTRUCTIONS.md`](PROJECT_INSTRUCTIONS.md) |
 | `rag ingest [PATH]...\|status\|list\|search QUERY\|clear` | The project RAG index the agent's `rag_search` tool searches; `ingest` without a path re-ingests the paths ingested before; see [`RAG.md`](RAG.md) |
 | `telemetry report [--path P] [--limit N]` | Summarise the telemetry JSONL file |
 | `eval run [--dataset P] [--output P] [--benchmark-iterations N] [--fail-under X]` | Keyword-retrieval eval harness (default dataset path is relative to the repository) |
-| `server serve [--host H] [--port P]`, `server a2a-smoke` | HTTP server, with `/v1/admin/freeze` and `/v1/admin/unfreeze` for the [kill switch](KILL_SWITCH.md); see [`SERVER_MODE.md`](SERVER_MODE.md) |
+| `server serve [--host H] [--port P]`, `server a2a-smoke` | HTTP server, with `/v1/admin/freeze` and `/v1/admin/unfreeze` for the [kill switch](KILL_SWITCH.md) and, with the governed core, `/v1/approvals` and `/v1/sessions/{id}/resume` for held calls; see [`SERVER_MODE.md`](SERVER_MODE.md) |
 
 ### Subcommand options
 
@@ -88,7 +88,7 @@ The output and input options (`-o`, `-f`, `--stdin`, `--no-stdin`,
 | `--profile NAME` | `ZAVORA_PROFILE` | — | `default` |
 | `--config-path PATH` | `ZAVORA_CONFIG` | — | `~/.zavora/config.toml`, with `.zavora/config.toml` merged over it in a trusted folder; a file named here is used whole |
 | `--app-name`, `--user-id`, `--session-id` | `ZAVORA_APP_NAME`, `ZAVORA_USER_ID`, `ZAVORA_SESSION_ID` | `app_name`, `user_id`, `session_id` | `zavora-cli`, `local-user`, `default-session` |
-| `--session-backend memory\|sqlite` | `ZAVORA_SESSION_BACKEND` | `session_backend` | `memory` |
+| `--session-backend memory\|sqlite` | `ZAVORA_SESSION_BACKEND` | `session_backend` | `memory`; with the governed core a `memory` session that holds calls is copied to `~/.zavora/held-sessions/` until they are resumed |
 | `--session-db-url URL` | `ZAVORA_SESSION_DB_URL` | `session_db_url` | `sqlite://.zavora/sessions.db` |
 | `--show-sensitive-config` | `ZAVORA_SHOW_SENSITIVE_CONFIG` | — | off |
 | `--rag-store project\|user\|DIR` | `ZAVORA_RAG_STORE` | `rag_store` | `project`: `.zavora/rag/` at the project root; see [`RAG.md`](RAG.md#where-the-index-lives) |
@@ -188,7 +188,7 @@ command = "jq -e '.tool_input.path | startswith(\"docs/\")' >/dev/null || exit 2
 | `ZAVORA_TRUST_WORKSPACE` | `1` or `true` trusts the working folder for this run (as `--trust`) |
 | `ZAVORA_TRUST_DIR` | Where folder-trust decisions are kept (default `~/.zavora/trust`) |
 | `ZAVORA_PROJECT_CONFIG` | Set by the supervisor for a durable worker: the parent's project configuration file; not for manual use |
-| `ZAVORA_SERVER_AUTH_TOKEN` | Bearer token for `server serve`; required for a non-loopback bind |
+| `ZAVORA_SERVER_AUTH_TOKEN` | Bearer token for `server serve`; required for a non-loopback bind, and for deciding held calls over HTTP (governed core) |
 | `ZAVORA_SKILLS_REGISTRY` | Local skill registry directory |
 | `ZAVORA_BUNDLED_SKILLS_DIR` | Where embedded skills are materialised (default `~/.zavora/bundled/skills`) |
 | `ZAVORA_ESSENTIALS_DIR` | Managed companion prefix (default `~/.zavora/essentials`) |
@@ -229,8 +229,8 @@ governed core.
 | 0 | Success |
 | 2 | Command-line syntax error |
 | 10 | Provider or configuration failure |
-| 11 | Session or storage failure |
+| 11 | Session or storage failure, including `approvals resume` on a session with nothing to resume |
 | 12 | Tool, MCP, or retrieval failure |
-| 20 | The run held calls for approval (governed core); `zavora-cli approvals` lists, decides and resumes them |
+| 20 | The run held calls for approval (governed core); `zavora-cli approvals` lists, decides and resumes them. `server serve` answers such a run with HTTP `409` instead |
 | 42 | Invalid or missing input, including a prompt over `--max-prompt-chars` |
 | 70 | Internal failure |

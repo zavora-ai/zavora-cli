@@ -79,7 +79,7 @@ Tool confirmation behavior:
 - MCP tools are treated as network egress and ask before running in every confirmation mode.
 - An approval naming the tool (`--approve-tool mcp:ops-tools:search`, profile `approve_tool`, or `permission_rules.always_allow`) lets it run without asking; `--always-approve` approves every tool, including MCP tools.
 - Rules name MCP tools as `mcp:<server>:<tool>`, never by the provider alias (`mcp__ops-tools__search`) the model sees; the governed tool path maps the alias back before matching. A tool keeps its publisher (`mcp:<server>`), declared effect and MCP annotations through the alias, so an approval or audit record binds to the server that published it.
-- Headless commands, `server serve`, and `mcp serve` never ask; an unapproved MCP call is refused with an error naming the tool.
+- Headless commands, `server serve`, and `mcp serve` never wait for a person at a terminal. Without the governed core an unapproved MCP call is refused with an error naming the tool; with it, `ask`, `server serve` and `mcp serve` hold the call for a decision ([`HEADLESS.md`](HEADLESS.md#held-calls), [`SERVER_MODE.md`](SERVER_MODE.md#held-calls-governed-core), [Server mode](#server-mode-mcp-serve)).
 - See [`PERMISSIONS.md`](PERMISSIONS.md) for the full order.
 
 Folder trust:
@@ -94,18 +94,93 @@ If MCP discovery fails during runtime initialization:
 
 ## Server mode (`mcp serve`)
 
-`zavora-cli mcp serve` exposes the built-in tools to an MCP client over stdio.
-Approval comes only from how the server was started: `approved` and
-`allow_dangerous` arguments from the client are discarded, and a call that
-changes anything runs only with `--always-approve`, `--approve-tool NAME`, or a
-profile approval. Every call first passes ADK-Rust's governed tool path, where
-the kill switch and `always_deny` refuse it whatever else applies and an
-`always_ask` rule refuses it unless `--approve-tool` or `--always-approve`
-answers it. Shell commands that need no approval and read-only tools then run.
+`zavora-cli mcp serve` exposes Zavora's tools to an MCP client over stdio.
+Arguments from the client never approve a call: `approved` and
+`allow_dangerous` are discarded before the call is decided, and the kill switch
+refuses every `tools/call` while it is on.
+
+### Without the governed core
+
+The server exposes the built-in tools. Approval comes only from how the server
+was started: a call that changes anything runs only with `--always-approve`,
+`--approve-tool NAME`, or a profile approval. Every call first passes ADK-Rust's
+governed tool path, where the kill switch and `always_deny` refuse it whatever
+else applies and an `always_ask` rule refuses it unless `--approve-tool` or
+`--always-approve` answers it. Shell commands that need no approval and
+read-only tools then run.
 
 ```bash
 zavora-cli --approve-tool fs_write --approve-tool file_edit mcp serve
 ```
+
+### With the governed core
+
+Each `mcp serve` process is one MCP session with its own harness worker
+([`GOVERNED_CORE.md`](GOVERNED_CORE.md)): the harness's file tools, `bash` in
+the OS sandbox ([`SANDBOX.md`](SANDBOX.md)), and Zavora's own built-in tools,
+decided by the session's mode, permission rules, standing rules and protected
+paths, in a folder whose project configuration loads only when trusted
+([`FOLDER_TRUST.md`](FOLDER_TRUST.md)). No model runs: the client calls the
+tools, and each call passes the same governed path a model's call does.
+
+| | |
+|---|---|
+| Tools | `read_file`, `write_file`, `edit_file`, `apply_patch`, `glob`, `grep`, `bash`, `shell_output`, `shell_kill`, and Zavora's built-in tools other than its old file and shell tools |
+| Not offered | `exit_plan_mode` (a client never changes the mode), `harness_help`, `fs_read`, `fs_write`, `file_edit`, `execute_bash` |
+| Session | `--session-id`, else a new `mcp-<time>-<pid>` session per process |
+| Mode | `--mode`, else the profile's (BUILD); a client cannot change it |
+
+What a client can do in each mode:
+
+| Mode | Reads and searches | Edits | `bash` | A retry on the host | Zavora tools with effects |
+|---|---|---|---|---|---|
+| `read-only` | Run | Refused | Refused | Refused | Refused |
+| `plan` | Run | Refused | Runs in the sandbox, workspace read-only | Refused | Refused |
+| `ask` (default) | Run | Need approval | Runs in the sandbox | Needs approval; no standing rule answers it | Need approval |
+| `auto` | Run | Run | Runs in the sandbox | Needs approval; no standing rule answers it | Need approval |
+
+`bash` runs unasked in `ask` and `auto` where the sandbox allows it; where
+commands ask (on Linux in a new project, on Windows, with `[sandbox]` hosts or
+network) each command needs approval ([`SANDBOX.md`](SANDBOX.md)). A deny rule
+refuses in every mode, an `always_ask` rule needs approval in every mode, and
+edits under `.zavora`, `.agents`, `.mcp.json` and `.adk` need approval
+([`SANDBOX.md`](SANDBOX.md)). A call that needs approval is decided this way:
+
+| Server started with | The client declared elicitation | A call that needs approval |
+|---|---|---|
+| `--always-approve` | Either | Runs, except a retry on the host without `--allow-unsandboxed` |
+| No approval flag | Yes | Asked through `elicitation/create`: only an accepted answer with `approve: true` runs it, once; a decline, a cancel or `approve: false` refuses it |
+| No approval flag | No | Held: the tool error names the call's number and the command that approves it; the client calls the tool again with the same arguments once it is approved |
+
+`--approve-tool` and profile `always_allow` patterns answer the mode without
+asking, as standing rules ([`PERMISSIONS.md`](PERMISSIONS.md)). An elicitation
+that is not answered within the confirmation timeout (300 s) holds the call. A
+client on MCP protocol 2026-07-28 or later, which forbids server-to-client
+requests, is treated as one without elicitation.
+
+A held call, as the client sees it:
+
+```text
+Tool 'write_file' requires confirmation: 'write_file' is an edit, which needs approval in ask mode.
+This MCP client cannot be asked (it did not declare the elicitation capability), so the call is
+held as number 1 in session 'mcp-ci'. Approve it with `zavora-cli --session-id mcp-ci approvals
+approve 1` (or refuse it with `zavora-cli --session-id mcp-ci approvals deny 1`), then call the
+tool again with the same arguments. Arguments you send never approve a call.
+```
+
+```bash
+zavora-cli --mode ask --session-id mcp-ci mcp serve
+# in another shell, as the same user:
+zavora-cli --session-id mcp-ci approvals list
+zavora-cli --session-id mcp-ci approvals approve 1
+```
+
+The approval is bound to the exact call (agent, tool, publisher, arguments) and
+to the session, and is spent by the call it approves. No session history is
+involved: the client's repeated call takes the decision from
+`~/.zavora/approvals.db`. A session made for the process (`mcp-<time>-<pid>`)
+ends with it, and the tool error says so; start `mcp serve` with `--session-id`
+to keep held calls across restarts.
 
 ## Failure Handling
 

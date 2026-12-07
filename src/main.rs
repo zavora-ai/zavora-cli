@@ -153,6 +153,9 @@ async fn run_approvals(
                 Ok(())
             }
             ApprovalCommands::Resume => {
+                // Resuming continues the session's history, where the held calls
+                // are; a session without it would start an empty conversation.
+                held::resumable(cfg, &build_session_service(cfg).await?).await?;
                 let (model, provider, model_name) = resolve_model(cfg)?;
                 let runtime_tools = resolve_runtime_tools(cfg).await;
                 approve_runtime_tools(&runtime_tools, headless_options.always_approve);
@@ -164,8 +167,9 @@ async fn run_approvals(
                     Duration::from_secs(cfg.tool_timeout_secs),
                     Some(cfg),
                 )?;
-                let runner =
-                    build_runner_with_run_config(agent, cfg, Some(confirmation.run_config)).await?;
+                let run_config =
+                    holding_run_config(confirmation.run_config, headless_options.always_approve);
+                let runner = build_runner_with_run_config(agent, cfg, Some(run_config)).await?;
                 // An empty prompt continues the session without a new message.
                 run_headless(
                     &runner,
@@ -372,15 +376,21 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
     zavora_cli::tools::confirming::set_headless_mode(
         automation_command || serves_remote_callers(cli.command.as_ref()),
     );
-    // `ask` and `approvals resume` hold calls that need approval instead of
-    // refusing them (governed core).
+    // The surfaces that hold calls (governed core) open the approval store
+    // before their worker is built, so held calls outlive the process.
     #[cfg(feature = "governed-core")]
     if matches!(
         cli.command,
-        Some(Commands::Ask { .. }) | Some(Commands::Approvals { .. })
+        Some(Commands::Ask { .. })
+            | Some(Commands::Approvals { .. })
+            | Some(Commands::Server {
+                command: ServerCommands::Serve { .. }
+            })
+            | Some(Commands::Mcp {
+                command: McpCommands::Serve
+            })
     ) {
         zavora_cli::governed::held::init().await?;
-        zavora_cli::governed::held::hold_calls(true);
     }
     let started_at = Instant::now();
     telemetry.emit(
@@ -462,9 +472,11 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
                 Duration::from_secs(cfg.tool_timeout_secs),
                 Some(&cfg),
             )?;
-            let runner =
-                build_runner_with_run_config(agent, &cfg, Some(tool_confirmation.run_config))
-                    .await?;
+            let run_config = holding_run_config(
+                tool_confirmation.run_config,
+                headless_options.always_approve,
+            );
+            let runner = build_runner_with_run_config(agent, &cfg, Some(run_config)).await?;
             let retrieval = retrieval_service
                 .as_deref()
                 .context("retrieval service should be initialized for ask command")?;
@@ -1156,6 +1168,11 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
             } => run_mcp_prompts(&cfg, &server, name.as_deref(), arguments.as_deref(), json).await,
             McpCommands::Protocol { json } => run_mcp_protocol(json),
             McpCommands::Serve => {
+                // With the governed core each MCP session gets a harness worker:
+                // modes, the sandboxed shell, standing rules and held calls.
+                #[cfg(feature = "governed-core")]
+                zavora_cli::governed::mcp::run(&cfg, headless_options.always_approve).await?;
+                #[cfg(not(feature = "governed-core"))]
                 zavora_cli::mcp_server::run_mcp_server(
                     zavora_cli::mcp_server::McpServePolicy::from_config(
                         &cfg,
@@ -1801,6 +1818,20 @@ fn load_run_profiles(config_path: &str) -> Result<ProfilesFile> {
         );
     }
     Ok(effective.profiles)
+}
+
+/// The run config of `ask` and `approvals resume`: with the governed core the
+/// run holds what needs approval, unless `--always-approve` answers it.
+fn holding_run_config(
+    run_config: adk_rust::RunConfig,
+    always_approve: bool,
+) -> adk_rust::RunConfig {
+    #[cfg(feature = "governed-core")]
+    if !always_approve {
+        return zavora_cli::governed::held::hold_calls(run_config);
+    }
+    let _ = always_approve;
+    run_config
 }
 
 fn approve_runtime_tools(_runtime_tools: &ResolvedRuntimeTools, always_approve: bool) {

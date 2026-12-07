@@ -111,8 +111,9 @@ and exit code. Exit codes are stable:
 | 0 | Success |
 | 2 | CLI syntax error (Clap) |
 | 10 | Provider/configuration failure |
-| 11 | Session/storage failure |
+| 11 | Session/storage failure, including `approvals resume` on a session with nothing to resume |
 | 12 | Tool, MCP, or retrieval failure |
+| 20 | The run held calls for approval (governed core; see [Held calls](#held-calls)) |
 | 42 | Invalid or missing input, including a prompt over the character limit |
 | 70 | Internal failure |
 
@@ -179,10 +180,10 @@ and the command exits with code `20`. Nothing waits on a terminal.
 | Output | Held calls appear as |
 |---|---|
 | `text` | The answer, then `Held for approval (N):` with one numbered line per call |
-| `json` | `"success": false` and `"pending_approvals": [{"number", "tool", "args", "fingerprint", "requested_at"}]` in the result document |
+| `json` | `"success": false` and `"pending_approvals": [{"number", "id", "tool", "args", "fingerprint", "requested_at"}]` in the result document |
 | `stream-json` | The same `pending_approvals` list in the `result` event |
 
-Then, from any process with the same `HOME`, profile and session:
+Then, from any process with the same `HOME`, project, profile and session:
 
 ```bash
 zavora-cli approvals list
@@ -191,19 +192,48 @@ zavora-cli approvals deny 2 --reason "use the staging database"
 zavora-cli approvals resume
 ```
 
-`resume` continues the session without a new message: approved calls run,
+`approve` and `deny` take the call's number from `list`, its `id` or its
+fingerprint. `resume` continues the session without a new message: approved calls run,
 denied ones return the reason to the model, and the model carries on. It exits
 with `20` again if the model's next calls are held. Held calls and decisions are
 kept in `~/.zavora/approvals.db`, keyed by app, user and session. A decision binds
 to the call's fingerprint — the agent, the tool, its publisher and the exact
 arguments — so approving one command never approves another.
 
+The resumed run reads the held call from the session's stored history; the
+model is not asked for the call again:
+
+| Session backend | Where the held session is kept |
+|---|---|
+| `--session-backend sqlite` | The configured database (`--session-db-url`), as every session |
+| `memory` (the default) | A copy in `~/.zavora/held-sessions/<project>.db` (one file per project, named by the SHA-256 of the project root), written when the run stops with held calls and removed once none is left. The run says so on stderr |
+
+`resume`, and the next `ask` of the session, continue from the kept copy. A
+`resume` whose session holds nothing to resume — no stored history in this
+project, or no held call left in it — fails before any model call with exit
+code `11` and says which.
+
 `--always-approve` still answers every call (a retry outside the sandbox
 excepted, see [`SANDBOX.md`](SANDBOX.md)), and `--approve-tool PATTERN` answers
 the calls the mode holds, so a run with either holds less. A call held by an
 `always_ask` rule is held even with `--approve-tool`, for an explicit decision.
-Other automation commands (`workflow`, `agents run`, `teams run`, `ralph`) still
-refuse calls that need approval.
+
+Each run decides for itself whether it holds: the command marks the run's
+configuration, so one process can serve runs that hold beside runs that ask.
+
+| Surface | A call that needs approval |
+|---|---|
+| `ask`, `approvals resume` | Held; exit code `20` |
+| `server serve` | Held; the request answers `409` ([`SERVER_MODE.md`](SERVER_MODE.md#held-calls-governed-core)) |
+| `mcp serve` | Asked through MCP elicitation when the client supports it, otherwise held ([`MCP_TOOLSET_MANAGER.md`](MCP_TOOLSET_MANAGER.md#server-mode-mcp-serve)) |
+| `workflow`, `teams run`, `ralph`, `agents parallel` | Refused, with a message naming `--approve-tool` and `--always-approve` |
+| `agents run NAME` | Refused, as above |
+
+`agents run` does not hold. A held call is bound to the agent that made it,
+and `approvals resume` continues the session as the workspace's agent (or the
+one `--agent` names); a resume that forgot `--agent NAME` would refuse the call
+and spend its approval. Durable workers (`agents spawn`) refuse as well until
+they can report a run waiting for approval.
 
 ## Logging
 

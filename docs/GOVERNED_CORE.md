@@ -37,7 +37,9 @@ answers that those modes need the governed core.
 | Approvals | `Y`, `T`, `N`; session trust per tool | `Y`, `T`, `A`, `E`, `N`; standing rules (`/permissions`) |
 | `.adk/harness.toml` | Ignored | Read in a trusted folder: its `mode` may only tighten, its hooks run as workspace hooks |
 | Specialists, configured subagents, `plan_work` | Tools | Delegates: callable in every mode; the calls they make are decided by the same policy |
-| Teams (`zavora-cli teams run`), `mcp serve`, durable workers | Unchanged | Unchanged: team members stay plain agents under the team runner's rules, and `mcp serve` exposes Zavora's tools directly |
+| Teams (`zavora-cli teams run`), durable workers | Unchanged | Unchanged: team members stay plain agents under the team runner's rules |
+| `server serve` | Refuses a call that needs approval | Holds it: `409` with the held calls, approval endpoints, and resume ([`SERVER_MODE.md`](SERVER_MODE.md#held-calls-governed-core)) |
+| `mcp serve` | Zavora's built-in tools, approved only by the server's flags | A harness worker per MCP session: the harness tools, the session's mode, the sandboxed shell; a call that needs approval is asked through MCP elicitation or held ([`MCP_TOOLSET_MANAGER.md`](MCP_TOOLSET_MANAGER.md#with-the-governed-core)) |
 
 ## Tool names
 
@@ -107,13 +109,23 @@ rule or an ask rule, which are decided first:
 | `T`, `/allow` | Standing rules for this session |
 | The OS sandbox | Sandboxed commands run without a prompt in BUILD and AUTO ([`SANDBOX.md`](SANDBOX.md)); a retry on the host is answered only on its own card, or by `--allow-unsandboxed` with an approval flag |
 
-A headless `ask` holds what needs approval instead of refusing it, exits with
-code 20 and lists the held calls; `zavora-cli approvals` decides and resumes
-them from another process ([`HEADLESS.md`](HEADLESS.md#held-calls)).
+A run with nobody to ask holds what needs approval instead of refusing it:
+
+| Surface | Held call | Decided with |
+|---|---|---|
+| `ask`, `approvals resume` | Exit code 20 and the held calls in the output | `zavora-cli approvals`, from any process ([`HEADLESS.md`](HEADLESS.md#held-calls)) |
+| `server serve` | `409` with `pending_approvals` | `/v1/approvals/{id}/approve` or `/deny`, then `/v1/sessions/{id}/resume` ([`SERVER_MODE.md`](SERVER_MODE.md#held-calls-governed-core)) |
+| `mcp serve`, client without elicitation | A tool error naming the call | `zavora-cli --session-id S approvals approve N`, then the client calls again ([`MCP_TOOLSET_MANAGER.md`](MCP_TOOLSET_MANAGER.md#with-the-governed-core)) |
+
+Holding is a mark on each run's configuration, not a process setting, so one
+process can serve runs that hold beside runs that ask (an `mcp serve` client
+that can answer elicitation, for one).
 
 One prompter answers for every surface: the Workspace card (`Y`, `T`, `A`, `E`,
-`N`), the classic `[y/n/t/a/e]` prompt, and, for a run with nobody to ask
-(headless, `server serve`), a refusal that says how to allow the call.
+`N`), the classic `[y/n/t/a/e]` prompt, MCP elicitation for an `mcp serve`
+client that supports it, and, for a run with nobody to ask that does not hold
+(`workflow`, `agents run`, `teams run`, `ralph`), a refusal that says how to
+allow the call.
 [`MODES.md`](MODES.md#standing-approvals) covers standing approvals, the card
 and `/permissions`.
 

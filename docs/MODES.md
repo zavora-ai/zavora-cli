@@ -143,9 +143,14 @@ plan and offers `Y` and `N`.
 A headless `zavora-cli ask` holds a call the mode holds: the run stops, exits
 with code 20 and lists the call, and `zavora-cli approvals approve N` then
 `approvals resume` continue it ([`HEADLESS.md`](HEADLESS.md#held-calls)).
-`server serve`, `mcp serve` and the other automation commands still refuse such
-a call with a message naming `--approve-tool TOOL`, `--always-approve`, and a
-mode that allows it. Choose the mode for an unattended run with `--mode`:
+`server serve` holds it too and answers `409`
+([`SERVER_MODE.md`](SERVER_MODE.md#held-calls-governed-core)); `mcp serve` asks
+the client's user through MCP elicitation, or holds it for a client that cannot
+be asked ([`MCP_TOOLSET_MANAGER.md`](MCP_TOOLSET_MANAGER.md#with-the-governed-core)).
+The other automation commands (`workflow`, `agents run`, `teams run`, `ralph`)
+still refuse such a call with a message naming `--approve-tool TOOL`,
+`--always-approve`, and a mode that allows it. Choose the mode for an unattended
+run, a server or an MCP session with `--mode`:
 
 ```bash
 zavora-cli --mode plan ask "review the open TODOs and propose an order"

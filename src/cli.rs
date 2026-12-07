@@ -346,7 +346,9 @@ pub enum McpCommands {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
-    #[command(about = "Run as an MCP server over stdio, exposing built-in tools")]
+    #[command(
+        about = "Run as an MCP server over stdio, exposing built-in tools (governed core: a harness worker per session that asks through elicitation or holds calls)"
+    )]
     Serve,
 }
 
@@ -526,14 +528,15 @@ pub enum PluginCommands {
     },
 }
 
-/// `zavora-cli approvals`: the calls a headless run held, for this session.
+/// `zavora-cli approvals`: the calls held for approval in this session by a
+/// headless `ask`, `server serve` or `mcp serve`.
 #[derive(Debug, Clone, Subcommand)]
 pub enum ApprovalCommands {
     /// List the held calls of the session (`--session-id` picks another)
     List,
-    /// Approve held call N (a number from `list`, or its fingerprint)
+    /// Approve held call N (a number from `list`, its id, or its fingerprint)
     Approve { call: String },
-    /// Deny held call N, with an optional reason the model sees
+    /// Deny held call N (number, id or fingerprint), with an optional reason the model sees
     Deny {
         call: String,
         #[arg(long)]
@@ -645,7 +648,9 @@ pub enum EvalCommands {
 
 #[derive(Debug, Subcommand)]
 pub enum ServerCommands {
-    #[command(about = "Run HTTP server mode for health, ask, and A2A endpoints")]
+    #[command(
+        about = "Run HTTP server mode for health, ask, and A2A endpoints (governed core: held calls answer 409; /v1/approvals decides them)"
+    )]
     Serve {
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
@@ -1028,7 +1033,7 @@ pub enum Commands {
         command: PluginCommands,
     },
     #[command(
-        about = "List, approve, deny and resume calls a headless run held for approval (governed core)"
+        about = "List, approve, deny and resume calls held for approval by ask, server serve or mcp serve (governed core)"
     )]
     Approvals {
         #[command(subcommand)]

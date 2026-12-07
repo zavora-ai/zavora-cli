@@ -369,84 +369,134 @@ fn an_explicit_config_path_is_used_whole() {
     assert!(!stderr.contains("can only tighten safety"), "{stderr}");
 }
 
-/// A local stand-in for the Anthropic Messages API: the first request is
-/// answered with a `write_file` call, any request carrying a tool result with
-/// "done". No request leaves the machine.
+/// A local stand-in for the Anthropic Messages API, bound to an ephemeral port
+/// on 127.0.0.1. No request leaves the machine.
+///
+/// It issues the held `write_file` call once per conversation and never
+/// again: a request whose conversation already has the call (it names
+/// `held.txt`) is answered "done" when the call's result is in it, and with a
+/// failure marker when it is not. A request that has neither the call nor the
+/// prompt gets a failure marker too, which is what a resume that lost the
+/// session's history sends. Resuming therefore passes only when the stored
+/// history comes back and the approved (or denied) call is answered from it.
 #[cfg(feature = "governed-core")]
-fn mock_anthropic() -> (String, std::thread::JoinHandle<()>) {
-    use std::io::{BufRead, BufReader, Read, Write};
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("mock binds");
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let handle = std::thread::spawn(move || {
-        for stream in listener.incoming().take(8) {
-            let Ok(mut stream) = stream else { return };
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut length = 0usize;
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
-                    break;
+struct MockAnthropic {
+    url: String,
+    bodies: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    issued: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(feature = "governed-core")]
+impl MockAnthropic {
+    const NOT_RESUMED: &'static str = "the held call has no result in the conversation";
+    const NO_HISTORY: &'static str = "the conversation has neither the prompt nor the call";
+
+    fn start() -> Self {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("mock binds");
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let issued = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (log, count) = (bodies.clone(), issued.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(32) {
+                let Ok(mut stream) = stream else { return };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap_or(0);
+                    }
                 }
-                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    length = value.trim().parse().unwrap_or(0);
+                let mut body = vec![0u8; length];
+                let _ = reader.read_exact(&mut body);
+                let body = String::from_utf8_lossy(&body).to_string();
+                log.lock().unwrap().push(body.clone());
+                let event = |name: &str, data: serde_json::Value| {
+                    format!("event: {name}\ndata: {data}\n\n")
+                };
+                let text = |text: &str| {
+                    event(
+                        "content_block_start",
+                        serde_json::json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "text", "text": "" } }),
+                    ) + &event(
+                        "content_block_delta",
+                        serde_json::json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": text } }),
+                    ) + &event(
+                        "content_block_stop",
+                        serde_json::json!({ "type": "content_block_stop", "index": 0 }),
+                    ) + &event(
+                        "message_delta",
+                        serde_json::json!({ "type": "message_delta", "delta": { "stop_reason": "end_turn", "stop_sequence": null }, "usage": { "output_tokens": 1 } }),
+                    )
+                };
+                let mut sse = event(
+                    "message_start",
+                    serde_json::json!({ "type": "message_start", "message": { "id": "msg", "type": "message", "role": "assistant", "model": "mock", "content": [], "stop_reason": null, "stop_sequence": null, "usage": { "input_tokens": 1, "output_tokens": 1 } } }),
+                );
+                if body.contains("held.txt") {
+                    sse += &text(if body.contains("tool_result") {
+                        "done"
+                    } else {
+                        Self::NOT_RESUMED
+                    });
+                } else if body.contains("write the file") {
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    sse += &event(
+                        "content_block_start",
+                        serde_json::json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "tool_use", "id": "toolu_held", "name": "write_file", "input": {} } }),
+                    );
+                    sse += &event(
+                        "content_block_delta",
+                        serde_json::json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "input_json_delta", "partial_json": "{\"path\":\"held.txt\",\"content\":\"approved\"}" } }),
+                    );
+                    sse += &event(
+                        "content_block_stop",
+                        serde_json::json!({ "type": "content_block_stop", "index": 0 }),
+                    );
+                    sse += &event(
+                        "message_delta",
+                        serde_json::json!({ "type": "message_delta", "delta": { "stop_reason": "tool_use", "stop_sequence": null }, "usage": { "output_tokens": 1 } }),
+                    );
+                } else {
+                    sse += &text(Self::NO_HISTORY);
                 }
-            }
-            let mut body = vec![0u8; length];
-            let _ = reader.read_exact(&mut body);
-            let body = String::from_utf8_lossy(&body);
-            let event =
-                |name: &str, data: serde_json::Value| format!("event: {name}\ndata: {data}\n\n");
-            let mut sse = event(
-                "message_start",
-                serde_json::json!({ "type": "message_start", "message": { "id": "msg", "type": "message", "role": "assistant", "model": "mock", "content": [], "stop_reason": null, "stop_sequence": null, "usage": { "input_tokens": 1, "output_tokens": 1 } } }),
-            );
-            if body.contains("tool_result") {
                 sse += &event(
-                    "content_block_start",
-                    serde_json::json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "text", "text": "" } }),
+                    "message_stop",
+                    serde_json::json!({ "type": "message_stop" }),
                 );
-                sse += &event(
-                    "content_block_delta",
-                    serde_json::json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": "done" } }),
-                );
-                sse += &event(
-                    "content_block_stop",
-                    serde_json::json!({ "type": "content_block_stop", "index": 0 }),
-                );
-                sse += &event(
-                    "message_delta",
-                    serde_json::json!({ "type": "message_delta", "delta": { "stop_reason": "end_turn", "stop_sequence": null }, "usage": { "output_tokens": 1 } }),
-                );
-            } else {
-                sse += &event(
-                    "content_block_start",
-                    serde_json::json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "tool_use", "id": "toolu_held", "name": "write_file", "input": {} } }),
-                );
-                sse += &event(
-                    "content_block_delta",
-                    serde_json::json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "input_json_delta", "partial_json": "{\"path\":\"held.txt\",\"content\":\"approved\"}" } }),
-                );
-                sse += &event(
-                    "content_block_stop",
-                    serde_json::json!({ "type": "content_block_stop", "index": 0 }),
-                );
-                sse += &event(
-                    "message_delta",
-                    serde_json::json!({ "type": "message_delta", "delta": { "stop_reason": "tool_use", "stop_sequence": null }, "usage": { "output_tokens": 1 } }),
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                    sse.len()
                 );
             }
-            sse += &event(
-                "message_stop",
-                serde_json::json!({ "type": "message_stop" }),
-            );
-            let _ = write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
-                sse.len()
-            );
+        });
+        Self {
+            url,
+            bodies,
+            issued,
         }
-    });
-    (url, handle)
+    }
+
+    /// How many times the held call was issued.
+    fn issued(&self) -> usize {
+        self.issued.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The last request the stand-in received.
+    fn last_body(&self) -> String {
+        self.bodies
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .unwrap_or_default()
+    }
 }
 
 #[cfg(feature = "governed-core")]
@@ -473,26 +523,34 @@ fn zavora_mocked(home: &std::path::Path, url: &str, args: &[&str]) -> Output {
     command.output().expect("binary runs")
 }
 
-/// A headless run holds the edit it needs approval for and exits with 20; a
-/// second process approves it; a third resumes and the edit runs.
+#[cfg(feature = "governed-core")]
+fn assert_exit(output: &Output, code: i32) {
+    assert_eq!(
+        output.status.code(),
+        Some(code),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        stderr_of(output)
+    );
+}
+
+/// A headless run holds the edit it needs approval for and exits with 20,
+/// keeping its session although sessions are in memory; a second process
+/// approves it; a third resumes from the stored history and the edit runs
+/// without the model asking for it again.
 #[cfg(feature = "governed-core")]
 #[test]
 fn a_held_call_is_approved_from_another_process_and_resumed() {
     let home = tempfile::tempdir().unwrap();
-    let (url, server) = mock_anthropic();
+    let mock = MockAnthropic::start();
 
     let held = zavora_mocked(
         home.path(),
-        &url,
+        &mock.url,
         &["--output-format", "json", "ask", "write the file"],
     );
+    assert_exit(&held, 20);
     let stdout = String::from_utf8_lossy(&held.stdout);
-    assert_eq!(
-        held.status.code(),
-        Some(20),
-        "stdout: {stdout}\nstderr: {}",
-        stderr_of(&held)
-    );
     let document: serde_json::Value = serde_json::from_str(stdout.lines().next().unwrap_or("{}"))
         .unwrap_or_else(|error| panic!("{error}: {stdout}"));
     assert_eq!(document["success"], false, "{document}");
@@ -500,28 +558,649 @@ fn a_held_call_is_approved_from_another_process_and_resumed() {
         document["pending_approvals"][0]["tool"], "write_file",
         "{document}"
     );
+    assert!(
+        stderr_of(&held).contains("held-sessions"),
+        "{}",
+        stderr_of(&held)
+    );
     assert!(!home.path().join("held.txt").exists(), "a held call ran");
 
-    let listed = zavora_mocked(home.path(), &url, &["approvals", "list"]);
+    let listed = zavora_mocked(home.path(), &mock.url, &["approvals", "list"]);
     assert!(
         String::from_utf8_lossy(&listed.stdout).contains("write_file"),
         "{}",
         stderr_of(&listed)
     );
-    let approved = zavora_mocked(home.path(), &url, &["approvals", "approve", "1"]);
-    assert_eq!(approved.status.code(), Some(0), "{}", stderr_of(&approved));
-
-    let resumed = zavora_mocked(home.path(), &url, &["approvals", "resume"]);
-    assert_eq!(
-        resumed.status.code(),
-        Some(0),
-        "stdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&resumed.stdout),
-        stderr_of(&resumed)
+    assert_exit(
+        &zavora_mocked(home.path(), &mock.url, &["approvals", "approve", "1"]),
+        0,
     );
+
+    let resumed = zavora_mocked(home.path(), &mock.url, &["approvals", "resume"]);
+    assert_exit(&resumed, 0);
     assert_eq!(
         std::fs::read_to_string(home.path().join("held.txt")).unwrap_or_default(),
         "approved"
     );
+    assert_eq!(
+        mock.issued(),
+        1,
+        "the stand-in was asked for the call again"
+    );
+    let last = mock.last_body();
+    assert!(
+        last.contains("write the file") && last.contains("tool_result"),
+        "the resumed run did not continue the stored history: {last}"
+    );
+
+    // The session finished: nothing is left to resume, and nothing is kept.
+    let again = zavora_mocked(home.path(), &mock.url, &["approvals", "resume"]);
+    assert_exit(&again, 11);
+    assert!(
+        stderr_of(&again).contains("session 'default-session' has nothing to resume"),
+        "{}",
+        stderr_of(&again)
+    );
+}
+
+/// A denied held call is refused on resume: the model reads the denial, with
+/// its reason, from the stored history, and the edit never runs.
+#[cfg(feature = "governed-core")]
+#[test]
+fn a_denied_held_call_is_refused_on_resume() {
+    let home = tempfile::tempdir().unwrap();
+    let mock = MockAnthropic::start();
+    let session = ["--session-id", "deny-flow"];
+
+    let mut args = session.to_vec();
+    args.extend(["ask", "write the file"]);
+    assert_exit(&zavora_mocked(home.path(), &mock.url, &args), 20);
+    let mut args = session.to_vec();
+    args.extend(["approvals", "deny", "1", "--reason", "not this file"]);
+    assert_exit(&zavora_mocked(home.path(), &mock.url, &args), 0);
+    let mut args = session.to_vec();
+    args.extend(["approvals", "resume"]);
+    let resumed = zavora_mocked(home.path(), &mock.url, &args);
+    assert_exit(&resumed, 0);
+    assert!(String::from_utf8_lossy(&resumed.stdout).contains("done"));
+    assert!(!home.path().join("held.txt").exists(), "a denied call ran");
+    assert_eq!(
+        mock.issued(),
+        1,
+        "the stand-in was asked for the call again"
+    );
+    let last = mock.last_body();
+    assert!(
+        last.contains("write the file") && last.contains("not this file"),
+        "the resumed run did not report the denial from the stored history: {last}"
+    );
+}
+
+/// With the SQLite session backend the configured database keeps the session:
+/// no copy is made, and resuming continues from it.
+#[cfg(feature = "governed-core")]
+#[test]
+fn a_sqlite_session_is_resumed_from_its_own_database() {
+    let home = tempfile::tempdir().unwrap();
+    let mock = MockAnthropic::start();
+    let url = format!("sqlite://{}", home.path().join("sessions.db").display());
+    let backend = [
+        "--session-backend",
+        "sqlite",
+        "--session-db-url",
+        url.as_str(),
+    ];
+
+    let mut args = backend.to_vec();
+    args.extend(["ask", "write the file"]);
+    assert_exit(&zavora_mocked(home.path(), &mock.url, &args), 20);
+    assert_exit(
+        &zavora_mocked(home.path(), &mock.url, &["approvals", "approve", "1"]),
+        0,
+    );
+    let mut args = backend.to_vec();
+    args.extend(["approvals", "resume"]);
+    assert_exit(&zavora_mocked(home.path(), &mock.url, &args), 0);
+    assert!(home.path().join("held.txt").exists());
+    assert_eq!(
+        mock.issued(),
+        1,
+        "the stand-in was asked for the call again"
+    );
+    assert!(
+        !home.path().join(".zavora/held-sessions").exists(),
+        "a SQLite session was copied"
+    );
+}
+
+/// `approvals resume` on a session with no held call fails with what is
+/// missing, before any model is asked.
+#[cfg(feature = "governed-core")]
+#[test]
+fn resuming_a_session_that_holds_nothing_fails_precisely() {
+    let home = tempfile::tempdir().unwrap();
+    let mock = MockAnthropic::start();
+    let output = zavora_mocked(
+        home.path(),
+        &mock.url,
+        &["--session-id", "never-held", "approvals", "resume"],
+    );
+    assert_exit(&output, 11);
+    assert!(
+        stderr_of(&output).contains("session 'never-held' has nothing to resume"),
+        "{}",
+        stderr_of(&output)
+    );
+    assert!(mock.bodies.lock().unwrap().is_empty(), "a model was asked");
+}
+
+/// `server serve` against the Anthropic stand-in, in a private HOME; killed
+/// when dropped.
+#[cfg(feature = "governed-core")]
+struct ServerUnderTest {
+    child: std::process::Child,
+    port: u16,
+    stderr: std::path::PathBuf,
+}
+
+#[cfg(feature = "governed-core")]
+impl ServerUnderTest {
+    const TOKEN: &'static str = "test-token";
+
+    fn start(home: &std::path::Path, url: &str) -> Self {
+        // An ephemeral port, released for the server to bind.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("a free port")
+            .port();
+        let stderr = home.join("server.stderr");
+        let child = Command::new(env!("CARGO_BIN_EXE_zavora-cli"))
+            .args([
+                "--provider",
+                "anthropic",
+                "--model",
+                "claude-sonnet-5-5",
+                "--mode",
+                "ask",
+                "server",
+                "serve",
+                "--port",
+                &port.to_string(),
+            ])
+            .current_dir(home)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", home)
+            .env("ANTHROPIC_API_KEY", "mock-not-a-key")
+            .env("ANTHROPIC_BASE_URL", url)
+            .env("ANTHROPIC_ALLOW_INSECURE_HTTP", "1")
+            .env("ZAVORA_SERVER_AUTH_TOKEN", Self::TOKEN)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&stderr).expect("stderr file"))
+            .spawn()
+            .expect("server starts");
+        let mut server = Self {
+            child,
+            port,
+            stderr,
+        };
+        let started = Instant::now();
+        loop {
+            if let Some(status) = server.child.try_wait().expect("server status") {
+                panic!("server exited with {status}: {}", server.stderr());
+            }
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+                && server.request("GET", "/healthz", None, None).0 == 200
+            {
+                return server;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "server did not start: {}",
+                server.stderr()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn stderr(&self) -> String {
+        std::fs::read_to_string(&self.stderr).unwrap_or_default()
+    }
+
+    /// One HTTP/1.1 request; the status and the JSON body.
+    fn request(
+        &self,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: Option<serde_json::Value>,
+    ) -> (u16, serde_json::Value) {
+        use std::io::{Read, Write};
+        let mut stream =
+            std::net::TcpStream::connect(("127.0.0.1", self.port)).expect("server reachable");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .unwrap();
+        let body = body.map(|body| body.to_string()).unwrap_or_default();
+        let auth = token
+            .map(|token| format!("Authorization: Bearer {token}\r\n"))
+            .unwrap_or_default();
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\n{auth}Connection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut response = String::new();
+        let _ = stream.read_to_string(&mut response);
+        let status = response
+            .split(' ')
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .unwrap_or(0);
+        let body = response.split("\r\n\r\n").nth(1).unwrap_or("");
+        (
+            status,
+            serde_json::from_str(body).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    fn authed(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> (u16, serde_json::Value) {
+        self.request(method, path, Some(Self::TOKEN), body)
+    }
+}
+
+#[cfg(feature = "governed-core")]
+impl Drop for ServerUnderTest {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// `server serve` holds the edit a run needs approval for and answers 409 with
+/// the held calls; a denied call is refused on resume; an approved one runs on
+/// resume, also after the server restarts, from the session's stored history.
+/// Decisions bind to the session they were held in, and every endpoint needs
+/// the bearer token.
+#[cfg(feature = "governed-core")]
+#[test]
+fn the_server_holds_calls_and_resumes_them_after_a_decision() {
+    use serde_json::json;
+    let home = tempfile::tempdir().unwrap();
+    let mock = MockAnthropic::start();
+    let server = ServerUnderTest::start(home.path(), &mock.url);
+    let ask = |server: &ServerUnderTest, session: &str| {
+        server.authed(
+            "POST",
+            "/v1/ask",
+            Some(json!({ "prompt": "write the file", "session_id": session })),
+        )
+    };
+
+    // Unauthenticated callers reach nothing.
+    for (method, path) in [
+        ("POST", "/v1/ask"),
+        ("GET", "/v1/approvals?session_id=deny"),
+        ("POST", "/v1/approvals/abc/approve"),
+        ("POST", "/v1/sessions/deny/resume"),
+    ] {
+        let (status, body) = server.request(
+            method,
+            path,
+            None,
+            Some(json!({ "prompt": "write the file" })),
+        );
+        assert_eq!(status, 401, "{method} {path}: {body}");
+    }
+
+    // Held, then denied: the resumed run reports the denial to the model.
+    let (status, body) = ask(&server, "deny");
+    assert_eq!(status, 409, "{body}\n{}", server.stderr());
+    assert_eq!(body["status"], "approval_required", "{body}");
+    assert_eq!(body["session_id"], "deny", "{body}");
+    assert_eq!(body["pending_approvals"][0]["tool"], "write_file", "{body}");
+    assert!(!home.path().join("held.txt").exists(), "a held call ran");
+    let id = body["pending_approvals"][0]["id"]
+        .as_str()
+        .expect("an id")
+        .to_string();
+    let (status, body) = server.authed(
+        "POST",
+        &format!("/v1/approvals/{id}/deny"),
+        Some(json!({ "session_id": "deny", "reason": "not this file" })),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["decision"], "denied", "{body}");
+    let (status, body) = server.authed("POST", "/v1/sessions/deny/resume", None);
+    assert_eq!(status, 200, "{body}\n{}", server.stderr());
+    assert_eq!(body["answer"], "done", "{body}");
+    assert!(!home.path().join("held.txt").exists(), "a denied call ran");
+    assert!(
+        mock.last_body().contains("not this file"),
+        "{}",
+        mock.last_body()
+    );
+
+    // Held, then the server restarts: the call is still held and its session
+    // comes back from the kept copy.
+    let (status, body) = ask(&server, "approve");
+    assert_eq!(status, 409, "{body}");
+    let id = body["pending_approvals"][0]["id"]
+        .as_str()
+        .expect("an id")
+        .to_string();
     drop(server);
+    let server = ServerUnderTest::start(home.path(), &mock.url);
+    let (status, listed) = server.authed("GET", "/v1/approvals?session_id=approve", None);
+    assert_eq!(status, 200, "{listed}");
+    assert_eq!(
+        listed["pending_approvals"][0]["id"],
+        id.as_str(),
+        "{listed}"
+    );
+    // Another session's call id decides nothing here, and the token is needed.
+    let (status, body) = server.authed(
+        "POST",
+        &format!("/v1/approvals/{id}/approve"),
+        Some(json!({ "session_id": "deny" })),
+    );
+    assert_eq!(status, 404, "{body}");
+    let (status, _) = server.request(
+        "POST",
+        &format!("/v1/approvals/{id}/approve"),
+        None,
+        Some(json!({ "session_id": "approve" })),
+    );
+    assert_eq!(status, 401);
+    let (status, body) = server.authed(
+        "POST",
+        &format!("/v1/approvals/{id}/approve"),
+        Some(json!({ "session_id": "approve" })),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["decision"], "approved", "{body}");
+    assert_eq!(body["next"], "POST /v1/sessions/approve/resume", "{body}");
+    let (status, body) = server.authed("POST", "/v1/sessions/approve/resume", None);
+    assert_eq!(status, 200, "{body}\n{}", server.stderr());
+    assert_eq!(body["answer"], "done", "{body}");
+    assert_eq!(
+        std::fs::read_to_string(home.path().join("held.txt")).unwrap_or_default(),
+        "approved"
+    );
+    assert_eq!(
+        mock.issued(),
+        2,
+        "the stand-in was asked for a held call again"
+    );
+    let last = mock.last_body();
+    assert!(
+        last.contains("write the file") && last.contains("tool_result"),
+        "the resumed run did not continue the stored history: {last}"
+    );
+
+    // Finished sessions and sessions the server never ran are not resumed.
+    for session in ["approve", "never-ran"] {
+        let (status, body) = server.authed("POST", &format!("/v1/sessions/{session}/resume"), None);
+        assert_eq!(status, 404, "{session}: {body}");
+    }
+}
+
+/// A line-delimited JSON-RPC client of `zavora-cli mcp serve` over stdio.
+#[cfg(feature = "governed-core")]
+struct McpClient {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    lines: std::sync::mpsc::Receiver<String>,
+    next_id: u64,
+    stderr: std::path::PathBuf,
+}
+
+#[cfg(feature = "governed-core")]
+impl McpClient {
+    /// Starts `mcp serve` in `home` for session `session` and initializes it,
+    /// declaring the elicitation capability when `elicitation`.
+    fn start(home: &std::path::Path, session: &str, elicitation: bool) -> Self {
+        use std::io::BufRead;
+        let stderr = home.join(format!("{session}.stderr"));
+        let mut child = Command::new(env!("CARGO_BIN_EXE_zavora-cli"))
+            .args(["--mode", "ask", "--session-id", session, "mcp", "serve"])
+            .current_dir(home)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", home)
+            .env("ZAVORA_PROVIDER", "ollama")
+            .env("OLLAMA_HOST", "http://127.0.0.1:9")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(std::fs::File::create(&stderr).expect("stderr file"))
+            .spawn()
+            .expect("mcp serve starts");
+        let stdin = child.stdin.take().expect("stdin");
+        let stdout = child.stdout.take().expect("stdout");
+        let (sender, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stdout).lines() {
+                let Ok(line) = line else { return };
+                if sender.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        let mut client = Self {
+            child,
+            stdin,
+            lines,
+            next_id: 1,
+            stderr,
+        };
+        let capabilities = if elicitation {
+            serde_json::json!({ "elicitation": {} })
+        } else {
+            serde_json::json!({})
+        };
+        let id = client.request(
+            "initialize",
+            serde_json::json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": capabilities,
+                "clientInfo": { "name": "contract-test", "version": "1" },
+            }),
+        );
+        let initialized = client.response(id);
+        assert!(initialized.get("result").is_some(), "{initialized}");
+        client.send(serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+        client
+    }
+
+    fn send(&mut self, message: serde_json::Value) {
+        use std::io::Write;
+        writeln!(self.stdin, "{message}").expect("write to mcp serve");
+        self.stdin.flush().expect("flush");
+    }
+
+    fn request(&mut self, method: &str, params: serde_json::Value) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(
+            serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
+        );
+        id
+    }
+
+    /// The next message from the server.
+    fn next(&self) -> serde_json::Value {
+        let line = self
+            .lines
+            .recv_timeout(Duration::from_secs(60))
+            .unwrap_or_else(|_| {
+                panic!(
+                    "no message from mcp serve: {}",
+                    std::fs::read_to_string(&self.stderr).unwrap_or_default()
+                )
+            });
+        serde_json::from_str(&line).unwrap_or_else(|error| panic!("{error}: {line}"))
+    }
+
+    /// The response to request `id`, skipping notifications.
+    fn response(&self, id: u64) -> serde_json::Value {
+        loop {
+            let message = self.next();
+            if message.get("method").is_none() && message["id"] == id {
+                return message;
+            }
+            assert!(
+                message.get("id").is_none() || message.get("method").is_none(),
+                "unexpected request from the server: {message}"
+            );
+        }
+    }
+
+    /// The next request the server makes of the client, skipping notifications.
+    fn server_request(&self) -> serde_json::Value {
+        loop {
+            let message = self.next();
+            if message.get("method").is_some() && message.get("id").is_some() {
+                return message;
+            }
+            assert!(
+                message.get("id").is_none(),
+                "unexpected response: {message}"
+            );
+        }
+    }
+
+    fn call(&mut self, tool: &str, arguments: serde_json::Value) -> u64 {
+        self.request(
+            "tools/call",
+            serde_json::json!({ "name": tool, "arguments": arguments }),
+        )
+    }
+}
+
+#[cfg(feature = "governed-core")]
+impl Drop for McpClient {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(feature = "governed-core")]
+fn tool_text(response: &serde_json::Value) -> String {
+    response["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// A client without elicitation: an edit BUILD asks about is held with the
+/// command that approves it. The server restarts, the call is approved from
+/// another process, and the client's repeated call to the restarted server on
+/// the same session runs.
+#[cfg(feature = "governed-core")]
+#[test]
+fn mcp_serve_holds_calls_for_a_client_that_cannot_be_asked() {
+    let home = tempfile::tempdir().unwrap();
+    let mut client = McpClient::start(home.path(), "mcp-held", false);
+
+    let id = client.request("tools/list", serde_json::json!({}));
+    let listed = client.response(id);
+    let names = listed["result"]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap_or_default().to_string())
+        .collect::<Vec<_>>();
+    assert!(names.contains(&"write_file".to_string()), "{names:?}");
+    assert!(!names.contains(&"exit_plan_mode".to_string()), "{names:?}");
+
+    let args = serde_json::json!({ "path": "mcp.txt", "content": "x", "approved": true });
+    let id = client.call("write_file", args.clone());
+    let held = client.response(id);
+    assert_eq!(held["result"]["isError"], true, "{held}");
+    let text = tool_text(&held);
+    assert!(
+        text.contains("zavora-cli --session-id mcp-held approvals approve 1"),
+        "{text}"
+    );
+    // A named session outlives the process, so no warning that it does not.
+    assert!(!text.contains("lasts as long as"), "{text}");
+    assert!(!home.path().join("mcp.txt").exists(), "a held call ran");
+    drop(client);
+
+    let approved = Command::new(env!("CARGO_BIN_EXE_zavora-cli"))
+        .args(["--session-id", "mcp-held", "approvals", "approve", "1"])
+        .current_dir(home.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home.path())
+        .env("ZAVORA_PROVIDER", "ollama")
+        .env("OLLAMA_HOST", "http://127.0.0.1:9")
+        .stdin(Stdio::null())
+        .output()
+        .expect("approvals approve runs");
+    assert_eq!(approved.status.code(), Some(0), "{}", stderr_of(&approved));
+
+    let mut client = McpClient::start(home.path(), "mcp-held", false);
+    let id = client.call("write_file", args);
+    let ran = client.response(id);
+    assert_ne!(ran["result"]["isError"], true, "{ran}");
+    assert_eq!(
+        std::fs::read_to_string(home.path().join("mcp.txt")).unwrap_or_default(),
+        "x"
+    );
+}
+
+/// A client with elicitation is asked through `elicitation/create`: an accepted
+/// approval runs the call once, a decline refuses it.
+#[cfg(feature = "governed-core")]
+#[test]
+fn mcp_serve_asks_a_client_that_supports_elicitation() {
+    let home = tempfile::tempdir().unwrap();
+    let mut client = McpClient::start(home.path(), "mcp-elicit", true);
+
+    for (file, answer, runs) in [
+        (
+            "accepted.txt",
+            serde_json::json!({ "action": "accept", "content": { "approve": true } }),
+            true,
+        ),
+        (
+            "declined.txt",
+            serde_json::json!({ "action": "decline" }),
+            false,
+        ),
+    ] {
+        let id = client.call(
+            "write_file",
+            serde_json::json!({ "path": file, "content": "x" }),
+        );
+        let ask = client.server_request();
+        assert_eq!(ask["method"], "elicitation/create", "{ask}");
+        let message = ask["params"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("write_file") && message.contains(file),
+            "{message}"
+        );
+        assert!(
+            ask["params"]["requestedSchema"]["properties"]["approve"].is_object(),
+            "{ask}"
+        );
+        client.send(serde_json::json!({ "jsonrpc": "2.0", "id": ask["id"], "result": answer }));
+        let response = client.response(id);
+        assert_eq!(
+            response["result"]["isError"] == true,
+            !runs,
+            "{file}: {response}"
+        );
+        assert_eq!(home.path().join(file).exists(), runs, "{file}");
+    }
 }

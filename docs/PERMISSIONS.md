@@ -111,6 +111,11 @@ above: the harness's mode table. The order becomes:
    (`Y`, `T`, `A`, `E`, `N`). Sandboxed commands need none of them in BUILD; a
    retry on the host needs a person or `--allow-unsandboxed` with a flag
    ([`SANDBOX.md`](SANDBOX.md)). None of them answers step 1. See [`MODES.md`](MODES.md#standing-approvals).
+4. A run with nobody to ask holds what is left: `ask` and `approvals resume`
+   (exit code 20), `server serve` (HTTP `409`), and `mcp serve` for a client
+   without elicitation. A decision recorded with `zavora-cli approvals` or the
+   server's approval endpoints answers the held call, once, in the session it
+   was held in. Arguments from the model or an MCP client never approve a call.
 
 Rules, approvals, session rules and agent tool lists may name a tool by Zavora's
 name or the harness's (`execute_bash` or `bash`); each is enforced on both. A
@@ -218,11 +223,17 @@ sandbox with the workspace read-only ([`MODES.md`](MODES.md), [`SANDBOX.md`](SAN
 
 `ask`, `workflow`, `release-plan`, `agents run`, `agents parallel`, durable agent
 workers, `teams run`, `ralph`, `server serve`, and `mcp serve` never wait for an
-approval. With the governed core, `ask` holds such a call instead of refusing
-it, exits with code 20, and `zavora-cli approvals` continues the run
-([`HEADLESS.md`](HEADLESS.md#held-calls)). A call that would ask is refused, and the refusal is returned to the
-model (and, for the server, to the HTTP caller). Approve narrowly before the
-command name:
+approval at a terminal. A call that would ask is refused, and the refusal is
+returned to the model (and, for the server, to the HTTP caller). With the
+governed core three surfaces hold it for a decision instead:
+
+| Surface | Held call | Decide and continue |
+|---|---|---|
+| `ask` | Exit code 20, `pending_approvals` in the output | `zavora-cli approvals approve N`, then `approvals resume` ([`HEADLESS.md`](HEADLESS.md#held-calls)) |
+| `server serve` | HTTP `409` with `pending_approvals` | `POST /v1/approvals/{id}/approve`, then `POST /v1/sessions/{id}/resume` ([`SERVER_MODE.md`](SERVER_MODE.md#held-calls-governed-core)) |
+| `mcp serve` | Asked through elicitation; otherwise a tool error naming the call | `zavora-cli --session-id S approvals approve N`, then the client calls again ([`MCP_TOOLSET_MANAGER.md`](MCP_TOOLSET_MANAGER.md#server-mode-mcp-serve)) |
+
+Approve narrowly before the command name:
 
 ```bash
 zavora-cli --approve-tool fs_write ask "Create the requested file"
@@ -233,7 +244,10 @@ zavora-cli --approve-tool "mcp:docs:*" ask "Search the docs for the release date
 
 `zavora-cli mcp serve` exposes the built-in tools to an MCP client. Approval
 comes only from how the server was started; the client's arguments cannot grant
-it.
+it. This section describes the build without the governed core; with it, each
+MCP session gets a harness worker whose mode decides each call, and a call that
+needs approval is asked through MCP elicitation or held
+([`MCP_TOOLSET_MANAGER.md`](MCP_TOOLSET_MANAGER.md#with-the-governed-core)).
 
 - `approved` and `allow_dangerous` in a client's arguments are discarded.
 - Every call passes the governed tool path first: the kill switch and
@@ -254,6 +268,10 @@ zavora-cli --approve-tool fs_write --approve-tool file_edit mcp serve
 ## `server serve`
 
 `/v1/ask` runs with nobody to ask: an unapproved call is refused and the refusal
-reaches the HTTP caller in the answer. `POST /v1/admin/freeze` stops every run of
-the server ([kill switch](KILL_SWITCH.md)). Binding anything but a loopback
-address requires `ZAVORA_SERVER_AUTH_TOKEN`; see [`SERVER_MODE.md`](SERVER_MODE.md).
+reaches the HTTP caller in the answer. With the governed core the call is held
+instead: the request answers `409`, an operator decides it with
+`POST /v1/approvals/{id}/approve` or `/deny` (which need
+`ZAVORA_SERVER_AUTH_TOKEN`), and `POST /v1/sessions/{id}/resume` continues the
+run. `POST /v1/admin/freeze` stops every run of the server
+([kill switch](KILL_SWITCH.md)). Binding anything but a loopback address
+requires `ZAVORA_SERVER_AUTH_TOKEN`; see [`SERVER_MODE.md`](SERVER_MODE.md).

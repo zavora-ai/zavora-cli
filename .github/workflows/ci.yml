@@ -118,6 +118,35 @@ jobs:
           ZAVORA_REQUIRE_ENFORCER: "1"
         run: "cargo test --lib --features governed-core -- governed:: --test-threads=1"
 
+  # The process-level tests of the governed core: held calls in a headless
+  # `ask`, `server serve` and `mcp serve`, decided from another process and
+  # resumed from the stored session. They start the binary against an
+  # Anthropic stand-in on 127.0.0.1 with no provider key, and none of them
+  # needs the shell, so they run with or without a working sandbox.
+  governed-integration:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.95.0"
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      # The worker is built as Linux users get it: with bubblewrap.
+      - name: Install bubblewrap
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Integration tests with the governed core
+        run: "cargo test --features governed-core --test '*' -- --test-threads=1"
+
   # Windows builds the governed core with the restricted-token enforcer, which
   # the documentation labels partial. Its tests need Git for Windows' sh; the
   # sandbox tests report "skipped" with the reason when no enforcer works.
