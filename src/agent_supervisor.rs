@@ -292,8 +292,8 @@ pub fn status_text(run: &AgentRun) -> String {
 }
 
 /// The calls a run waits on, one numbered line each, arguments redacted and
-/// cut to 200 characters, with the approval reviewer's note when it passed
-/// the call on.
+/// cut to 200 characters, with the directory each was held in and the
+/// approval reviewer's note when it passed the call on.
 pub fn pending_lines(calls: &[Value]) -> String {
     let mut out = String::new();
     for (index, call) in calls.iter().enumerate() {
@@ -314,6 +314,9 @@ pub fn pending_lines(calls: &[Value]) -> String {
                 .collect::<Vec<_>>()
                 .join(", ");
             out.push_str(&format!("     contains a redacted credential: {kinds}\n"));
+        }
+        if let Some(place) = crate::governed::held::place_line(call) {
+            out.push_str(&place);
         }
         if let Some(note) = call["reviewer"].as_str() {
             out.push_str(&format!(
@@ -1154,6 +1157,10 @@ pub async fn resume_run(store: &AgentRunStore, id: &str, cfg: &RuntimeConfig) ->
     }
     {
         let worker = worker_config(cfg, &run);
+        // First, so a call kept under the key of an earlier 2.2.0 build is
+        // held again under the run's project and counted as undecided below.
+        let sessions = crate::session::build_session_service(&worker).await?;
+        let resumable = crate::governed::held::resumable(&worker, &sessions).await;
         let undecided = crate::governed::held::pending(&worker).await?;
         if !undecided.is_empty() {
             return Err(crate::error::input_error(format!(
@@ -1162,8 +1169,7 @@ pub async fn resume_run(store: &AgentRunStore, id: &str, cfg: &RuntimeConfig) ->
                 undecided.len()
             )));
         }
-        let sessions = crate::session::build_session_service(&worker).await?;
-        crate::governed::held::resumable(&worker, &sessions).await?;
+        resumable?;
     }
     let mut context = match run.launch.clone() {
         Some(context) => context,
@@ -1252,6 +1258,19 @@ async fn decide_run_calls(
             worker.project_root.display(),
             serde_json::to_string_pretty(&args).unwrap_or_else(|_| args.to_string())
         );
+        if let Some(directory) = call["directory"].as_str() {
+            detail.push_str(&format!("\n\nHeld in {directory}"));
+            let paths = call["paths"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+                .collect::<Vec<_>>();
+            if !paths.is_empty() {
+                detail.push_str(&format!("; it acts on {}", paths.join(", ")));
+            }
+            detail.push('.');
+        }
         if let Some(note) = call["reviewer"].as_str() {
             detail.push_str(&format!(
                 "\n\nThe approval reviewer passed this call to you: {note}"
@@ -1309,6 +1328,11 @@ pub fn run_project(run: &AgentRun) -> PathBuf {
 pub fn worker_config(cfg: &RuntimeConfig, run: &AgentRun) -> RuntimeConfig {
     let mut worker = cfg.clone();
     worker.project_root = run_project(run);
+    // The worker starts in the run's workspace, where its calls are held.
+    worker.work_dir = run
+        .workspace
+        .canonicalize()
+        .unwrap_or_else(|_| run.workspace.clone());
     worker.session_backend = crate::cli::SessionBackend::Sqlite;
     worker.session_db_url = default_agent_session_url();
     worker.session_id = run.session_id.clone();

@@ -156,10 +156,14 @@ A held call, as the client sees it:
 ```text
 Tool 'write_file' requires confirmation: 'write_file' is an edit, which needs approval in ask mode.
 This MCP client cannot be asked (it did not declare the elicitation capability), so the call is
-held as number 1 in session 'mcp-ci'. Approve it with `zavora-cli --session-id mcp-ci approvals
-approve 1` (or refuse it with `zavora-cli --session-id mcp-ci approvals deny 1`), then call the
-tool again with the same arguments. Arguments you send never approve a call.
+held as number 1 in session 'mcp-ci' of /work/repo. Approve it from that project with
+`zavora-cli --session-id mcp-ci approvals approve 1` (or refuse it with `zavora-cli --session-id
+mcp-ci approvals deny 1`), then call the tool again with the same arguments. Arguments you send
+never approve a call.
 ```
+
+A server working in a subdirectory of the project adds `, held in <directory>,
+where its relative paths resolve` after the project.
 
 ```bash
 zavora-cli --mode ask --session-id mcp-ci mcp serve
@@ -170,7 +174,11 @@ zavora-cli --session-id mcp-ci approvals approve 1
 
 The approval is bound to the exact call (agent, tool, publisher, arguments), to
 the session and to the project `mcp serve` runs in (its git root, or its
-directory), which the tool error names; it is spent by the call it approves. No session history is
+directory), which the tool error names; it is spent by the call it approves.
+It is also bound to the directory `mcp serve` works in, where the call's
+relative paths resolve: the repeated call through an `mcp serve` started in
+another directory of the project fails with an error naming the directory to
+run from, and the approval stays for it. No session history is
 involved: the client's repeated call takes the decision from
 `~/.zavora/approvals.db`. A session made for the process (`mcp-<time>-<pid>`)
 ends with it, and the tool error says so; start `mcp serve` with `--session-id`

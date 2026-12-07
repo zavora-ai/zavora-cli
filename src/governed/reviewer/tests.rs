@@ -953,6 +953,10 @@ async fn destructive_commands_always_go_to_the_person() {
         "timeout -s KILL 10 rm -rf build",
         "env -u HOME git clean -fdx",
         "x=rm; $x -rf build",
+        "git checkout -- .",
+        "git restore .",
+        "git stash clear",
+        "git branch -D feat/x",
     ] {
         let review = review_of(
             &cfg,
@@ -978,6 +982,10 @@ async fn destructive_commands_always_go_to_the_person() {
         "find . -name '*.rs' -exec wc -l {} +",
         "git rm -r --cached build",
         "echo rm -rf build",
+        "git clean -n",
+        "git push --dry-run --force origin main",
+        "npm publish --dry-run",
+        "cargo publish --dry-run",
     ] {
         let review = review_of(
             &cfg,
@@ -1054,6 +1062,65 @@ fn never_reviewed_reads_wrapped_spelled_and_hidden_commands() {
         "grep -q x notes.txt && rm -rf y",
     ] {
         assert!(super::never_reviewed(command).is_some(), "{command}");
+    }
+    // Discards of uncommitted work, a stash or an unmerged branch (rc5).
+    for command in [
+        "git checkout -- .",
+        "git checkout .",
+        "git checkout HEAD -- .",
+        "git checkout main -- :/",
+        "git restore .",
+        "git restore --source HEAD~1 .",
+        "git restore --staged --worktree .",
+        "git stash clear",
+        "git stash drop",
+        "git stash drop stash@{1}",
+        "git branch -D feat/x",
+        "git branch --delete --force feat/x",
+        "git branch -df feat/x",
+        "env -u HOME git checkout -- .",
+    ] {
+        assert_eq!(
+            super::never_reviewed(command),
+            Some("discards changes"),
+            "{command}"
+        );
+    }
+    // A dry run is reviewed, unless another part of the command counts.
+    for command in [
+        "git clean -n && git clean -fdx",
+        "git push --dry-run origin main && git push --force origin main",
+        "npm publish --dry-run && npm publish",
+        "cargo publish --dry-run; sudo make install",
+        "npm publish --dry-run false",
+        "bun publish --dry-run",
+        "git clean -n; rm -rf build",
+    ] {
+        assert!(super::never_reviewed(command).is_some(), "{command}");
+    }
+    for command in [
+        "git clean -n",
+        "git clean -nd",
+        "git clean --dry-run -fdx",
+        "git push --dry-run --force origin main",
+        "git push -n origin +main",
+        "npm publish --dry-run",
+        "npm publish --dry-run=true",
+        "pnpm publish --dry-run --no-git-checks",
+        "yarn npm publish --dry-run",
+        "cargo publish --dry-run",
+        "cargo publish --dry-run -p zavora-cli",
+        "git checkout main",
+        "git checkout -- src/lib.rs",
+        "git restore --staged .",
+        "git restore src/lib.rs",
+        "git stash",
+        "git stash pop",
+        "git stash list",
+        "git branch -d feat/x",
+        "git branch feat/y",
+    ] {
+        assert_eq!(super::never_reviewed(command), None, "{command}");
     }
     for command in [
         "git rm -r --cached build",

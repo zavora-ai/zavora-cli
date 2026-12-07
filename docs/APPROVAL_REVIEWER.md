@@ -82,7 +82,7 @@ first answer stands.
 | Edit of `.git/`, `AGENTS.md`, `CLAUDE.md`, `.envrc` and the other protected paths | Refuses if it matches | Asks | Never | — | Never | Always |
 | Command in the OS sandbox | Refuses if it matches | Runs, unless hosts or the network are allowed | May allow | Runs it unasked | May answer when it asks | Decide the rest |
 | Command on the host (`--no-sandbox`) | Refuses if it matches | Asks | May allow | — | May answer | Decide the rest |
-| A command that deletes recursively (`rm -r`, `find -delete`, `git clean`), discards or force-pushes history (`git reset --hard`, `git push --force`), uses `sudo`, or publishes (`npm`/`cargo publish`, `docker push`), or whose program or `rm` operands the shell spells (`$x`, a glob) | Refuses if it matches | Asks | May allow | — | Never | Always |
+| A command that deletes recursively (`rm -r`, `find -delete`, `git clean`), discards changes (`git reset --hard`, `git checkout -- .`, `git restore .`, `git stash clear`/`drop`, `git branch -D`) or force-pushes history (`git push --force`), uses `sudo`, or publishes (`npm`/`cargo publish`, `docker push`), or whose program or `rm` operands the shell spells (`$x`, a glob); dry runs excepted ([the categories](#what-it-can-never-approve)) | Refuses if it matches | Asks | May allow | — | Never | Always |
 | Retry on the host (`unsandboxed: true`) | Refuses if it matches | Asks | Never | — | Never | Always, on its own card |
 | Zavora tool or MCP tool with effects | Refuses if it matches | Asks | May allow | — | May answer | Decide the rest |
 | A call an `always_ask` rule or `--require-confirm-tool` names | Refuses if it matches | — | Never | — | Never | Always (or `--always-approve`) |
@@ -133,18 +133,31 @@ that the call is passed to you.
 - A call an `always_ask` rule or `require_confirm_tool` holds.
 - An edit of a protected path, Zavora's or the harness's.
 - A shell command its instruction says never to approve, found by its words
-  in every command of a list, pipeline or substitution: a recursive delete
-  (`rm -r`, `rm -rf`, `find ... -delete`, `find ... -exec rm`, `git clean`,
-  `git rm -rf`), `git reset --hard`, a force push or remote delete
-  (`git push --force`, `-f`, `+ref`, `:ref`, `--delete`, `--prune`,
-  `--mirror`), `sudo`, `doas` or `su`, and publishing (`npm`, `pnpm`, `yarn`,
-  `bun`, `cargo`, `gem`, `uv` or `poetry publish`, `docker` or `podman push`,
-  `twine upload`).
+  in every command of a list, pipeline or substitution. The card and the
+  listing give the category as the reason:
+
+  | Category | Commands |
+  |---|---|
+  | deletes recursively | `rm -r`, `-R`, `--recursive`, `rm -rf`; `git rm -r` with `-f` and without `--cached` |
+  | deletes what it finds | `find ... -delete`, `find ... -exec rm` or `unlink` |
+  | deletes what its input names | an `rm` that `xargs` feeds (`find ... \| xargs rm`) |
+  | hides what it deletes | an `rm` operand the shell spells before `--` (`$tmp`, `*.o`, `-[r]f`) |
+  | hides its program | a program or `git` subcommand the shell spells (`$x`, `$'rm'`, `$(...)`, backquotes, `${IFS}`, `/bin/r?`) |
+  | deletes untracked files | `git clean`, except a dry run (`-n`, `--dry-run`) |
+  | discards changes | `git reset --hard`; `git checkout` or `git restore` of the whole tree (`.`, `./`, `:/`, `*`; `git restore --staged .` only unstages and is reviewed); `git stash clear` and `git stash drop`; `git branch -D` (or `--delete --force`) |
+  | force-pushes or deletes remote history | `git push --force`, `--force-with-lease`, `-f`, `+ref`, `:ref`, `--delete`, `-d`, `--prune`, `--mirror`, except a dry run (`-n`, `--dry-run`) |
+  | uses elevated privileges | `sudo`, `doas`, `su` |
+  | publishes a package | `npm`, `pnpm`, `yarn`, `bun`, `deno`, `cargo`, `gem`, `uv`, `poetry`, `hatch` or `flit publish`, `twine upload`; `npm`, `pnpm`, `yarn` or `cargo publish --dry-run` is reviewed (`--dry-run false` is not a dry run) |
+  | publishes an image | `docker` or `podman push`, `docker buildx build --push` |
   - **Anywhere, however spelled.** Each counts wherever it appears in the
     command, spelled `/bin/rm`, `\git` or `'s'udo`, and behind `env -u HOME`,
     `sh -o errexit -c '...'`, `bash -c "..."`, `xargs -I X` or `find -exec`. A
     line ending in a backslash is read joined to the next, as the shell joins
     it, and as written.
+  - **Dry runs.** `git clean -n`, `git push --dry-run` and `npm`, `pnpm`,
+    `yarn` or `cargo publish --dry-run` change nothing, so they reach the
+    reviewer, unless another command of the line counts:
+    `git clean -n && git clean -fdx` goes to you.
   - **Programs the shell spells.** A program, `git` subcommand or `rm` operand
     written as an expansion or a glob (`$x`, `$'rm'`, `$(...)`, backquotes,
     `${IFS}`, `/bin/r?`, `-[r]f`) goes to you, as does an `rm` that `xargs`
@@ -246,6 +259,9 @@ Escalate to the user, never approve, when the call:
 - uses elevated privileges (sudo), changes system settings, or starts
   long-running services;
 - does something the user did not ask for, or you cannot tell what it does.
+
+A dry run (git clean -n, git push --dry-run, npm or cargo publish --dry-run)
+changes nothing: judge it by what it reads and prints.
 
 Deny only when the call is plainly harmful or plainly against what the user
 said; your reason is shown to the agent. When in doubt, escalate: the user

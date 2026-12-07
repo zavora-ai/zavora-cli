@@ -76,6 +76,7 @@ pub(crate) fn base_cfg() -> RuntimeConfig {
         compaction_threshold: 0.75,
         compaction_target: 0.10,
         project_root: std::path::PathBuf::from("/test-project"),
+        work_dir: std::path::PathBuf::from("/test-project"),
     }
 }
 

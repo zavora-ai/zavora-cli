@@ -177,13 +177,14 @@ and the command exits with code `20`. Nothing waits on a terminal.
 
 | Output | Held calls appear as |
 |---|---|
-| `text` | The answer, then `Held for approval (N):` with one numbered line per call |
-| `json` | `"success": false` and `"pending_approvals": [{"number", "id", "tool", "args", "fingerprint", "requested_at"}]` in the result document, the only document the run writes; an entry whose arguments held a secret adds `"redacted": ["<kind>", ...]`, and one the approval reviewer passed on adds `"reviewer": "<its reason>"` |
+| `text` | The answer, then `Held for approval (N):` with one numbered line per call and, under it, `held in <directory>; acts on <paths>` |
+| `json` | `"success": false` and `"pending_approvals": [{"number", "id", "tool", "args", "fingerprint", "requested_at", "directory"}]` in the result document, the only document the run writes; a file tool's entry adds `"paths"`, the files it acts on, an entry whose arguments held a secret adds `"redacted": ["<kind>", ...]`, and one the approval reviewer passed on adds `"reviewer": "<its reason>"` |
 | `stream-json` | The same `pending_approvals` list in the `result` event |
 
 Then, from any process with the same `HOME`, project, profile and session. The
 commands the run prints name its `--session-id` when it is not the default one;
-pass it to every `approvals` command, from the project's directory:
+pass it to every `approvals` command. Decide from anywhere in the project, and
+resume from the directory the calls were held in:
 
 ```bash
 zavora-cli approvals list
@@ -199,6 +200,32 @@ stops a run in another, even in the same session (`default-session` included).
 The listing names the project (`Held for approval (N) in /path/to/project:`),
 `--output-format json` adds `"project"`, and naming a call that is not held in
 this project exits with `42`.
+
+A held call also records the directory it was held in, the canonical working
+directory: `write_file`, `edit_file` and `apply_patch` resolve a relative path
+against it, and `bash` runs in it. A call held in `repo/sub` that writes
+`notes.md` acts on `repo/sub/notes.md`, never on `repo/notes.md`, so it runs
+only from `repo/sub`:
+
+| From another directory of the project | What happens |
+|---|---|
+| `approvals list`, `approve`, `deny` | Work as usual. Each call shows `held in <directory>; acts on <paths>` (`"directory"` and `"paths"` in JSON), and the hint names the directory to resume from |
+| `approvals resume`, or a new `ask` of the session | Refused with exit `42` before any model call, when an approved or undecided call was held elsewhere: `Resume it from <directory>`. A denied call runs nothing, so it does not count |
+| Any other path to the call's decision | The store does not hand it over: the call fails with the same message, and the decision stays for the directory it was held in |
+
+Zavora refuses rather than resuming the call in its recorded directory because
+the run's instructions, sandbox, protected paths and `bash` all derive from the
+process's directory; only a process started there resolves the call as it was
+held. Independently, what a session read is recorded by the file's path in the
+project, so a `read_file notes.md` in `repo/sub` never licenses an edit of
+`repo/notes.md` from the root.
+
+A project moved or renamed while it holds calls lists them in neither place.
+`approvals list` then reports, on stderr, each call held in a directory that no
+longer exists, with its session; move the project back to decide and resume
+them. A call held by a 2.2.0 release candidate before directories were recorded
+shows no directory and resolves its paths against the directory it is resumed
+from: resume it from the directory it was held in.
 
 Listings show `args` and `fingerprint` with secrets replaced by
 `[REDACTED:<kind>]` ([`GUARDRAIL_POLICY.md`](GUARDRAIL_POLICY.md#outside-the-model));
@@ -219,8 +246,10 @@ the files it names (read a changed file again) and ask again. Without `--mode`,
 ([`MODES.md`](MODES.md#leaving-plan)). Held calls and decisions are
 kept in `~/.zavora/approvals.db`, keyed by app, user, session and project. A
 call an earlier 2.2.0 build held, before the project was part of the key, is
-neither listed nor decided; `approvals list` says how many there are, and
-resuming the run that held it, from its project, holds it again. A decision binds
+neither listed nor decided; `approvals list` says how many there are. `approvals
+resume` in its project holds it again under the project, recording the current
+directory, and exits with `20` without a model call; list, decide and resume it
+as any other. A decision made under the earlier key is not carried over. A decision binds
 to the call's fingerprint — the agent, the tool, its publisher and the exact
 arguments — so approving one command never approves another.
 

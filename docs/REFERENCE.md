@@ -239,5 +239,5 @@ and `/keys` are Workspace-only.
 | 11 | Session or storage failure, including `approvals resume` on a session with nothing to resume |
 | 12 | Tool, MCP, or retrieval failure |
 | 20 | The run held calls for approval; `zavora-cli approvals` lists, decides and resumes them. `server serve` answers such a run with HTTP `409` instead; a background agent's run waits as `awaiting_approval` |
-| 42 | Invalid or missing input, including a prompt over `--max-prompt-chars` |
+| 42 | Invalid or missing input, including a prompt over `--max-prompt-chars`, and `approvals resume` (or a new `ask` of the session) from another directory than the one an approved or undecided call was held in |
 | 70 | Internal failure |

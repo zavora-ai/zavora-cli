@@ -112,6 +112,10 @@ pub struct RuntimeConfig {
     /// directory (its git root, or the directory itself). Held calls, the
     /// sessions that hold them and what they read are kept per project.
     pub project_root: std::path::PathBuf,
+    /// The canonical working directory, inside [`Self::project_root`]: the
+    /// file tools resolve relative paths against it, so a held call is
+    /// resumed only from the directory it was held in.
+    pub work_dir: std::path::PathBuf,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -1656,6 +1660,8 @@ pub fn resolve_runtime_config_with_agents(
     let mut available_agents = resolved_agents.values().cloned().collect::<Vec<_>>();
     available_agents.sort_by(|left, right| left.name.cmp(&right.name));
 
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let work_dir = cwd.canonicalize().unwrap_or(cwd);
     Ok(RuntimeConfig {
         profile: selected.to_string(),
         config_path: cli.config_path.clone(),
@@ -1838,9 +1844,8 @@ pub fn resolve_runtime_config_with_agents(
         compact_overlap: 2,
         compaction_threshold: profile.compaction_threshold.unwrap_or(0.75),
         compaction_target: profile.compaction_target.unwrap_or(0.10),
-        project_root: crate::governance::trust::project_root(
-            &std::env::current_dir().unwrap_or_default(),
-        ),
+        project_root: crate::governance::trust::project_root(&work_dir),
+        work_dir,
     })
 }
 

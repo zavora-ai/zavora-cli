@@ -142,8 +142,26 @@ async fn run_approvals(
                 eprintln!(
                     "note: session '{}' has {unscoped} call(s) held by an earlier 2.2.0 build, \
                      before held calls were kept per project; they are not listed and cannot be \
-                     decided. Resume the run that held them from its project to hold them again.",
+                     decided. Run `zavora-cli approvals resume` for the session in its project \
+                     to hold them again there, then decide them.",
                     cfg.session_id
+                );
+            }
+            let missing = held::held_in_missing_directories(cfg).await;
+            if !missing.is_empty() {
+                let mut places = missing
+                    .iter()
+                    .map(|(session, directory)| {
+                        format!("session '{session}' in {}", directory.display())
+                    })
+                    .collect::<Vec<_>>();
+                places.dedup();
+                let places = places.join(", ");
+                eprintln!(
+                    "note: {} held call(s) were held in a directory that no longer exists, so no \
+                     project lists them: {places}. If the project was moved or renamed, move it \
+                     back to decide and resume them there.",
+                    missing.len()
                 );
             }
             if headless_options.output_format == OutputFormat::Text {

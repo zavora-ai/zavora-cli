@@ -546,12 +546,22 @@ impl GovernedMcpServer {
         } else {
             ""
         };
+        // A relative path names a file in the directory this server works in,
+        // so only a server working there runs the approved call.
+        let directory = if self.cfg.work_dir == self.cfg.project_root {
+            String::new()
+        } else {
+            format!(
+                ", held in {}, where its relative paths resolve",
+                self.cfg.work_dir.display()
+            )
+        };
         format!(
             "{reason}. {why}, so the call is held as number {number} in session '{session}' of \
-             {project}. Approve it from that directory with `zavora-cli {flags} approvals approve \
-             {number}` (or refuse it with `zavora-cli {flags} approvals deny {number}`), then call \
-             the tool again with the same arguments. Arguments you send never approve a \
-             call.{lasts}",
+             {project}{directory}. Approve it from that project with `zavora-cli {flags} approvals \
+             approve {number}` (or refuse it with `zavora-cli {flags} approvals deny {number}`), \
+             then call the tool again with the same arguments. Arguments you send never approve \
+             a call.{lasts}",
             session = self.cfg.session_id,
             project = self.cfg.project_root.display(),
         )

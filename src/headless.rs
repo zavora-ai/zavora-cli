@@ -211,6 +211,8 @@ async fn run_headless_to<W: Write>(
         }
     }
     restore_held_session(runner, cfg).await?;
+    // A call the history holds from another directory runs only there.
+    crate::governed::held::runs_here(cfg, runner.session_service().as_ref()).await?;
     // The calls this run resumes: an approved one must complete.
     let resumed =
         crate::governed::held::held_call_ids(cfg, runner.session_service().as_ref()).await;
