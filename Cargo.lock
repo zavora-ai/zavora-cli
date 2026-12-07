@@ -273,6 +273,7 @@ dependencies = [
  "adk-devtools",
  "adk-eval",
  "adk-runner",
+ "adk-sandbox",
  "adk-session",
  "async-stream",
  "async-trait",
@@ -492,6 +493,7 @@ checksum = "7c626c85958b901b47b3e7cc35a46dd4b88db036b7b2aca7e348f0141a56627b"
 dependencies = [
  "adk-core",
  "async-trait",
+ "chrono",
  "find-msvc-tools",
  "libc",
  "serde",

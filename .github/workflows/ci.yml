@@ -86,6 +86,62 @@ jobs:
       - name: Default features only
         run: cargo check --all-targets --no-default-features
 
+  # The governed core's shell runs under bubblewrap on Linux. The job proves
+  # the real enforcer contains writes, reads and network; ZAVORA_REQUIRE_ENFORCER
+  # makes a runner without a working bubblewrap fail instead of skipping.
+  sandbox-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.95.0"
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      # Ubuntu 24.04 restricts unprivileged user namespaces through AppArmor,
+      # which bubblewrap needs.
+      - name: Install bubblewrap
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --version
+          bwrap --ro-bind / / --unshare-net true && echo "bubblewrap works"
+
+      - name: Governed core tests under bubblewrap
+        env:
+          ZAVORA_REQUIRE_ENFORCER: "1"
+        run: "cargo test --lib --features governed-core -- governed:: --test-threads=1"
+
+  # Windows builds the governed core with the restricted-token enforcer, which
+  # the documentation labels partial. Its tests need Git for Windows' sh; the
+  # sandbox tests report "skipped" with the reason when no enforcer works.
+  windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.95.0"
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build with the governed core
+        run: cargo build --features governed-core
+
+      - name: Governed core tests
+        shell: bash
+        run: "cargo test --lib --features governed-core -- governed:: --test-threads=1"
+
   audit:
     runs-on: ubuntu-latest
     steps:

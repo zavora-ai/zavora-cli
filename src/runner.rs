@@ -694,6 +694,7 @@ fn build_worker_agent(
                 tool_timeout,
                 max_turns: runtime_cfg.and_then(|cfg| cfg.agent_max_turns),
                 prompter: None,
+                sandbox_enforcer: None,
             },
         );
     }

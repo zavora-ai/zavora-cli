@@ -66,6 +66,10 @@ pub struct RuntimeConfig {
     /// The mode a session starts in under the governed core: `--mode`, else the
     /// profile's `mode`. `None` derives it from `tool_confirmation_mode`.
     pub mode: Option<crate::governance::WorkMode>,
+    /// The governed core's OS sandbox: profile `[sandbox]` plus this run's grants.
+    pub sandbox: crate::governance::sandbox::SandboxSettings,
+    /// `--allow-unsandboxed`: a run with nobody to ask may retry on the host.
+    pub allow_unsandboxed: bool,
     pub require_confirm_tool: Vec<String>,
     pub approve_tool: Vec<String>,
     pub tool_timeout_secs: u64,
@@ -131,6 +135,8 @@ pub struct ProfileConfig {
     /// The mode sessions start in under the governed core (`read_only`, `plan`,
     /// `ask`, `auto`).
     pub mode: Option<crate::governance::WorkMode>,
+    /// The governed core's OS sandbox (`[profiles.<name>.sandbox]`).
+    pub sandbox: Option<crate::governance::sandbox::SandboxSettings>,
     #[serde(default)]
     pub require_confirm_tool: Vec<String>,
     #[serde(default)]
@@ -819,6 +825,7 @@ fn sqlite_url_stays_inside(url: &str, workspace: &Path) -> bool {
 /// | `mcp_servers[].auth_bearer_env`, `mcp_servers[].oauth` | Ignored; the server itself is kept |
 /// | An MCP server with the name of a user server | Ignored; the user's definition stays |
 /// | `tool_confirmation_mode`, `mode`, `guardrail_input_mode`, `guardrail_output_mode` | Only when stricter than the user's |
+/// | `sandbox` | Only to restrict (`crate::governance::sandbox::tighten`) |
 /// | `session_db_url`, `telemetry_path`, `retrieval_doc_path` | Only when the path stays inside the project |
 /// | `rag_store` | `project`, `user`, or a directory inside the project |
 /// | `permission_rules.always_deny`/`always_ask`, `require_confirm_tool`, `guardrail_terms`, new `mcp_servers` | Added to the user's |
@@ -855,6 +862,7 @@ pub fn tighten_project_profile(
         rag_embedder,
         tool_confirmation_mode,
         mode,
+        sandbox,
         require_confirm_tool,
         approve_tool,
         tool_timeout_secs,
@@ -937,6 +945,14 @@ pub fn tighten_project_profile(
         } else {
             ignored.push("tool_confirmation_mode".to_string());
         }
+    }
+    if let Some(project_sandbox) = sandbox {
+        let mut merged = base.sandbox.take().unwrap_or_default();
+        ignored.extend(crate::governance::sandbox::tighten(
+            &mut merged,
+            project_sandbox,
+        ));
+        base.sandbox = Some(merged);
     }
     if let Some(mode) = mode {
         let current = base.mode.unwrap_or_else(|| {
@@ -1605,6 +1621,12 @@ pub fn resolve_runtime_config_with_agents(
             .or(profile.tool_confirmation_mode)
             .unwrap_or(ToolConfirmationMode::McpOnly),
         mode: cli.mode.or(profile.mode),
+        sandbox: profile.sandbox.clone().unwrap_or_default().with_run_grants(
+            &cli.add_dir,
+            &cli.allow_host,
+            cli.no_sandbox,
+        ),
+        allow_unsandboxed: cli.allow_unsandboxed,
         require_confirm_tool,
         approve_tool,
         tool_timeout_secs: cli

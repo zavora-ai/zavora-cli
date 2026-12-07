@@ -56,6 +56,7 @@ pub(crate) enum InteractiveCommandKind {
     Freeze,
     Unfreeze,
     Permissions,
+    Sandbox,
     Trust,
     Memory,
     Time,
@@ -229,6 +230,7 @@ define_interactive_commands! {
     shared(Agent, "agent", [], "/agent", "Enable trusted agent mode after confirmation (governed core: /mode auto)", "Safety", "");
     shared(Freeze, "freeze", [], "/freeze [reason]", "Kill switch: stop every tool and model call in this process", "Safety", "");
     shared(Unfreeze, "unfreeze", [], "/unfreeze", "Lift the kill switch", "Safety", "");
+    shared(Sandbox, "sandbox", [], "/sandbox", "Show the OS sandbox: enforcer, network, granted paths (governed core)", "Safety", "");
     shared(Permissions, "permissions", [], "/permissions [list|allow P|deny P|revoke N]", "List, grant and revoke standing approvals (governed core)", "Safety", "");
     shared(Trust, "trust", [], "/trust [grant|revoke]", "Show this folder's trust and what its project configuration would activate", "Safety", "");
     shared(Memory, "memory", [], "/memory <recall|remember|forget> <text>", "Use the durable memory service", "Utilities", "");

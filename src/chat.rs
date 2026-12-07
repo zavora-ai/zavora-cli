@@ -76,6 +76,7 @@ pub enum ChatCommand {
     Trust(String),
     Permissions(String),
     Mode(String),
+    Sandbox,
     Undo,
 }
 
@@ -160,6 +161,7 @@ pub fn parse_chat_command(input: &str) -> ParsedChatCommand {
         Kind::Unfreeze => ParsedChatCommand::Command(ChatCommand::Unfreeze),
         Kind::Trust => ParsedChatCommand::Command(ChatCommand::Trust(arg.to_string())),
         Kind::Permissions => ParsedChatCommand::Command(ChatCommand::Permissions(arg.to_string())),
+        Kind::Sandbox => ParsedChatCommand::Command(ChatCommand::Sandbox),
         Kind::Mode => ParsedChatCommand::Command(ChatCommand::Mode(arg.to_string())),
         Kind::Undo => ParsedChatCommand::Command(ChatCommand::Undo),
         Kind::Provider => {
@@ -1569,6 +1571,13 @@ pub async fn dispatch_chat_command(
         ChatCommand::Deny(pattern) => {
             crate::tools::confirming::deny_tool(&pattern);
             println!("Session rule added: always deny '{pattern}'");
+            Ok(ChatCommandAction::Continue)
+        }
+        ChatCommand::Sandbox => {
+            #[cfg(feature = "governed-core")]
+            println!("{}", crate::governed::sandbox::describe(cfg));
+            #[cfg(not(feature = "governed-core"))]
+            println!("{}", crate::governance::SANDBOX_NEEDS_GOVERNED_CORE);
             Ok(ChatCommandAction::Continue)
         }
         ChatCommand::Permissions(argument) => {

@@ -60,13 +60,15 @@ in its mode table:
 | `exit_plan_mode` | Refused | Asks | Refused | Refused |
 | Edit (`write_file`, `edit_file`, `apply_patch`) | Refused | Refused | Asks | Runs |
 | Edit of a protected path (`.git/`, `.adk/`, `.claude/`, `AGENTS.md`, `CLAUDE.md`, `.envrc`, CI and build configuration) | Refused | Refused | Asks every time | Asks every time |
-| Shell on the host (`bash`) | Refused | Refused | Asks | Asks |
+| Shell in the OS sandbox (`bash`) | Refused | Runs, workspace read-only | Runs without asking ([`SANDBOX.md`](SANDBOX.md#why-commands-run-without-asking)) | Runs without asking |
+| Shell on the host (`--no-sandbox`) | Refused | Refused | Asks | Asks |
+| A retry on the host (`unsandboxed: true`) | Refused | Refused | Asks every time, on its own card | Asks every time, on its own card |
 | A Zavora tool that declares itself read-only | Run | Run | Run | Run |
 | Any other tool: GitHub, MCP, web, memory writes | Refused | Refused | Asks | Asks |
 
-The shell runs on the host in this release, so PLAN and READ-ONLY refuse every
-command. With the OS sandbox (a later release), PLAN runs read-only commands
-inside it.
+`bash` runs in the OS sandbox ([`SANDBOX.md`](SANDBOX.md)): the workspace
+writable (read-only in PLAN), protected paths read-only, no network. Where no
+sandbox works it is not offered, unless you turn the sandbox off.
 
 ### Leaving PLAN
 
@@ -97,7 +99,7 @@ the calls it covers without asking, in the mode the session is in.
 | `permission_rules.always_allow` | Always | Your own `~/.zavora/config.toml` (a project's is ignored) |
 | `--approve-tool PATTERN` | The run | The flag |
 | `--always-approve` | The run | The flag |
-| Read-only shell commands (`git status`, `ls`, `cat`) | Always | Built in |
+| Commands in the OS sandbox | Always, unless hosts or the network are allowed | Built in ([`SANDBOX.md`](SANDBOX.md#why-commands-run-without-asking)) |
 
 A rule from a card covers what the card offered: the command's program and
 subcommand (`cargo test`), the folder an edit writes into, or the tool. Rules

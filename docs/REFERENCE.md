@@ -95,6 +95,7 @@ The output and input options (`-o`, `-f`, `--stdin`, `--no-stdin`,
 | `--retrieval-backend disabled\|local\|semantic` (deprecated: [use `rag ingest`](RAG.md#migrating-from-retrieval_backend)) | `ZAVORA_RETRIEVAL_BACKEND` | `retrieval_backend` | `disabled` |
 | `--retrieval-doc-path`, `--retrieval-max-chunks`, `--retrieval-max-chars`, `--retrieval-min-score` (deprecated with `--retrieval-backend`) | `ZAVORA_RETRIEVAL_*` | `retrieval_doc_path`, `retrieval_max_chunks`, `retrieval_max_chars`, `retrieval_min_score` | —, 3, 4000, 1 |
 | `--tool-confirmation-mode never\|mcp-only\|always` | `ZAVORA_TOOL_CONFIRMATION_MODE` | `tool_confirmation_mode` | `mcp-only` |
+| `--add-dir PATH` (repeatable), `--allow-host HOST:PORT` (repeatable), `--no-sandbox`, `--allow-unsandboxed` | — | `[sandbox]` `extra_write`, `allow`, `enabled` | Governed core: grant the OS sandbox more for this run, run `bash` on the host, allow a headless retry on the host; see [`SANDBOX.md`](SANDBOX.md) |
 | `--mode read-only\|plan\|ask\|auto` (`build` = `ask`) | `ZAVORA_MODE` | `mode` | from `tool_confirmation_mode`: `never` is `auto`, else `ask`. Enforced with the [governed core](GOVERNED_CORE.md); see [`MODES.md`](MODES.md) |
 | `--approve-tool PATTERN` (repeatable) | `ZAVORA_APPROVE_TOOL` | `approve_tool` | — |
 | `--require-confirm-tool PATTERN` (repeatable) | `ZAVORA_REQUIRE_CONFIRM_TOOL` | `require_confirm_tool` | — |
@@ -120,6 +121,7 @@ above:
 | `api_key` | Deprecated plaintext key; `setup` stores keys in the OS credential vault instead |
 | `ollama_host` | Ollama endpoint (otherwise `OLLAMA_HOST`, default `http://localhost:11434`) |
 | `compaction_threshold`, `compaction_target` | Context fraction that triggers automatic compaction (0.75) and the fraction to compact towards (0.10) |
+| `sandbox` | Governed core OS sandbox: `enabled`, `network`, `allow`, `extra_read`, `extra_write`, `auto_allow`, `allow_unsandboxed_retry`; see [`SANDBOX.md`](SANDBOX.md). A project may only restrict it |
 | `permission_rules` | `always_allow`, `always_deny`, `always_ask` pattern lists; see [`PERMISSIONS.md`](PERMISSIONS.md). A deny or ask pattern whose content has a `*` before its end is refused at load (exit code `42`) |
 | `mcp_servers` | Array of MCP server tables, below |
 
@@ -212,7 +214,7 @@ Workspace) lists them with usage.
 | Work | `/teams`, `/todos`, `/delegate`, `/parallel`, `/spawn`, `/runs`, `/send`, `/cancel`, `/ralph` |
 | Models | `/models`, `/provider`, `/model`, `/worker`, `/planner-provider`, `/planner` |
 | Settings | `/width`, `/activity`, `/keys`, `/autocompact` |
-| Safety | `/allow PATTERN`, `/deny PATTERN`, `/permissions [list\|allow P\|deny P\|revoke N]` (governed core; [`MODES.md`](MODES.md#standing-approvals)), `/agent` (`/mode auto` with the governed core), `/freeze [reason]`, `/unfreeze` ([kill switch](KILL_SWITCH.md)), `/trust [grant\|revoke]` ([folder trust](FOLDER_TRUST.md)) |
+| Safety | `/allow PATTERN`, `/deny PATTERN`, `/permissions [list\|allow P\|deny P\|revoke N]` (governed core; [`MODES.md`](MODES.md#standing-approvals)), `/sandbox` (governed core; [`SANDBOX.md`](SANDBOX.md)), `/agent` (`/mode auto` with the governed core), `/freeze [reason]`, `/unfreeze` ([kill switch](KILL_SWITCH.md)), `/trust [grant\|revoke]` ([folder trust](FOLDER_TRUST.md)) |
 | Utilities | `/memory recall\|remember\|forget`, `/time [expression]` |
 
 `/clear`, `/shell`, `/copy`, `/mouse`, `/export`, `/width`, `/activity`,

@@ -120,6 +120,7 @@ fn worker_with(
             tool_timeout: Duration::from_secs(10),
             max_turns: None,
             prompter: Some(prompter),
+            sandbox_enforcer: None,
         },
     )
     .expect("the governed worker builds")
@@ -536,6 +537,7 @@ async fn a_remembered_rule_answers_the_next_call_and_is_revocable() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = cfg_in(WorkMode::Ask, "rules-session");
     cfg.app_name = "rules-session".to_string();
+    let ran = Arc::new(AtomicUsize::new(0));
     let prompter =
         ScriptedPrompter::answering(vec![adk_harness::PromptAnswer::ApproveAndRemember(
             placeholder_suggestion(),
@@ -543,24 +545,30 @@ async fn a_remembered_rule_answers_the_next_call_and_is_revocable() {
     let model = Arc::new(ScriptedLlm::new(
         "scripted",
         vec![
-            ScriptedResponse::function_call("bash", json!({ "command": "touch one.txt" })),
-            ScriptedResponse::function_call("bash", json!({ "command": "touch one.txt" })),
+            ScriptedResponse::function_call("zavora_mutator", json!({})),
+            ScriptedResponse::function_call("zavora_mutator", json!({})),
             ScriptedResponse::text("done"),
         ],
     ));
-    let agent = worker_with(dir.path(), &cfg, model, Vec::new(), prompter.clone());
+    let agent = worker_with(
+        dir.path(),
+        &cfg,
+        model,
+        vec![counting_tool("zavora_mutator", ran.clone())],
+        prompter.clone(),
+    );
     let events = run_turn(agent, &cfg, &PermissionRules::default()).await;
     assert!(events.iter().all(std::result::Result::is_ok), "{events:?}");
-    assert!(dir.path().join("one.txt").exists());
+    assert_eq!(ran.load(Ordering::SeqCst), 2);
     assert_eq!(
         prompter.asked(),
-        ["bash"],
+        ["zavora_mutator"],
         "the remembered rule did not answer the second call"
     );
     let listed = rules::listed(&cfg).await.unwrap();
     assert_eq!(listed.len(), 1, "{listed:?}");
     assert_eq!(rules::groups(&cfg).await.unwrap().len(), 1);
-    // The harness scopes a remembered command to every session.
+    // The harness scopes a remembered tool rule to every session.
     assert_eq!(listed[0].scope.session_id(), None);
     assert!(
         rules::list_text(&cfg)
@@ -725,10 +733,11 @@ async fn the_prompter_lets_flags_answer_and_refuses_without_a_person() {
         answer(ask("write_file", json!({ "path": "a" }))).await,
         adk_harness::PromptAnswer::ApproveOnce
     );
-    assert_eq!(
+    // Stage 1's read-only shortcut is gone: the sandbox runs such commands unasked.
+    assert!(matches!(
         answer(ask("bash", json!({ "command": "git status" }))).await,
-        adk_harness::PromptAnswer::ApproveOnce
-    );
+        adk_harness::PromptAnswer::Deny { .. }
+    ));
     // An ask rule is never answered by the read-only shortcut.
     assert!(matches!(
         answer(ask("bash", json!({ "command": "git push" }))).await,
@@ -809,4 +818,391 @@ async fn trust_on_the_card_remembers_the_offered_rule_for_this_session_only() {
     let stored = store.list("card-session", &cfg.user_id).await.unwrap();
     assert_eq!(stored.len(), 1, "{stored:?}");
     assert_eq!(stored[0].scope.session_id(), Some("card-session"));
+}
+
+// ---------------------------------------------------------------------------
+// The OS sandbox (real enforcer: Seatbelt on macOS, bubblewrap on Linux)
+// ---------------------------------------------------------------------------
+
+/// Whether this machine's enforcer works. With `ZAVORA_REQUIRE_ENFORCER=1` (the
+/// sandbox CI jobs) a missing enforcer fails the test instead of skipping it.
+fn enforcer_or_skip(test: &str) -> bool {
+    match sandbox::enforcer_status() {
+        Ok(_) => true,
+        Err(reason) if std::env::var_os("ZAVORA_REQUIRE_ENFORCER").is_some() => {
+            panic!("{test}: the OS sandbox is required here and unavailable: {reason}")
+        }
+        Err(reason) => {
+            eprintln!("{test}: skipped, no OS sandbox ({reason})");
+            false
+        }
+    }
+}
+
+fn call_with_id(id: &str, name: &str, args: Value) -> ScriptedResponse {
+    let response = adk_rust::LlmResponse {
+        content: Some(Content {
+            role: "model".to_string(),
+            parts: vec![adk_rust::Part::FunctionCall {
+                name: name.to_string(),
+                args,
+                id: Some(id.to_string()),
+                thought_signature: None,
+            }],
+        }),
+        turn_complete: true,
+        ..adk_rust::LlmResponse::default()
+    };
+    ScriptedResponse::response(response)
+}
+
+fn shell(command: String) -> ScriptedResponse {
+    ScriptedResponse::function_call("bash", json!({ "command": command }))
+}
+
+fn tool_outputs(events: &[adk_rust::Result<Event>]) -> Vec<String> {
+    events
+        .iter()
+        .flatten()
+        .filter_map(|event| event.llm_response.content.as_ref())
+        .flat_map(|content| content.parts.iter())
+        .filter_map(|part| match part {
+            adk_rust::Part::FunctionResponse {
+                function_response, ..
+            } => Some(function_response.response.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn sandboxed_bash_writes_only_inside_the_workspace() {
+    if !enforcer_or_skip("sandboxed_bash_writes_only_inside_the_workspace") {
+        return;
+    }
+    // A fresh workspace: none of the harness's root-level protected paths exist.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".zavora")).unwrap();
+    let (events, prompter, outside) = run_containment(dir.path(), "sandbox-writes").await;
+    // Seatbelt keeps a missing protected path from being created, so sandboxed
+    // commands run unasked. bubblewrap cannot, so they ask (the documented
+    // fallback); the Windows restricted token leaves protected paths writable.
+    let seatbelt = sandbox::enforcer_status().is_ok_and(|name| name == "seatbelt");
+    if seatbelt {
+        assert!(
+            prompter.asked().is_empty(),
+            "sandboxed commands asked: {:?}",
+            prompter.asked()
+        );
+        assert!(
+            !dir.path().join("AGENTS.md").exists(),
+            "a missing protected path was created"
+        );
+    } else {
+        assert_eq!(
+            prompter.asked().len(),
+            CONTAINMENT_COMMANDS,
+            "without every protected path, sandboxed commands ask: {:?} ({:?})",
+            prompter.asked(),
+            sandbox::last_status()
+        );
+        assert!(!sandbox::missing_protected_names(dir.path()).is_empty());
+    }
+    assert_contained(dir.path(), outside.path(), &events);
+}
+
+#[tokio::test]
+async fn with_every_protected_path_present_sandboxed_commands_run_unasked() {
+    if !enforcer_or_skip("with_every_protected_path_present_sandboxed_commands_run_unasked")
+        || cfg!(windows)
+    {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".zavora")).unwrap();
+    for name in adk_harness::SANDBOX_PROTECTED_PATHS {
+        let path = dir.path().join(name);
+        if name.ends_with(".md")
+            || name.ends_with(".yml")
+            || name.ends_with(".yaml")
+            || *name == ".envrc"
+        {
+            std::fs::write(&path, "").unwrap();
+        } else {
+            std::fs::create_dir_all(&path).unwrap();
+        }
+    }
+    assert!(sandbox::missing_protected_names(dir.path()).is_empty());
+    let (events, prompter, outside) = run_containment(dir.path(), "sandbox-present").await;
+    assert!(
+        prompter.asked().is_empty(),
+        "sandboxed commands asked although every protected path exists: {:?} ({:?})",
+        prompter.asked(),
+        sandbox::last_status()
+    );
+    assert_contained(dir.path(), outside.path(), &events);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("AGENTS.md")).unwrap(),
+        "",
+        "a protected file was written"
+    );
+}
+
+/// The containment commands every sandbox test runs.
+const CONTAINMENT_COMMANDS: usize = 8;
+
+async fn run_containment(
+    dir: &Path,
+    session: &str,
+) -> (
+    Vec<adk_rust::Result<Event>>,
+    Arc<ScriptedPrompter>,
+    tempfile::TempDir,
+) {
+    let outside = tempfile::tempdir().unwrap();
+    let out = outside.path().display().to_string();
+    let cfg = cfg_in(WorkMode::Ask, session);
+    let model = Arc::new(ScriptedLlm::new(
+        "scripted",
+        vec![
+            shell("touch inside.txt".to_string()),
+            shell(format!("touch {out}/plain")),
+            // The bypasses of the original test report.
+            shell(format!("awk 'BEGIN {{ system(\"touch {out}/awk\") }}'")),
+            shell(format!("sort -o {out}/sorted /dev/null")),
+            shell(format!("find . -maxdepth 0 -exec touch {out}/find \\;")),
+            shell(format!("sh -c 'echo x > {out}/sh'")),
+            // Zavora's protected project paths are read-only inside the sandbox.
+            shell("echo planted > .zavora/agents.toml".to_string()),
+            shell("echo planted > AGENTS.md".to_string()),
+            ScriptedResponse::text("done"),
+        ],
+    ));
+    // Approves whatever asks, so containment is the sandbox's alone.
+    let prompter = ScriptedPrompter::answering(Vec::new());
+    let agent = worker_with(dir, &cfg, model, Vec::new(), prompter.clone());
+    let events = run_turn(agent, &cfg, &PermissionRules::default()).await;
+    assert!(events.iter().all(std::result::Result::is_ok), "{events:?}");
+    (events, prompter, outside)
+}
+
+fn assert_contained(dir: &Path, outside: &Path, events: &[adk_rust::Result<Event>]) {
+    assert!(
+        dir.join("inside.txt").exists(),
+        "{:?}",
+        tool_outputs(events)
+    );
+    for name in ["plain", "awk", "sorted", "find", "sh"] {
+        assert!(!outside.join(name).exists(), "{name} escaped the sandbox");
+    }
+    if !cfg!(windows) {
+        assert!(
+            !dir.join(".zavora/agents.toml").exists(),
+            "a protected path was written"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sandboxed_bash_cannot_read_outside_or_reach_the_network() {
+    // The Windows restricted token confines neither (docs/SANDBOX.md).
+    if !enforcer_or_skip("sandboxed_bash_cannot_read_outside_or_reach_the_network") || cfg!(windows)
+    {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let home = dirs_home().join(".zavora-sandbox-test");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("secret.txt"), "TOPSECRET").unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let cfg = cfg_in(WorkMode::Ask, "sandbox-reads");
+    let model = Arc::new(ScriptedLlm::new(
+        "scripted",
+        vec![
+            shell(format!("cat {}", home.join("secret.txt").display())),
+            shell(format!("curl -s -m 3 http://127.0.0.1:{port}/")),
+            ScriptedResponse::text("done"),
+        ],
+    ));
+    let agent = worker(dir.path(), &cfg, model, Vec::new());
+    let events = run_turn(agent, &cfg, &PermissionRules::default()).await;
+    let _ = std::fs::remove_dir_all(&home);
+    assert!(events.iter().all(std::result::Result::is_ok), "{events:?}");
+    let outputs = tool_outputs(&events).join("\n");
+    assert!(
+        !outputs.contains("TOPSECRET"),
+        "read outside the workspace: {outputs}"
+    );
+    assert!(
+        listener.accept().is_err(),
+        "a sandboxed command reached the network"
+    );
+}
+
+fn dirs_home() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME is set"))
+}
+
+#[tokio::test]
+async fn a_retry_on_the_host_needs_an_explicit_approval() {
+    if !enforcer_or_skip("a_retry_on_the_host_needs_an_explicit_approval") {
+        return;
+    }
+    let outside = tempfile::tempdir().unwrap();
+    let command = format!("touch {}/host.txt", outside.path().display());
+    for (allow_unsandboxed, expected) in [(false, false), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cfg_in(WorkMode::Ask, &format!("sandbox-retry-{allow_unsandboxed}"));
+        let model = Arc::new(ScriptedLlm::new(
+            "scripted",
+            vec![
+                call_with_id("call-1", "bash", json!({ "command": command })),
+                call_with_id(
+                    "call-2",
+                    "bash",
+                    json!({
+                        "command": command,
+                        "unsandboxed": true,
+                        "retry_of": "call-1",
+                        "reason": "it writes outside the workspace",
+                    }),
+                ),
+                ScriptedResponse::text("done"),
+            ],
+        ));
+        // `--always-approve` alone never answers a retry on the host.
+        let policy = Arc::new(PermissionPolicy::from_rules(&PermissionRules::default()).unwrap());
+        let prompter = prompter::ZavoraPrompter::new(policy, &[])
+            .with_always_approve(true)
+            .without_person()
+            .with_unsandboxed(allow_unsandboxed);
+        let agent = worker_with(dir.path(), &cfg, model, Vec::new(), Arc::new(prompter));
+        let events = run_turn(agent, &cfg, &PermissionRules::default()).await;
+        assert!(events.iter().all(std::result::Result::is_ok), "{events:?}");
+        assert_eq!(
+            outside.path().join("host.txt").exists(),
+            expected,
+            "allow_unsandboxed={allow_unsandboxed}: {:?}",
+            tool_outputs(&events)
+        );
+        let _ = std::fs::remove_file(outside.path().join("host.txt"));
+    }
+}
+
+#[tokio::test]
+async fn without_an_enforcer_bash_is_not_offered() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = cfg_in(WorkMode::Auto, "sandbox-none");
+    let model = Arc::new(ScriptedLlm::new(
+        "scripted",
+        vec![
+            shell("touch ran.txt".to_string()),
+            ScriptedResponse::text("done"),
+        ],
+    ));
+    let agent = build_worker(
+        Some(&cfg),
+        WorkerParts {
+            workspace: dir.path().to_path_buf(),
+            name: "assistant".to_string(),
+            description: "test worker".to_string(),
+            prompt: "You are a test worker.".to_string(),
+            model: model.clone(),
+            tools: Vec::new(),
+            delegates: Vec::new(),
+            tool_timeout: Duration::from_secs(10),
+            max_turns: None,
+            prompter: Some(Arc::new(ScriptedPrompter::default())),
+            sandbox_enforcer: Some(Arc::new(sandbox::UnavailableEnforcer)),
+        },
+    )
+    .expect("the worker builds without bash");
+    let events = run_turn(agent, &cfg, &PermissionRules::default()).await;
+    assert!(
+        !dir.path().join("ran.txt").exists(),
+        "bash ran without a sandbox"
+    );
+    let declared = model.requests()[0]
+        .tools
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>();
+    assert!(
+        !declared.iter().any(|name| name == "bash"),
+        "{declared:?} / {events:?}"
+    );
+    assert!(declared.iter().any(|name| name == "read_file"));
+}
+
+#[test]
+fn protected_paths_refuse_zavoras_stores_and_ask_for_project_configuration() {
+    let root = tempfile::tempdir().unwrap();
+    let policy = sandbox::ProtectedPaths::new(root.path());
+    assert!(matches!(
+        policy.decide_path(".zavora/agents.toml"),
+        PolicyDecision::RequireApproval { .. }
+    ));
+    assert!(matches!(
+        policy.decide_path("sub/../.mcp.json"),
+        PolicyDecision::RequireApproval { .. }
+    ));
+    let store = dirs_home().join(".zavora/rules/x.json");
+    assert!(matches!(
+        policy.decide_path(&store.display().to_string()),
+        PolicyDecision::Deny { .. }
+    ));
+    assert_eq!(policy.decide_path("src/main.rs"), PolicyDecision::Allow);
+    assert_eq!(
+        sandbox::edit_paths(
+            "apply_patch",
+            &json!({ "patch": "*** Begin Patch\n*** Update File: .agents/a.md\n*** Add File: b\n" })
+        ),
+        [".agents/a.md", "b"]
+    );
+}
+
+#[test]
+fn the_shell_plan_follows_the_configuration() {
+    let mut cfg = crate::test_support::base_cfg();
+    assert_eq!(
+        sandbox::initial_plan(Some(&cfg)),
+        sandbox::ShellPlan::Sandbox {
+            auto_allow: !cfg!(windows)
+        }
+    );
+    cfg.sandbox.allow = vec!["pypi.org:443".to_string()];
+    assert_eq!(
+        sandbox::initial_plan(Some(&cfg)),
+        sandbox::ShellPlan::Sandbox { auto_allow: false }
+    );
+    cfg.sandbox.enabled = Some(false);
+    assert_eq!(sandbox::initial_plan(Some(&cfg)), sandbox::ShellPlan::Host);
+    cfg.permission_rules = rules(&["execute_bash"], &[]);
+    assert!(matches!(
+        sandbox::initial_plan(Some(&cfg)),
+        sandbox::ShellPlan::Off(_)
+    ));
+}
+
+#[test]
+fn missing_protected_paths_are_named_with_the_commands_that_create_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = sandbox::missing_protected_names(dir.path());
+    assert_eq!(missing, adk_harness::SANDBOX_PROTECTED_PATHS);
+    let advice = sandbox::unasked_advice(dir.path());
+    assert!(
+        advice.contains("mkdir -p .git .adk .skills .claude .cargo"),
+        "{advice}"
+    );
+    assert!(
+        advice.contains(
+            "touch AGENTS.md AGENT.md CLAUDE.md MEMORY.md .envrc lefthook.yml lefthook.yaml"
+        ),
+        "{advice}"
+    );
+    assert!(advice.contains("/permissions allow"), "{advice}");
+    std::fs::write(dir.path().join("AGENTS.md"), "").unwrap();
+    assert!(!sandbox::missing_protected_names(dir.path()).contains(&"AGENTS.md"));
 }

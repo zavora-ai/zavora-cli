@@ -48,6 +48,8 @@ pub(crate) fn base_cfg() -> RuntimeConfig {
         rag_embedder: crate::cli::RagEmbedder::Auto,
         tool_confirmation_mode: ToolConfirmationMode::McpOnly,
         mode: None,
+        sandbox: Default::default(),
+        allow_unsandboxed: false,
         require_confirm_tool: Vec::new(),
         approve_tool: Vec::new(),
         tool_timeout_secs: 45,

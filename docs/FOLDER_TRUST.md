@@ -158,6 +158,7 @@ project profile and your own profile both set something, this decides:
 | `mcp_servers[].auth_bearer_env`, `mcp_servers[].oauth` | Ignored; the server is kept without your credentials |
 | An MCP server with the name of one of yours | Ignored; your definition stays |
 | `tool_confirmation_mode` | Applies only when stricter than yours (`never` < `mcp-only` < `always`) |
+| `sandbox` | Only restricts: it may turn the sandbox on, deny the network, narrow your host list, add read-only paths, turn off unasked commands and retries on the host; `extra_write` and anything wider are ignored ([`SANDBOX.md`](SANDBOX.md#what-a-project-may-change)) |
 | `mode` | Applies only when stricter than yours (`auto` < `ask` < `plan` < `read_only`); a stricter `tool_confirmation_mode` also floors your `mode` |
 | `guardrail_input_mode`, `guardrail_output_mode` | Apply only when stricter than yours (`disabled` < `observe` < `redact` < `block`) |
 | `session_db_url`, `telemetry_path`, `retrieval_doc_path` | Apply only when the path stays inside the project |
@@ -180,9 +181,9 @@ restricted. A file named with `--config-path` (or `ZAVORA_CONFIG`) is your own
 choice and is used whole, as in 2.1; the folder's other inputs still need trust.
 
 A trusted folder's `.adk/harness.toml` (governed core only) follows the same
-rule: its `mode` applies only when stricter than the profile's, and `sandbox`
-turns `bash` off in this release, because the OS sandbox is not in it yet
-([`GOVERNED_CORE.md`](GOVERNED_CORE.md#folder-trust)). Any change to the file
+rule: its `mode` applies only when stricter than the profile's, `sandbox = true`
+and `fail_if_unavailable` can only require the OS sandbox, and `network_allow`
+only narrows the network ([`SANDBOX.md`](SANDBOX.md#what-a-project-may-change)). Any change to the file
 asks again, as a changed hook does.
 
 ## Your own configuration

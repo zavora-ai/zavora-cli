@@ -33,6 +33,20 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
   classic chat; delegated tasks, subagents and durable workers start in the
   session's mode; `tool_confirmation_mode = "always"` asks before every call;
   old tool names in configuration print a deprecation note.
+- OS sandbox for the governed core's shell (Seatbelt on macOS, bubblewrap on
+  Linux, a partial restricted token on Windows): the workspace writable,
+  `.zavora/`, `.agents/`, `.mcp.json` and the harness's protected paths
+  read-only, no network unless allowed. Sandboxed commands run without asking in
+  BUILD (on Linux once the project has every top-level protected path, which
+  `/sandbox` and `doctor` name) and run read-only in PLAN; Stage 1's read-only
+  command list no longer applies. Without a working sandbox the worker has no `bash` unless
+  `--no-sandbox` or `[sandbox] enabled = false`. A retry on the host has its own
+  approval card and is never answered by `--always-approve` alone
+  (`--allow-unsandboxed` for headless runs). Profile `[sandbox]` (tighten-only
+  for projects), `--add-dir`, `--allow-host`, `/sandbox` and a `doctor` line.
+  Edits to `~/.zavora` are refused and edits to project agent, MCP and plugin
+  configuration ask. Repository hooks run inside the sandbox; your own hooks on
+  the host. See `docs/SANDBOX.md`.
 - `.adk/harness.toml` is listed and fingerprinted by folder trust; with the
   governed core its `mode` applies only when stricter and its hooks run only in
   a trusted folder. A project profile's `mode` applies only when stricter.

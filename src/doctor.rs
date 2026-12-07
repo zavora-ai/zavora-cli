@@ -17,6 +17,10 @@ pub async fn run_doctor(cfg: &RuntimeConfig) -> Result<()> {
             trust.root.display()
         );
     }
+    #[cfg(feature = "governed-core")]
+    for line in crate::governed::sandbox::describe(cfg).lines() {
+        println!("Sandbox: {line}");
+    }
 
     let checks = [
         ("GOOGLE_API_KEY", env_present("GOOGLE_API_KEY")),
