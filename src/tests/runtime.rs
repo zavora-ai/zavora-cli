@@ -39,7 +39,6 @@ async fn workflow_modes_return_deterministic_mock_output() {
                 mock_model("workflow response"),
                 1,
                 &build_builtin_tools(),
-                ToolConfirmationPolicy::Never,
                 Duration::from_secs(45),
                 None,
             )
@@ -96,7 +95,6 @@ fn specialists_are_not_registered_as_transfer_targets() {
     let agent = build_single_agent_with_tools(
         mock_model("openai"),
         &[],
-        ToolConfirmationPolicy::Never,
         Duration::from_secs(45),
         Some(&cfg),
     )
@@ -304,14 +302,8 @@ async fn coding_requests_always_carry_the_core_tools() {
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let model: Arc<dyn Llm> = Arc::new(ToolRecordingLlm { seen: seen.clone() });
     let tools = build_builtin_tools();
-    let agent = build_single_agent_with_tools(
-        model,
-        &tools,
-        ToolConfirmationPolicy::Never,
-        Duration::from_secs(45),
-        Some(&cfg),
-    )
-    .expect("agent should build");
+    let agent = build_single_agent_with_tools(model, &tools, Duration::from_secs(45), Some(&cfg))
+        .expect("agent should build");
     let runner = build_runner(agent, &cfg)
         .await
         .expect("runner should build");
@@ -325,28 +317,16 @@ async fn coding_requests_always_carry_the_core_tools() {
             .await
             .expect("prompt should run");
         let declared = seen.lock().unwrap().last().cloned().unwrap_or_default();
-        let core_tools: &[&str] = if crate::governance::GOVERNED_CORE {
-            &[
-                "read_file",
-                "write_file",
-                "edit_file",
-                "apply_patch",
-                "glob",
-                "grep",
-                "bash",
-                "todo_list",
-            ]
-        } else {
-            &[
-                "fs_read",
-                "fs_write",
-                "file_edit",
-                "glob",
-                "grep",
-                "execute_bash",
-                "todo_list",
-            ]
-        };
+        let core_tools: &[&str] = &[
+            "read_file",
+            "write_file",
+            "edit_file",
+            "apply_patch",
+            "glob",
+            "grep",
+            "bash",
+            "todo_list",
+        ];
         for core in core_tools {
             assert!(
                 declared.iter().any(|name| name == core),

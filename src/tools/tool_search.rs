@@ -32,7 +32,7 @@ impl SearchBudget {
         if used >= self.limit {
             return Err(json!({
                 "status": "search_limit_reached",
-                "error": "tool_search budget exhausted for this run. Call one of the tools you already have (core tools: fs_read, fs_write, file_edit, execute_bash, glob, grep) and complete the task.",
+                "error": "tool_search budget exhausted for this run. Call one of the tools you already have (core tools: read_file, write_file, edit_file, apply_patch, bash, glob, grep) and complete the task.",
             }));
         }
         Ok(())
@@ -80,10 +80,11 @@ pub fn tool_search_response(query: &str, all_tools: &[Arc<dyn Tool>]) -> Value {
 
 /// Core tools always included in the system prompt (even when tool search is active).
 pub const CORE_TOOLS: &[&str] = &[
-    "fs_read",
-    "fs_write",
-    "file_edit",
-    "execute_bash",
+    "read_file",
+    "write_file",
+    "edit_file",
+    "apply_patch",
+    "bash",
     "glob",
     "grep",
     "tool_search",

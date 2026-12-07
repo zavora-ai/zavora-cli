@@ -10,9 +10,6 @@
 //! | `extra_write` | none: more writable paths (also `--add-dir`) | Nothing (ignored) |
 //! | `auto_allow` | `true`: sandboxed commands run without asking in BUILD | Only set `false` |
 //! | `allow_unsandboxed_retry` | `true`: a failed command may be retried on the host, with a person's approval | Only set `false` |
-//!
-//! The type exists in every build so configuration loads the same way; only a
-//! build with the `governed-core` feature acts on it.
 
 use serde::{Deserialize, Serialize};
 

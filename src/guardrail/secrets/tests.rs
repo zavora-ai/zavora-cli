@@ -700,7 +700,7 @@ fn redaction_cost_grows_linearly() {
     assert!(ratio < 48.0, "16x the text took {ratio:.1}x as long");
 }
 
-/// The default build's worker (and every team member) carries the guard: the
+/// Every team member carries the guard, as the worker does: the
 /// next model request has the redacted result, never the key.
 #[tokio::test]
 async fn the_default_worker_redacts_a_result_before_the_next_model_request() {
@@ -724,7 +724,6 @@ async fn the_default_worker_redacts_a_result_before_the_next_model_request() {
     let agent = crate::runner::build_team_member_agent(
         model.clone(),
         &[tool],
-        adk_rust::ToolConfirmationPolicy::Never,
         Duration::from_secs(10),
         None,
     )

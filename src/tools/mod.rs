@@ -48,94 +48,6 @@ struct ReleaseTemplateArgs {
 }
 
 #[derive(JsonSchema, Serialize)]
-struct FsReadArgs {
-    /// Workspace-relative file or directory path.
-    path: String,
-    /// First line to return, using one-based indexing.
-    start_line: Option<usize>,
-    /// Maximum number of lines to return.
-    max_lines: Option<usize>,
-    /// Maximum number of bytes to return.
-    max_bytes: Option<usize>,
-    /// Maximum number of directory entries to return.
-    max_entries: Option<usize>,
-}
-
-#[derive(JsonSchema, Serialize)]
-struct FsWritePatchArgs {
-    /// Exact text to replace.
-    find: String,
-    /// Replacement text.
-    replace: String,
-    /// Replace every match instead of requiring one unique match.
-    replace_all: Option<bool>,
-}
-
-#[derive(JsonSchema, Serialize)]
-struct FsWriteArgs {
-    /// Workspace-relative file path.
-    path: String,
-    /// Write mode: create, overwrite, append, or patch.
-    mode: Option<String>,
-    /// File content for create, overwrite, or append.
-    content: Option<String>,
-    /// Text replacement for patch mode.
-    patch: Option<FsWritePatchArgs>,
-}
-
-#[derive(JsonSchema, Serialize)]
-struct FileEditArgs {
-    /// Workspace-relative path of the existing file to edit.
-    file_path: String,
-    /// Exact text currently present in the file.
-    old_string: String,
-    /// Replacement text.
-    new_string: String,
-    /// Replace every match instead of requiring one unique match.
-    replace_all: Option<bool>,
-}
-
-#[derive(JsonSchema, Serialize)]
-struct GlobArgs {
-    /// Glob pattern such as **/*.rs or src/**/*.{ts,tsx}.
-    pattern: String,
-    /// Optional workspace-relative directory to search.
-    path: Option<String>,
-}
-
-#[derive(JsonSchema, Serialize)]
-struct GrepArgs {
-    /// Regular expression to search for.
-    pattern: String,
-    /// Optional workspace-relative path to search.
-    path: Option<String>,
-    /// Optional file glob such as *.rs.
-    glob: Option<String>,
-    /// Result shape: content, files_with_matches, or count.
-    output_mode: Option<String>,
-    /// Search case-insensitively.
-    #[serde(rename = "-i")]
-    case_insensitive: Option<bool>,
-    /// Lines of context before each match.
-    #[serde(rename = "-B")]
-    before_context: Option<usize>,
-    /// Lines of context after each match.
-    #[serde(rename = "-A")]
-    after_context: Option<usize>,
-    /// Lines of context before and after each match.
-    #[serde(rename = "-C")]
-    context: Option<usize>,
-    /// Ripgrep file type such as rust or py.
-    file_type: Option<String>,
-    /// Enable multiline matching.
-    multiline: Option<bool>,
-    /// Maximum number of results to return.
-    head_limit: Option<usize>,
-    /// Number of results to skip.
-    offset: Option<usize>,
-}
-
-#[derive(JsonSchema, Serialize)]
 struct TodoArgs {
     /// Operation: create, complete, view, list, or delete.
     action: String,
@@ -186,59 +98,6 @@ pub fn build_builtin_tools() -> Vec<Arc<dyn Tool>> {
     .with_read_only(true)
     .with_concurrency_safe(true);
 
-    let fs_read = FunctionTool::new(
-        "fs_read",
-        "Reads file content or directory entries within the workspace using path policy checks. \
-         Args: path (required), start_line, max_lines, max_bytes, max_entries.",
-        |_ctx, args| async move { Ok(fs_read::fs_read_tool_response(&args)) },
-    )
-    .with_parameters_schema::<FsReadArgs>()
-    .with_read_only(true)
-    .with_concurrency_safe(true);
-
-    let fs_write = FunctionTool::new(
-        "fs_write",
-        "Writes files within the workspace with safe modes. \
-         Args: path (required), mode=create|overwrite|append|patch, content, patch={find,replace,replace_all}.",
-        |_ctx, args| async move { Ok(fs_write::fs_write_tool_response(&args)) },
-    )
-    .with_parameters_schema::<FsWriteArgs>();
-
-    let file_edit = FunctionTool::new(
-        "file_edit",
-        "Makes surgical text replacements in files. Preferred over fs_write for editing existing files. \
-         Args: file_path (required), old_string (required, exact text to find), \
-         new_string (required, replacement text), replace_all (optional bool, default false). \
-         Returns a unified diff of the change. Fails if old_string is not found or matches multiple locations (unless replace_all=true).",
-        |_ctx, args| async move { Ok(file_edit::file_edit_tool_response(&args)) },
-    )
-    .with_parameters_schema::<FileEditArgs>();
-
-    let glob_tool = FunctionTool::new(
-        "glob",
-        "Finds files matching a glob pattern. Respects .gitignore. \
-         Args: pattern (required, e.g. '**/*.rs', 'src/**/*.{ts,tsx}'), path (optional search root, default cwd). \
-         Returns { numFiles, filenames, truncated, durationMs }. Max 100 results.",
-        |_ctx, args| async move { Ok(glob::glob_tool_response(&args)) },
-    )
-    .with_parameters_schema::<GlobArgs>()
-    .with_read_only(true)
-    .with_concurrency_safe(true);
-
-    let grep_tool = FunctionTool::new(
-        "grep",
-        "Searches file contents using regex patterns (ripgrep). \
-         Args: pattern (required regex), path (optional search root), glob (file filter e.g. '*.rs'), \
-         output_mode ('content'|'files_with_matches'|'count', default 'files_with_matches'), \
-         -i (case insensitive), -B/-A/-C (context lines, content mode), \
-         file_type (e.g. 'rust','py'), multiline (bool), head_limit (default 250), offset. \
-         Falls back to grep -rn if rg is not installed.",
-        |_ctx, args| async move { Ok(grep::grep_tool_response(&args)) },
-    )
-    .with_parameters_schema::<GrepArgs>()
-    .with_read_only(true)
-    .with_concurrency_safe(true);
-
     #[cfg(feature = "web-fetch")]
     let web_fetch_tool = FunctionTool::new(
         "web_fetch",
@@ -261,13 +120,6 @@ pub fn build_builtin_tools() -> Vec<Arc<dyn Tool>> {
     )
     .with_read_only(true)
     .with_concurrency_safe(true);
-
-    let execute_bash = FunctionTool::new(
-        "execute_bash",
-        "Executes shell commands with policy checks and approval gates. \
-         Args: command (required), approved, allow_dangerous, timeout_secs, retry_attempts, retry_delay_ms, max_output_chars.",
-        |_ctx, args| async move { Ok(execute_bash::execute_bash_tool_response(&args).await) },
-    );
 
     let github_ops = FunctionTool::new(
         "github_ops",
@@ -308,16 +160,10 @@ pub fn build_builtin_tools() -> Vec<Arc<dyn Tool>> {
     let mut tools: Vec<Arc<dyn Tool>> = vec![
         Arc::new(current_time),
         Arc::new(release_template),
-        Arc::new(fs_read),
-        Arc::new(fs_write),
-        Arc::new(file_edit),
-        Arc::new(glob_tool),
-        Arc::new(grep_tool),
         #[cfg(feature = "web-fetch")]
         Arc::new(web_fetch_tool),
         #[cfg(feature = "lsp")]
         Arc::new(lsp_tool),
-        Arc::new(execute_bash),
         Arc::new(github_ops),
         Arc::new(todo_list),
         Arc::new(time_agent),
@@ -420,40 +266,45 @@ mod schema_tests {
     use super::*;
 
     #[test]
-    fn file_tools_publish_the_arguments_models_need() {
+    fn built_in_tools_publish_the_arguments_models_need() {
         let tools = build_builtin_tools();
-
-        for (name, required_field) in [
-            ("fs_read", "path"),
-            ("fs_write", "path"),
-            ("file_edit", "file_path"),
-            ("glob", "pattern"),
-            ("grep", "pattern"),
-            ("todo_list", "action"),
+        // The file and shell tools are the harness's; Zavora's own file and
+        // shell tools are no longer offered.
+        for replaced in [
+            FS_READ_TOOL_NAME,
+            FS_WRITE_TOOL_NAME,
+            FILE_EDIT_TOOL_NAME,
+            EXECUTE_BASH_TOOL_NAME,
+            GLOB_TOOL_NAME,
+            GREP_TOOL_NAME,
         ] {
-            let tool = tools
-                .iter()
-                .find(|tool| tool.name() == name)
-                .unwrap_or_else(|| panic!("missing built-in tool {name}"));
-            let schema = tool
-                .parameters_schema()
-                .unwrap_or_else(|| panic!("{name} did not publish a parameter schema"));
-
             assert!(
-                schema
-                    .get("properties")
-                    .and_then(|properties| properties.get(required_field))
-                    .is_some(),
-                "{name} schema did not describe {required_field}: {schema}"
-            );
-            assert!(
-                schema
-                    .get("required")
-                    .and_then(Value::as_array)
-                    .is_some_and(|required| required.iter().any(|field| field == required_field)),
-                "{name} schema did not require {required_field}: {schema}"
+                tools.iter().all(|tool| tool.name() != replaced),
+                "{replaced} is still a built-in"
             );
         }
+
+        let tool = tools
+            .iter()
+            .find(|tool| tool.name() == "todo_list")
+            .expect("todo_list is a built-in");
+        let schema = tool
+            .parameters_schema()
+            .expect("todo_list publishes a parameter schema");
+        assert!(
+            schema
+                .get("properties")
+                .and_then(|properties| properties.get("action"))
+                .is_some(),
+            "todo_list schema did not describe action: {schema}"
+        );
+        assert!(
+            schema
+                .get("required")
+                .and_then(Value::as_array)
+                .is_some_and(|required| required.iter().any(|field| field == "action")),
+            "todo_list schema did not require action: {schema}"
+        );
     }
 
     #[test]

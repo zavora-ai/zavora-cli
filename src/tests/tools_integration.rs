@@ -131,7 +131,7 @@ fn test_grep_finds_content() {
 #[test]
 fn test_tool_search_finds_by_keyword() {
     let tools = crate::tools::build_builtin_tools();
-    let result = crate::tools::tool_search::tool_search_response("file read", &tools);
+    let result = crate::tools::tool_search::tool_search_response("github pull request", &tools);
     assert!(result["matches"].as_u64().unwrap() >= 1);
     let tool_names: Vec<&str> = result["tools"]
         .as_array()
@@ -139,7 +139,7 @@ fn test_tool_search_finds_by_keyword() {
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    assert!(tool_names.contains(&"fs_read"));
+    assert!(tool_names.contains(&"github_ops"));
 }
 
 #[test]

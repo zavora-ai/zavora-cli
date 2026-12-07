@@ -4,7 +4,6 @@ use std::time::Duration;
 
 use adk_rust::prelude::InMemoryArtifactService;
 use adk_rust::prelude::*;
-use adk_rust::{ToolConfirmationDecision, ToolConfirmationPolicy};
 use adk_session::SessionService;
 use anyhow::{Context, Result};
 use serde_json::json;
@@ -80,8 +79,8 @@ fn build_configured_subagents(
         };
         let scoped_tools = crate::tool_policy::filter_tools_by_policy(
             tools.to_vec(),
-            &resolved.config.allow_tools,
-            &resolved.config.deny_tools,
+            &crate::governed::with_harness_names(&resolved.config.allow_tools),
+            &crate::governed::with_harness_names(&resolved.config.deny_tools),
         );
         let mut instruction =
             resolved.config.instruction.clone().unwrap_or_else(|| {
@@ -216,7 +215,7 @@ You are the orchestrator. You coordinate specialist agents to accomplish complex
 
 RULES:
 - SIMPLE TASKS ARE YOURS. Creating or editing a file, answering a question, or running \
-one command is simple: do it yourself with your core tools (fs_write, fs_read, execute_bash) \
+one command is simple: do it yourself with your core tools (write_file, read_file, bash) \
 and never spawn an agent for it.
 - For news/web searches: delegate to search_agent
 - Delegate focused work to the matching specialist; do not send every task through a subagent
@@ -228,36 +227,23 @@ and never spawn an agent for it.
 #[cfg(test)]
 pub fn build_single_agent(model: Arc<dyn Llm>) -> Result<Arc<dyn Agent>> {
     let tools = crate::tools::build_builtin_tools();
-    build_single_agent_with_tools(
-        model,
-        &tools,
-        ToolConfirmationPolicy::Never,
-        Duration::from_secs(45),
-        None,
-    )
+    build_single_agent_with_tools(model, &tools, Duration::from_secs(45), None)
 }
 
+/// The worker: a harness agent for the root of a runner.
 pub fn build_single_agent_with_tools(
     model: Arc<dyn Llm>,
     tools: &[Arc<dyn Tool>],
-    tool_confirmation_policy: ToolConfirmationPolicy,
     tool_timeout: Duration,
     runtime_cfg: Option<&RuntimeConfig>,
 ) -> Result<Arc<dyn Agent>> {
-    build_single_agent_with_tools_and_telemetry(
-        model,
-        tools,
-        tool_confirmation_policy,
-        tool_timeout,
-        runtime_cfg,
-        None,
-    )
+    build_single_agent_with_tools_and_telemetry(model, tools, tool_timeout, runtime_cfg, None)
 }
 
+/// [`build_single_agent_with_tools`] reporting the planner route to `telemetry`.
 pub fn build_single_agent_with_tools_and_telemetry(
     model: Arc<dyn Llm>,
     tools: &[Arc<dyn Tool>],
-    tool_confirmation_policy: ToolConfirmationPolicy,
     tool_timeout: Duration,
     runtime_cfg: Option<&RuntimeConfig>,
     telemetry: Option<&TelemetrySink>,
@@ -265,7 +251,6 @@ pub fn build_single_agent_with_tools_and_telemetry(
     build_worker_agent(
         model,
         tools,
-        tool_confirmation_policy,
         tool_timeout,
         runtime_cfg,
         telemetry,
@@ -274,20 +259,20 @@ pub fn build_single_agent_with_tools_and_telemetry(
 }
 
 /// A team member: an agent that runs inside a team's root agent rather than as
-/// the root of its own runner. With the governed core the root is a harness
-/// agent, which runs only at the root of a runner, so members stay plain agents
-/// governed by the team runner's run config.
+/// the root of its own runner. A harness agent runs only at the root of a
+/// runner, so a member is a plain agent; `tools` are its share of the sealed
+/// surface with the delegate harness's file and shell tools
+/// ([`crate::governed::DelegateHarness`]), and the team's root applies the
+/// harness layer to every call it makes.
 pub fn build_team_member_agent(
     model: Arc<dyn Llm>,
     tools: &[Arc<dyn Tool>],
-    tool_confirmation_policy: ToolConfirmationPolicy,
     tool_timeout: Duration,
     runtime_cfg: Option<&RuntimeConfig>,
 ) -> Result<Arc<dyn Agent>> {
     build_worker_agent(
         model,
         tools,
-        tool_confirmation_policy,
         tool_timeout,
         runtime_cfg,
         None,
@@ -307,16 +292,36 @@ enum WorkerRole {
 fn build_worker_agent(
     model: Arc<dyn Llm>,
     tools: &[Arc<dyn Tool>],
-    tool_confirmation_policy: ToolConfirmationPolicy,
     tool_timeout: Duration,
     runtime_cfg: Option<&RuntimeConfig>,
     telemetry: Option<&TelemetrySink>,
     role: WorkerRole,
 ) -> Result<Arc<dyn Agent>> {
-    let governed = crate::governance::GOVERNED_CORE && role == WorkerRole::Root;
+    let governed = role == WorkerRole::Root;
     // Every agent that runs tools screens their results for secrets before its
     // model sees them; the governed worker gets the same guard from its builder.
     let secret_guard = Arc::new(SecretGuard::for_config(runtime_cfg, telemetry));
+    // Specialists and configured subagents run below the worker: they get the
+    // harness's file and shell tools from a delegate harness in place of
+    // Zavora's own, and their calls are decided by the worker's policy.
+    let delegate_tools = if governed && runtime_cfg.is_some_and(|cfg| cfg.agent_name == "default") {
+        let workspace =
+            std::env::current_dir().context("failed to resolve the workspace directory")?;
+        let harness = crate::governed::DelegateHarness::build(
+            runtime_cfg,
+            workspace,
+            tool_timeout,
+            Vec::new(),
+        )?;
+        tools
+            .iter()
+            .filter(|tool| !crate::governed::is_replaced_tool(tool.name()))
+            .cloned()
+            .chain(harness.tools())
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     let instruction = if let Some(cfg) = runtime_cfg {
         let os_name = std::env::consts::OS;
         let cwd = std::env::current_dir()
@@ -344,9 +349,10 @@ fn build_worker_agent(
              sentence must earn its place.\n\
              STAY FOCUSED. Answer what was asked. Don't wander into tangents or related topics \
              unless directly relevant.\n\
-             USE CORE TOOLS DIRECTLY. fs_read, fs_write, file_edit, execute_bash, glob and grep \
-             are already in your tool set — call them; never search for them with tool_search. \
-             Use tool_search at most twice, only for a capability no core tool covers.\n\
+             USE CORE TOOLS DIRECTLY. read_file, write_file, edit_file, apply_patch, bash, glob \
+             and grep are already in your tool set — call them; never search for them with \
+             tool_search. Use tool_search at most twice, only for a capability no core tool \
+             covers.\n\
              </operational_directives>\n\
              "
             ),
@@ -382,9 +388,9 @@ fn build_worker_agent(
              </coding_standards>\n\
              \n\
              <tool_guidelines>\n\
-             - Use fs_read to examine files before modifying them\n\
-             - Use file_edit for surgical text replacements in existing files (preferred over fs_write for edits)\n\
-             - Use fs_write only for creating new files or full rewrites\n\
+             - Use read_file to examine files before modifying them\n\
+             - Use edit_file for surgical text replacements in existing files (preferred over write_file for edits), and apply_patch for changes across several files\n\
+             - Use write_file only for creating new files or full rewrites\n\
              - Use glob to find files by name pattern (e.g. '**/*.rs') — faster and safer than shell find\n\
              - Use grep to search file contents by regex — faster and safer than shell grep\n\
              - Use web_fetch to read web pages or API docs (requires confirmation since it makes network requests)\n\
@@ -495,7 +501,11 @@ fn build_worker_agent(
     let mut capability_subagents = runtime_cfg
         .filter(|cfg| cfg.agent_name == "default")
         .map(|_| {
-            crate::agents::capability::build_specialist_agents(model.clone(), tools, &secret_guard)
+            crate::agents::capability::build_specialist_agents(
+                model.clone(),
+                &delegate_tools,
+                &secret_guard,
+            )
         })
         .transpose()?
         .unwrap_or_default();
@@ -509,7 +519,8 @@ fn build_worker_agent(
         capability_subagents.retain(|agent| !overridden.contains(agent.name()));
         capability_subagents.retain(|agent| crate::config::child_agent_allowed(cfg, agent.name()));
     }
-    let configured_subagents = build_configured_subagents(runtime_cfg, tools, &secret_guard);
+    let configured_subagents =
+        build_configured_subagents(runtime_cfg, &delegate_tools, &secret_guard);
 
     // Property 3: a name the prompt advertises must be a name the runtime can
     // serve. The v2 prompt advertised three workflow agents that were never
@@ -585,11 +596,9 @@ fn build_worker_agent(
         );
     }
 
-    // The governed worker has the harness's file and shell tools in place of
-    // Zavora's, so the prompt names those.
-    #[cfg(feature = "governed-core")]
+    // The worker's prompt says how modes and approvals work.
     let instruction = if governed {
-        governed_instruction(&instruction)
+        format!("{instruction}{GOVERNED_MODES_SECTION}")
     } else {
         instruction
     };
@@ -672,7 +681,6 @@ fn build_worker_agent(
         }
     }
 
-    #[cfg(feature = "governed-core")]
     if governed {
         // Agents on the sealed surface (`time_agent`, `memory_agent`) are
         // delegates too: the calls they make are governed under their own name.
@@ -708,45 +716,25 @@ fn build_worker_agent(
         );
     }
 
-    {
-        let mut builder = LlmAgentBuilder::new(runtime_agent_name)
-            .description("General purpose engineering assistant")
-            .instruction(instruction)
-            .model(model)
-            .tool_confirmation_policy(tool_confirmation_policy)
-            .tool_timeout(tool_timeout)
-            .tool_execution_strategy(adk_rust::ToolExecutionStrategy::Auto)
-            .tool_guardrails(guardrail_set(&secret_guard));
-        if let Some(max_turns) = runtime_cfg.and_then(|cfg| cfg.agent_max_turns) {
-            builder = builder.max_iterations(max_turns.max(1));
-        }
-
-        // Every sealed tool is declared on every turn. Choosing tools from words in
-        // the request removed the file and shell tools from ordinary coding requests
-        // ("fix the failing test" matched a category none of them described), so a
-        // large surface is navigated with `tool_search` instead of being trimmed.
-        for tool in tools.iter().cloned().chain(agent_tools) {
-            builder = builder.tool(tool);
-        }
-        Ok(Arc::new(builder.build()?))
+    // A team member: a plain agent under the team's governed root.
+    let mut builder = LlmAgentBuilder::new(runtime_agent_name)
+        .description("General purpose engineering assistant")
+        .instruction(instruction)
+        .model(model)
+        .tool_timeout(tool_timeout)
+        .tool_execution_strategy(adk_rust::ToolExecutionStrategy::Auto)
+        .tool_guardrails(guardrail_set(&secret_guard));
+    if let Some(max_turns) = runtime_cfg.and_then(|cfg| cfg.agent_max_turns) {
+        builder = builder.max_iterations(max_turns.max(1));
     }
+    // Every tool is declared on every turn; a large surface is navigated with
+    // `tool_search` instead of being trimmed by words in the request.
+    for tool in tools.iter().cloned().chain(agent_tools) {
+        builder = builder.tool(tool);
+    }
+    Ok(Arc::new(builder.build()?))
 }
 
-/// The worker's prompt with the governed core's tool names and its modes.
-#[cfg(feature = "governed-core")]
-fn governed_instruction(instruction: &str) -> String {
-    let mut text = instruction.to_string();
-    for (legacy, renamed) in crate::governance::rules::TOOL_RENAMES {
-        text = text.replace(legacy, renamed);
-    }
-    text.replace(
-        "read_file, write_file, edit_file, bash, glob and grep are already in your tool set",
-        "read_file, write_file, edit_file, apply_patch, bash, glob and grep are already in your \
-         tool set",
-    ) + GOVERNED_MODES_SECTION
-}
-
-#[cfg(feature = "governed-core")]
 const GOVERNED_MODES_SECTION: &str = "\n\n<modes_and_approvals>\n\
 - edit_file needs a prior read_file of the file, and refuses a file that changed since.\n\
 - The session runs in a mode: read-only, plan, ask (BUILD) or auto. A reminder at the end of \
@@ -789,60 +777,18 @@ pub(crate) fn build_search_subagent_for_provider(
 // Re-exported here so existing `crate::runner::` imports keep working.
 pub use crate::tool_surface::{ResolvedRuntimeTools, ToolSurface, resolve_runtime_tools};
 
-#[derive(Debug, Clone)]
-pub struct ToolConfirmationSettings {
-    pub policy: ToolConfirmationPolicy,
-    pub run_config: RunConfig,
-}
-
-impl Default for ToolConfirmationSettings {
-    fn default() -> Self {
-        Self {
-            policy: ToolConfirmationPolicy::Never,
-            run_config: RunConfig::default(),
-        }
-    }
-}
-
-pub fn resolve_tool_confirmation_settings(
-    cfg: &RuntimeConfig,
-    runtime_tools: &ResolvedRuntimeTools,
-) -> ToolConfirmationSettings {
-    // Agent-level confirmation stays `Never`. Profile deny and ask rules are a
-    // `ToolPolicy` on the run config, decided by the governed tool path before
-    // the ConfirmingTool wrappers applied in resolve_runtime_tools() run.
-    let available_tool_names = runtime_tools
-        .tools()
-        .iter()
-        .map(|tool| tool.name().to_string())
-        .collect::<BTreeSet<String>>();
-
-    let mut approved_tools = BTreeSet::<String>::new();
-    for tool_name in &cfg.approve_tool {
-        let trimmed = tool_name.trim();
-        if !trimmed.is_empty() && available_tool_names.contains(trimmed) {
-            approved_tools.insert(trimmed.to_string());
-        }
-    }
-
-    let mut run_config = RunConfig::default();
-    for tool_name in &approved_tools {
-        run_config
-            .tool_confirmation_decisions
-            .insert(tool_name.clone(), ToolConfirmationDecision::Approve);
-    }
-
-    let policy = runtime_tools.permission_policy();
-    let handler = Arc::new(
-        crate::governance::approvals::ApprovalHandler::new(policy.clone(), &cfg.approve_tool)
-            .with_always_allow(&cfg.permission_rules.always_allow),
-    );
-    let run_config = crate::governance::run_config_layer(run_config, policy, handler);
-
-    ToolConfirmationSettings {
-        policy: ToolConfirmationPolicy::Never,
-        run_config,
-    }
+/// The run config every run over `runtime_tools` starts from: the profile's
+/// permission rules (`always_deny`, `always_ask`) under the names the model
+/// calls, and the process kill switch.
+///
+/// The worker's harness composes its own layer with this one (mode table,
+/// standing rules, protected paths) and installs the surface's prompter, so a
+/// call that needs approval reaches a person, the approval reviewer, a flag,
+/// or the held-call store; a team's root does the same with the delegate
+/// harness.
+pub fn governed_run_config(cfg: &RuntimeConfig, runtime_tools: &ResolvedRuntimeTools) -> RunConfig {
+    let _ = cfg;
+    crate::governance::run_config(RunConfig::default(), runtime_tools.permission_policy())
 }
 
 pub async fn build_runner(agent: Arc<dyn Agent>, cfg: &RuntimeConfig) -> Result<Runner> {
@@ -913,7 +859,7 @@ pub async fn build_single_runner_for_chat(
     cfg: &RuntimeConfig,
     session_service: Arc<dyn SessionService>,
     runtime_tools: &ResolvedRuntimeTools,
-    tool_confirmation: &ToolConfirmationSettings,
+    run_config: &RunConfig,
     telemetry: &TelemetrySink,
 ) -> Result<(Runner, crate::cli::Provider, String)> {
     let (model, resolved_provider, model_name) = resolve_model(cfg)?;
@@ -928,17 +874,12 @@ pub async fn build_single_runner_for_chat(
     let agent = build_single_agent_with_tools_and_telemetry(
         model,
         runtime_tools.tools(),
-        tool_confirmation.policy.clone(),
         Duration::from_secs(cfg.tool_timeout_secs),
         Some(cfg),
         Some(telemetry),
     )?;
-    let runner = build_runner_with_session_service(
-        agent,
-        cfg,
-        session_service,
-        Some(tool_confirmation.run_config.clone()),
-    )
-    .await?;
+    let runner =
+        build_runner_with_session_service(agent, cfg, session_service, Some(run_config.clone()))
+            .await?;
     Ok((runner, resolved_provider, model_name))
 }

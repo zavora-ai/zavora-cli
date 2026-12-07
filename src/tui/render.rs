@@ -500,10 +500,11 @@ pub(super) fn visual_cursor(text: &str, width: u16) -> (u16, u16) {
 
 pub(super) fn friendly_tool_name(name: &str) -> String {
     match name {
-        "execute_bash" => "Run command".into(),
-        "fs_read" => "Read file".into(),
-        "fs_write" => "Write file".into(),
-        "fs_edit" => "Edit file".into(),
+        "bash" | "execute_bash" => "Run command".into(),
+        "read_file" | "fs_read" => "Read file".into(),
+        "write_file" | "fs_write" => "Write file".into(),
+        "edit_file" | "file_edit" | "fs_edit" => "Edit file".into(),
+        "apply_patch" => "Apply patch".into(),
         "search_files" | "grep" => "Search code".into(),
         "list_files" => "List files".into(),
         "plan_work" => "Build plan".into(),
@@ -1144,21 +1145,6 @@ pub(super) fn draw_approval(frame: &mut Frame<'_>, area: Rect, approval: &Pendin
     lines.push(Line::from(""));
     lines.push(if extended {
         answers
-    } else if approval.enables_agent_mode {
-        Line::from(vec![
-            Span::styled(
-                "Y",
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(" enable for session   "),
-            Span::styled(
-                "N",
-                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(" cancel"),
-        ])
     } else {
         Line::from(vec![
             Span::styled(

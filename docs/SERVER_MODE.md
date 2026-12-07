@@ -11,7 +11,7 @@ cargo run -- server serve --host 127.0.0.1 --port 8787
 - Default bind: `127.0.0.1:8787`. `--host` takes an IP address, not a hostname.
 - Active profile/runtime config still applies (provider, model, retrieval, guardrails, sessions, tool approvals). The server never asks about folder trust: in an untrusted folder it starts without the project's configuration and says so on stderr; start it with `--trust` or run `zavora-cli trust grant` first ([`FOLDER_TRUST.md`](FOLDER_TRUST.md)).
 - A non-loopback bind is refused unless `ZAVORA_SERVER_AUTH_TOKEN` is set. With a token, every endpoint except `/healthz` requires `Authorization: Bearer <token>`; `/healthz` stays open and adds the app name and profile only for an authenticated caller.
-- The server never waits for a tool approval. Without the governed core, a call that needs one is refused, and the refusal reaches the caller in the answer. With the governed core the call is held, and the request answers `409 Conflict` with the held calls ([Held calls](#held-calls-governed-core)). Either way, tools approved when the server starts run without a decision, for example `zavora-cli --approve-tool fs_write server serve` (`write_file` with the governed core, which accepts both names). See [`PERMISSIONS.md`](PERMISSIONS.md).
+- The server never waits for a tool approval: a call that needs one is held, and the request answers `409 Conflict` with the held calls ([Held calls](#held-calls)). Tools approved when the server starts run without a decision, for example `zavora-cli --approve-tool write_file server serve`. See [`PERMISSIONS.md`](PERMISSIONS.md).
 
 ## Endpoints
 
@@ -43,8 +43,8 @@ Response:
 }
 ```
 
-With the governed core, a run that held calls answers `409 Conflict` instead;
-see [Held calls](#held-calls-governed-core).
+A run that held calls answers `409 Conflict` instead; see
+[Held calls](#held-calls).
 
 ### `POST /v1/interrupt`
 
@@ -60,8 +60,8 @@ of that session.
 ### `POST /v1/admin/freeze`
 
 The kill switch: stops every run of this server before its next tool call or
-model call, and refuses new `/v1/ask` requests (with the governed core, resumes
-and approvals too) with `503 Service Unavailable`
+model call, and refuses new `/v1/ask` requests, resumes and approvals with
+`503 Service Unavailable`
 and the reason until it is lifted. The body is optional:
 
 ```json
@@ -75,11 +75,10 @@ See [`KILL_SWITCH.md`](KILL_SWITCH.md).
 
 Lifts the kill switch. Response: `{ "frozen": false }`.
 
-## Held calls (governed core)
+## Held calls
 
-A build with the governed core ([`GOVERNED_CORE.md`](GOVERNED_CORE.md)) holds a
-call the session's mode or an `always_ask` rule needs an approval for, instead
-of refusing it. The run stops after the model's turn, and nothing waits:
+The server holds a call the session's mode or an `always_ask` rule needs an
+approval for ([`GOVERNED_CORE.md`](GOVERNED_CORE.md)), instead of refusing it. The run stops after the model's turn, and nothing waits:
 
 1. `POST /v1/ask` answers `409 Conflict` with the held calls.
 2. An operator lists them (`GET /v1/approvals`) and decides each one

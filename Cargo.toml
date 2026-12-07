@@ -3,7 +3,7 @@ name = "zavora-cli"
 version = "2.1.1"
 edition = "2024"
 rust-version = "1.95"
-description = "Rust CLI AI agent built on ADK-Rust with provider-aware runtime, workflow orchestration, and tool safety controls"
+description = "Rust CLI AI agent built on ADK-Rust with provider-aware runtime, workflow orchestration, governed tool calls and an OS-sandboxed shell"
 license = "MIT"
 repository = "https://github.com/zavora-ai/zavora-cli"
 authors = ["Zavora AI <info@zavora.ai>"]
@@ -34,16 +34,13 @@ checkpoints = []
 web-fetch = ["dep:reqwest", "dep:htmd"]
 oauth = ["dep:reqwest", "dep:rand", "dep:base64", "dep:open", "dep:url"]
 browser = ["dep:adk-browser"]
-sandbox = ["dep:adk-sandbox"]
+# The process sandbox for code execution (`SandboxTool`); the OS sandbox for
+# shell commands is always built.
+sandbox = []
 rag = ["dep:adk-rag", "adk-rag/openai", "adk-rag/gemini"]
 rag-local = ["rag", "adk-rag/onnx"]
 
 lsp = ["dep:lsp-types"]
-# Stage 2 governed core: the worker is ADK-Rust's harness agent (modes, the
-# harness file and shell tools, the mode table) inside Zavora's runner. Off by
-# default while it is reviewed; see docs/GOVERNED_CORE.md. `mcp serve` asks the
-# client's user about held calls through rmcp's elicitation.
-governed-core = ["dep:adk-harness", "dep:adk-devtools", "adk-harness/sandbox", "dep:adk-sandbox", "adk-sandbox/sandbox-native", "rmcp/elicitation"]
 
 [dependencies]
 # ADK-Rust 3.0 from crates.io. `make local-adk` patches every adk-* crate to a
@@ -57,17 +54,18 @@ sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite"] }
 adk-telemetry = { version = "3.0.0", features = ["otlp"] }
 adk-guardrail = { version = "3.0.0" }
 adk-browser = { version = "3.0.0", optional = true }
-adk-sandbox = { version = "3.0.0", optional = true }
+# The OS sandbox the harness shell runs commands in (Seatbelt, bubblewrap, the
+# Windows restricted token).
+adk-sandbox = { version = "3.0.0", features = ["sandbox-native"] }
 adk-rag = { version = "3.0.0", optional = true }
-# The governed core uses the harness agent, its runner glue, its hooks and (through
-# the feature) its OS-sandboxed shell; the packs, memory, team, graph and auth
-# layers stay off.
-adk-harness = { version = "3.0.0", optional = true, default-features = false, features = ["runner", "hooks"] }
-adk-devtools = { version = "3.0.0", optional = true }
+# The worker is ADK-Rust's harness agent: its runner glue, its hooks and its
+# OS-sandboxed shell; the packs, memory, team, graph and auth layers stay off.
+adk-harness = { version = "3.0.0", default-features = false, features = ["runner", "hooks", "sandbox"] }
+adk-devtools = { version = "3.0.0" }
 adk-tool = { version = "3.0.0", features = ["http-transport"] }
 # First-party office MCP servers are linked into the default binary. They run
 # behind Zavora's ordinary MCP client boundary, so every provider sees the same
-# tools and the existing confirmation/policy layer remains authoritative.
+# tools and the governed tool path decides their calls.
 docx-mcp-server = { version = "2.2.1", optional = true }
 slides-mcp-server = { version = "0.1.1", optional = true }
 excel-mcp-server = { version = "0.2.2", optional = true }
@@ -115,8 +113,8 @@ ignore = "0.4"
 # transport-io and compiled solely because adk-tool happened to enable rmcp's
 # client feature, which stopped applying when adk-tool moved to rmcp 3.
 # 3.12 is the first release with server-side elicitation (`elicitation/create`),
-# which `mcp serve` uses under the governed core to ask the client's user.
-rmcp = { version = "3.12", features = ["client", "server", "transport-io"] }
+# which `mcp serve` uses to ask the client's user about a held call.
+rmcp = { version = "3.12", features = ["client", "server", "transport-io", "elicitation"] }
 schemars = "1"
 tempfile = "3.25.0"
 # Secret redaction in tool results (src/guardrail/secrets.rs); already in the

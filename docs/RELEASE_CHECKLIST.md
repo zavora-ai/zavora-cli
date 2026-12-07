@@ -16,6 +16,9 @@ Run this checklist before creating a `vX.Y.Z` tag.
 - [ ] `cargo run -- eval run --dataset evals/datasets/retrieval-baseline.v1.json --output .zavora/evals/release-candidate.json --benchmark-iterations 200 --fail-under 0.90`
 - [ ] Eval report reviewed and baseline updated in `docs/EVAL_BASELINE.md` (when release baseline changes)
 - [ ] Guardrail regression tests reviewed (`cargo test guardrail_`)
+- [ ] Sandbox: `zavora-cli doctor` on macOS reports `enforcer: seatbelt`; the CI `sandbox-linux` job passed with `ZAVORA_REQUIRE_ENFORCER=1`; the `windows` job passed
+- [ ] Held calls: the process tests (`cargo test --test cli_contract`) pass, covering `ask` (exit 20), `server serve` (409), `mcp serve` and background agents
+- [ ] Folder trust: a first run in a fresh clone with a project `.zavora/config.toml` asks before loading it
 
 ## Release Notes
 

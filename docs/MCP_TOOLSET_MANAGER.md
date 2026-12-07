@@ -68,18 +68,19 @@ zavora-cli --profile default mcp discover --server ops-tools
 
 ## Runtime Registration Flow
 
-1. Build the built-in tools (file, search, shell, GitHub, todo, time, memory, capability, and durable-agent tools).
+1. Build the built-in tools (GitHub, todo, time, memory, capability, and durable-agent tools). The file, search and shell tools are the harness's ([`GOVERNED_CORE.md`](GOVERNED_CORE.md)).
 2. Discover tools from enabled MCP servers, applying `tool_allowlist` and then `tool_aliases`.
-3. Seal one tool surface: classify every tool, drop tools the agent's `deny_tools` or the profile's `always_deny` names, wrap each tool in the approval policy, and translate the profile's deny and ask rules into the policy ADK-Rust's governed tool path enforces on every call.
+3. Seal one tool surface: classify every tool, drop tools the agent's `deny_tools` or the profile's `always_deny` names, and translate the profile's deny and ask rules into the policy ADK-Rust's governed tool path enforces on every call, beside the harness's mode table.
 4. Declare the whole surface to the model on every turn, with `tool_search` when it holds more than 15 tools.
 
 Every model-running command (`ask`, `chat`, `workflow`, `release-plan`, agents, teams, Ralph, and `server serve`) uses this surface, and `chat` reconnects MCP servers between turns after a capability is enabled.
 
 Tool confirmation behavior:
-- MCP tools are treated as network egress and ask before running in every confirmation mode.
-- An approval naming the tool (`--approve-tool mcp:ops-tools:search`, profile `approve_tool`, or `permission_rules.always_allow`) lets it run without asking; `--always-approve` approves every tool, including MCP tools.
+- MCP tools are tools with effects to the harness: they ask in BUILD and AUTO and are refused in PLAN and READ-ONLY, unless the server marks a tool read-only.
+- An approval naming the tool (`--approve-tool mcp:ops-tools:search`, profile `approve_tool`, `permission_rules.always_allow`, `A` on the card or `/permissions allow mcp:ops-tools:*`) lets it run without asking; `--always-approve` approves every call that needs approval, MCP tools included.
 - Rules name MCP tools as `mcp:<server>:<tool>`, never by the provider alias (`mcp__ops-tools__search`) the model sees; the governed tool path maps the alias back before matching. A tool keeps its publisher (`mcp:<server>`), declared effect and MCP annotations through the alias, so an approval or audit record binds to the server that published it.
-- Headless commands, `server serve`, and `mcp serve` never wait for a person at a terminal. Without the governed core an unapproved MCP call is refused with an error naming the tool; with it, `ask`, `server serve` and `mcp serve` hold the call for a decision ([`HEADLESS.md`](HEADLESS.md#held-calls), [`SERVER_MODE.md`](SERVER_MODE.md#held-calls-governed-core), [Server mode](#server-mode-mcp-serve)).
+- Headless commands, `server serve`, and `mcp serve` never wait for a person at a terminal: `ask`, background agents, `server serve` and `mcp serve` hold the call for a decision, and the other automation commands refuse it with an error naming the tool ([`HEADLESS.md`](HEADLESS.md#held-calls), [`SERVER_MODE.md`](SERVER_MODE.md#held-calls), [Server mode](#server-mode-mcp-serve)).
+- A server Zavora connects to that asks a question back (MCP elicitation) gets an automatic decline: Zavora's MCP client has no prompt for it yet. `zavora-cli mcp protocol` reports this.
 - See [`PERMISSIONS.md`](PERMISSIONS.md) for the full order.
 
 Folder trust:
@@ -99,21 +100,9 @@ Arguments from the client never approve a call: `approved` and
 `allow_dangerous` are discarded before the call is decided, and the kill switch
 refuses every `tools/call` while it is on.
 
-### Without the governed core
-
-The server exposes the built-in tools. Approval comes only from how the server
-was started: a call that changes anything runs only with `--always-approve`,
-`--approve-tool NAME`, or a profile approval. Every call first passes ADK-Rust's
-governed tool path, where the kill switch and `always_deny` refuse it whatever
-else applies and an `always_ask` rule refuses it unless `--approve-tool` or
-`--always-approve` answers it. Shell commands that need no approval and
-read-only tools then run.
-
 ```bash
-zavora-cli --approve-tool fs_write --approve-tool file_edit mcp serve
+zavora-cli --approve-tool write_file --approve-tool edit_file mcp serve
 ```
-
-### With the governed core
 
 Each `mcp serve` process is one MCP session with its own harness worker
 ([`GOVERNED_CORE.md`](GOVERNED_CORE.md)): the harness's file tools, `bash` in
@@ -126,7 +115,7 @@ tools, and each call passes the same governed path a model's call does.
 | | |
 |---|---|
 | Tools | `read_file`, `write_file`, `edit_file`, `apply_patch`, `glob`, `grep`, `bash`, `shell_output`, `shell_kill`, and Zavora's built-in tools other than its old file and shell tools |
-| Not offered | `exit_plan_mode` (a client never changes the mode), `harness_help`, `fs_read`, `fs_write`, `file_edit`, `execute_bash` |
+| Not offered | `exit_plan_mode` (a client never changes the mode), `harness_help` |
 | Session | `--session-id`, else a new `mcp-<time>-<pid>` session per process |
 | Mode | `--mode`, else the profile's (BUILD); a client cannot change it |
 
@@ -183,7 +172,7 @@ ends with it, and the tool error says so; start `mcp serve` with `--session-id`
 to keep held calls across restarts.
 
 Results reach the client screened for secrets by `guardrail_tool_result_mode`,
-as a model's results are (with or without the governed core), and a write that
+as a model's results are, and a write that
 would store a `[REDACTED:<kind>]` placeholder is refused. The elicitation
 message shows the call's arguments with secrets redacted and says so. See
 [`GUARDRAIL_POLICY.md`](GUARDRAIL_POLICY.md#secrets-in-tool-results).

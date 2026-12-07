@@ -1,113 +1,21 @@
 # Tool permissions and approvals
 
-Every tool call the model makes is decided in two places, in this order:
-
-1. **The governed tool path.** ADK-Rust runs every call through
-   `adk_core::authorize_tool_call` before the tool starts. Zavora gives it the
-   kill switch and the profile's `always_deny` and `always_ask` rules. A call
-   refused here never reaches the tool, whatever approval exists.
-2. **The approval wrapper** on the sealed tool surface, which decides whether a
-   call that may run needs a person's yes.
-
-The same rules apply to the worker, the built-in specialists, configured
-subagents, teams, Ralph and `mcp serve`, because they all run on the same
-sealed surface and the same run configuration.
+Every tool call, by the worker, a specialist, a configured subagent, a team
+member, a background agent or an `mcp serve` client, is decided on one path:
+ADK-Rust's `adk_core::authorize_tool_call`, before the tool starts. Zavora gives
+it the kill switch and your permission rules; the harness agent
+([`GOVERNED_CORE.md`](GOVERNED_CORE.md)) adds the session's
+[mode](MODES.md), standing rules, protected paths and the prompter that asks
+you. A call refused on this path never reaches the tool, whatever approval
+exists.
 
 Which rules exist depends on [folder trust](FOLDER_TRUST.md): a project's
 `.zavora/config.toml` contributes only in a trusted folder, and there it can add
-`always_deny`, `always_ask` and `require_confirm_tool` entries but not
-`always_allow` or `approve_tool`, and it cannot loosen `tool_confirmation_mode`.
-Approvals come from your own configuration and the command line.
+`always_deny`, `always_ask` and `require_confirm_tool` entries and a stricter
+`mode`, but not `always_allow` or `approve_tool`. Approvals come from your own
+configuration and the command line.
 
 ## Evaluation order
-
-| Step | Where | Check | Result |
-|---:|---|---|---|
-| 1 | Governed path | [Kill switch](KILL_SWITCH.md) | While frozen, no tool call or model call starts; the run ends with the freeze reason. |
-| 2 | Governed path | Profile `permission_rules.always_deny` | A pattern naming the tool removes it from the surface. A `tool:content` pattern refuses matching calls. Deny wins over every approval below, including `--always-approve`. |
-| 3 | Governed path | Profile `permission_rules.always_ask` and `require_confirm_tool` | The call waits for an approval — see [Ask rules](#ask-rules). |
-| 4 | Wrapper | `approved` and `allow_dangerous` arguments supplied by the model | Removed. Only the wrapper sets them, after an approval. |
-| 5 | Wrapper | PLAN mode (Workspace only) | Calls that could change anything are refused until you switch back to BUILD. |
-| 6 | Wrapper | Session `/deny` patterns | Refused. |
-| 7 | Wrapper | Approval that already exists | Runs without asking — see [Approvals that already exist](#approvals-that-already-exist). |
-| 8 | Wrapper | Shell commands that need no approval | Run without asking — see [Shell commands that need no approval](#shell-commands-that-need-no-approval). |
-| 9 | Wrapper | Nobody to ask | Refused with an error naming `--approve-tool` and `--always-approve`. Applies to headless commands, `server serve`, and `mcp serve`. |
-| 10 | Wrapper | Somebody to ask | The Workspace shows an approval card (`Y` allow once, `T` trust for the session, `N` deny); classic chat asks `[y/n/t]`. |
-
-A call that runs then passes through `pre_tool` hooks (exit code `2` blocks it),
-executes, and passes through `post_tool` hooks.
-
-Two guardrails sit on the governed path as well
-([`GUARDRAIL_POLICY.md`](GUARDRAIL_POLICY.md#secrets-in-tool-results)):
-
-| When | Check | Result |
-|---|---|---|
-| After the policy, before any approval | A write (`write_file`, `edit_file`, `apply_patch`, `fs_write`, `file_edit`) whose new content holds a `[REDACTED:<kind>]` placeholder copied from a redacted result | Refused like a deny rule: no prompter, flag or standing rule sees it |
-| After the tool and its `post_tool` hooks | The result, by `guardrail_tool_result_mode` | Secrets redacted (default), the result withheld (`block`), or reported (`observe`) |
-
-A refusal from steps 1–3 reaches the model as the call's result, for example
-`Tool 'execute_bash' denied by policy: denied by permission rule 'execute_bash:rm *'`.
-
-## Ask rules
-
-`permission_rules.always_ask` patterns, and names given to
-`require_confirm_tool` or `--require-confirm-tool`, hold a matching call on the
-governed path until it is approved:
-
-- In the Workspace or classic chat, you are asked on every matching call. Session
-  trust (`T`, `/allow`, `/agent`) and `always_allow` do not answer an ask rule, and
-  answering `T` approves that one call only.
-- `--approve-tool PATTERN` (or profile `approve_tool`) naming the tool, or
-  `--always-approve`, approves it without asking.
-- With nobody to ask (headless commands, `server serve`, `mcp serve`) the call is
-  refused, and the refusal names `--approve-tool` and `--always-approve`.
-- A call nobody answers within five minutes is refused.
-
-Ask rules are matched per call, including their `tool:content` form, so
-`always_ask = ["execute_bash:git push*"]` asks before every push and nothing else.
-
-## Approvals that already exist
-
-A call runs without asking when any of these applies:
-
-- **Read-only tool:** the tool declares itself read-only (`fs_read`, `glob`,
-  `grep`, `current_unix_time`, `capability_status`, and similar built-ins).
-- **Named approval:** `--approve-tool PATTERN`, `ZAVORA_APPROVE_TOOL`, profile
-  `approve_tool`, or profile `permission_rules.always_allow` names the tool.
-- **`never` mode:** `tool_confirmation_mode = "never"` and the tool is a local
-  built-in that changes files or runs commands (`fs_write`, `file_edit`,
-  `execute_bash`, `todo_list`, ...).
-- **Session trust:** `T` on an approval card, `t` at the classic prompt,
-  `/allow PATTERN`, or `/agent` (trusts `fs_read`, `fs_write`, and
-  `execute_bash`).
-- **Process-wide approval:** `--always-approve` (alias `--yolo`) approves every
-  tool for the process, including MCP tools and tools connected later.
-
-Even an approved shell call keeps the shell's own denylist (`rm -rf`, `mkfs`,
-`dd if=`, `shutdown`, ...). No approval overrides it: the model cannot set
-`allow_dangerous`, and the approval layer never sets it.
-
-## Confirmation modes
-
-| Mode | Local built-ins that change state | Network egress, MCP, plugin, and feature-gated tools |
-|---|---|---|
-| `mcp-only` (default) | Ask | Ask |
-| `always` | Ask | Ask |
-| `never` | Run without asking | Ask |
-
-Read-only built-ins never ask in any mode. `always` currently behaves exactly as
-`mcp-only`.
-
-With the governed core ([`GOVERNED_CORE.md`](GOVERNED_CORE.md)) the session's
-mode decides instead ([`MODES.md`](MODES.md)): `never` starts sessions in AUTO,
-`mcp-only` and `always` in BUILD, and a profile's `mode` key or `--mode` chooses
-directly.
-
-## The governed core
-
-A build with the cargo feature `governed-core` decides every call on the
-governed path, with the harness's mode table between the rules and the
-approvals. The order becomes:
 
 | Step | Check | Result |
 |---:|---|---|
@@ -116,27 +24,92 @@ approvals. The order becomes:
 | 3 | The mode table | A call the mode refuses (an edit in PLAN) is refused; a call it holds (an edit in BUILD) needs an approval |
 | 4 | `pre_tool` hooks | A hook may refuse a call, never allow one |
 | 5 | `always_ask`, `require_confirm_tool`, edits of `.zavora/`, `.agents/`, `.mcp.json`, `.adk/` | Held for a person: no standing rule or reviewer answers it, only you or `--approve-tool`/`--always-approve` |
-| 6 | Standing rules: `always_allow` from your configuration, `A`, `T`, `/allow`, `/permissions allow`; the OS sandbox | Answer a call the mode holds; sandboxed commands run without one in BUILD and AUTO ([`SANDBOX.md`](SANDBOX.md)) |
+| 6 | Standing rules: `always_allow` from your configuration, `A`, `T`, `/permissions allow`; the OS sandbox | Answer a call the mode holds; sandboxed commands run without one in BUILD and AUTO ([`SANDBOX.md`](SANDBOX.md)) |
 | 7 | The write-back refusal | A write of a `[REDACTED:...]` placeholder is refused ([`GUARDRAIL_POLICY.md`](GUARDRAIL_POLICY.md#secrets-in-tool-results)) |
 | 8 | A decision already recorded (`zavora-cli approvals`, the server's endpoints) | Answers the held call once, in its session |
-| 9 | [The approval reviewer](APPROVAL_REVIEWER.md) (opt-in) | Approves, denies, or passes the call on; only the worker's calls the mode holds, never step 5's, a protected path, a retry on the host or `exit_plan_mode`, and never a call step 10's flags answer |
+| 9 | [The approval reviewer](APPROVAL_REVIEWER.md) (opt-in) | Approves, denies, or passes the call on; only the worker's own calls the mode holds, never step 5's, a protected path, a retry on the host or `exit_plan_mode`, and never a call step 10's flags answer |
 | 10 | `--always-approve`, `--approve-tool` | Answer the call (a retry on the host needs `--allow-unsandboxed` too) |
 | 11 | You | The approval card (`Y`, `T`, `A`, `E`, `N`), the classic prompt, or MCP elicitation |
-| 12 | Nobody to ask | Held: `ask` and `approvals resume` (exit code 20), `server serve` (HTTP `409`), `mcp serve` for a client without elicitation; refused by `workflow`, `agents run`, `ralph` |
+| 12 | Nobody to ask | Held: `ask` and `approvals resume` (exit code 20), `server serve` (HTTP `409`), background agents (`awaiting_approval`), `mcp serve` for a client without elicitation; refused by `workflow`, `release-plan`, `agents run`, `agents parallel`, `teams run`, `ralph` |
 
 None of steps 6–11 answers a call steps 1–4 or 7 refuse. A decision binds to the
-call's fingerprint: its agent, tool, publisher and exact arguments. Arguments
-from the model or an MCP client never approve a call. Listings and cards show
-the call's arguments with secrets redacted; the decision still binds to the real
-arguments. In a run that holds calls, `--approve-tool` patterns are standing
-rules for the run (step 6). See [`MODES.md`](MODES.md#standing-approvals) and
-[`APPROVAL_REVIEWER.md`](APPROVAL_REVIEWER.md#who-answers-what) for who answers
-each kind of call.
+call's fingerprint: its agent, tool, publisher and exact arguments, so an
+approval of `git push origin main` does not approve `git push --force origin
+main`. Arguments from the model or an MCP client never approve a call. Listings
+and cards show the call's arguments with secrets redacted; the decision still
+binds to the real arguments. In a run that holds calls, `--approve-tool`
+patterns are standing rules for the run (step 6).
 
-Rules, approvals, session rules and agent tool lists may name a tool by Zavora's
-name or the harness's (`execute_bash` or `bash`); each is enforced on both. A
-rule on `fs_write` or `file_edit` also covers `apply_patch`. See
-[`GOVERNED_CORE.md`](GOVERNED_CORE.md#tool-names).
+A call that runs then executes, passes through `post_tool` hooks (after the
+harness's file and shell tools), and its result is screened for secrets by
+`guardrail_tool_result_mode` before the model sees it
+([`GUARDRAIL_POLICY.md`](GUARDRAIL_POLICY.md#secrets-in-tool-results)).
+
+A refusal reaches the model as the call's result, for example
+`Tool 'bash' denied by policy: denied by permission rule 'bash:rm *'`.
+
+### Agents below the worker
+
+Specialists, configured subagents and team members are plain agents that run
+below a harness agent. They use the harness's own file and shell tools, under the
+same rules, mode, protected paths, kill switch and secret redaction, and the
+harness decides their calls under their own names:
+
+| Kind of call by a delegated agent | READ-ONLY | PLAN | BUILD | AUTO |
+|---|---|---|---|---|
+| Reads (`read_file`, `glob`, `grep`, read-only tools) | Run | Run | Run | Run |
+| Edits and commands (`write_file`, `edit_file`, `apply_patch`, `bash`) | Refused | Refused | Ask | Ask |
+| Other tools with effects (MCP, `github_ops`, ...) | Refused | Refused | Ask | Ask |
+
+Their `bash` runs in the OS sandbox and never retries on the host. Calls the
+worker makes to them (`developer_agent`, a team member) are delegations, allowed
+in every mode; a team relationship that requires confirmation still asks.
+
+## Ask rules
+
+`permission_rules.always_ask` patterns, and names given to
+`require_confirm_tool` or `--require-confirm-tool`, hold a matching call until
+it is approved:
+
+- In the Workspace or classic chat, you are asked on every matching call. No
+  standing rule, `always_allow` entry or reviewer answers an ask rule, and `T`
+  or `A` on its card approves that one call only.
+- `--approve-tool PATTERN` naming the tool, or `--always-approve`, approves it.
+- With nobody to ask, the call is held where the surface holds calls, and
+  refused elsewhere.
+
+Ask rules are matched per call, including their `tool:content` form, so
+`always_ask = ["bash:git push*"]` asks before every push and nothing else.
+
+## Approvals
+
+A call the mode holds runs without asking you when any of these answers it:
+
+| Approval | Answers |
+|---|---|
+| Profile `permission_rules.always_allow` | Matching calls, as read-only standing rules; never an ask rule, a protected path or a retry on the host |
+| `A` on the card, `/permissions allow PATTERN` | The offered rule, kept in `~/.zavora/rules/` for every session |
+| `T` on the card | The offered rule, for this session only |
+| The OS sandbox | Sandboxed commands in BUILD and AUTO, where the sandbox guards the protected paths |
+| `--approve-tool PATTERN`, `ZAVORA_APPROVE_TOOL`, profile `approve_tool` | Matching calls, ask rules included |
+| `--always-approve` (alias `--yolo`) | Every call that reaches the prompter, except `exit_plan_mode` and a retry on the host (which also needs `--allow-unsandboxed`) |
+| [The approval reviewer](APPROVAL_REVIEWER.md) (opt-in) | The worker's own calls it covers, before you are asked |
+
+Read-only tools (`read_file`, `glob`, `grep`, `current_unix_time`,
+`capability_status`, and similar) run in every mode without any approval.
+
+## Modes and `tool_confirmation_mode`
+
+The session's mode decides what needs approval ([`MODES.md`](MODES.md)).
+`--mode`, `ZAVORA_MODE` and the profile's `mode` choose the mode a session
+starts in. `tool_confirmation_mode` is deprecated and goes in 3.0; until then it
+chooses the starting mode when `mode` is not set, with one note per process:
+
+| `tool_confirmation_mode` | Sessions start in |
+|---|---|
+| `mcp-only` (default) | BUILD (`ask`) |
+| `always` | BUILD, and every call asks (`always_ask = ["*"]`), reads included |
+| `never` | AUTO |
 
 ## Patterns
 
@@ -144,152 +117,122 @@ A pattern is a tool name with optional `*` wildcards, or `tool:content`.
 
 | Pattern | Matches |
 |---|---|
-| `fs_write` | The `fs_write` tool |
+| `write_file` | The `write_file` tool (and `apply_patch`, which writes too) |
 | `mcp:docs:*` | Every tool of the MCP server named `docs` |
 | `mcp:docs:search` | One MCP tool. MCP tools are named `mcp:<server>:<tool>`; this is the name approval errors print. |
-| `execute_bash:git status*` | Shell commands starting with `git status` |
-| `fs_write:.github/*` | Writes to paths starting with `.github/` |
-| `file_edit:Cargo.lock` | Edits of exactly `Cargo.lock` |
+| `bash:git status*` | Shell commands starting with `git status` |
+| `write_file:.github/*` | Writes to paths starting with `.github/` |
+| `edit_file:Cargo.lock` | Edits of exactly `Cargo.lock` |
 
-The provider-facing name of an MCP tool (`mcp__docs__search`) is only a display
+The provider-facing name of an MCP tool (`mcp__docs__search`) is a display
 alias; patterns match the `mcp:<server>:<tool>` name. A pattern that starts with
 `mcp:` is always a tool name, never `tool:content`.
 
-The content after `tool:` is the command for `execute_bash`, the `path` for
-`fs_read` and `fs_write`, and the `file_path` for `file_edit`. No other tool has
-content to match: name the tool alone to cover all of its calls.
+The content after `tool:` is the `command` for `bash` and the `path` for
+`read_file`, `write_file` and `edit_file`. No other tool has content to match:
+name the tool alone to cover all of its calls. A patch names its files in its
+body, so a rule on writes or edits also covers `apply_patch`: a tool-level rule
+the same way, and a path rule for every patch.
+
+Zavora's tool names from 2.1 still work in every pattern, with one note per
+process, and stop working in 3.0:
+
+| 2.1 name | 2.2 name |
+|---|---|
+| `fs_read` | `read_file` |
+| `fs_write` | `write_file` (and `apply_patch`) |
+| `file_edit` | `edit_file` (and `apply_patch`) |
+| `execute_bash` | `bash` (and `shell_output`, `shell_kill`) |
 
 ### Patterns in `always_deny` and `always_ask`
 
-Deny and ask rules are enforced on the governed tool path, which matches content
-in two forms only:
+Deny and ask rules match content in two forms only:
 
 | Content | Meaning | Example |
 |---|---|---|
-| No `*` | Exactly this value | `fs_read:/etc/passwd` |
-| One `*` at the end | Starts with what comes before it | `execute_bash:git push*`, `fs_write:.github/*` |
+| No `*` | Exactly this value | `read_file:/etc/passwd` |
+| One `*` at the end | Starts with what comes before it | `bash:git push*`, `write_file:.github/*` |
 
-Content is compared with the argument as the call wrote it: `fs_write:docs/*`
+Content is compared with the argument as the call wrote it: `write_file:docs/*`
 does not match a path written `./docs/notes.md`. Prefer a directory prefix to an
 exact path, and pair a shell rule with the matching file-tool rule.
 
-A `*` anywhere else in the content (`fs_read:*.env`, `execute_bash:git * --force`)
-is refused when the configuration loads, with exit code `42` and an error naming
+A `*` anywhere else in the content (`read_file:*.env`, `bash:git * --force`) is
+refused when the configuration loads, with exit code `42` and an error naming
 the rule. Rewrite it as a prefix or as one rule per exact value; the
 [migration note](MIGRATION_GUIDE_v2.2.md#permission-rule-patterns) has before
 and after examples. Tool names keep `*` anywhere (`mcp:*:delete_*`).
 
 For the shell, content is matched against the whole command and against each
 command of a list or pipeline, with the program's directory removed, so
-`execute_bash:rm *` also refuses `cd build && /bin/rm -r out`. Shell rules remain
+`bash:rm *` also refuses `cd build && /bin/rm -r out`. Shell rules remain
 best-effort: a command can always be written in a form no pattern anticipates
-(`sh -c ...`, `find -delete`).
+(`sh -c ...`, `find -delete`). The OS sandbox, not a pattern, is what keeps a
+command inside the workspace.
 
-### Patterns in `always_allow`, `approve_tool` and session rules
+### Patterns in `always_allow` and `/permissions allow`
 
-`always_allow`, `approve_tool`, `/allow` and `/deny` are matched by the approval
-wrapper and accept `*` anywhere. Profile `always_allow` patterns match tool names
-only; their `tool:content` forms are not evaluated per call.
+These become standing rules: a tool name, or `tool:content` whose content may
+end in one `*`. `bash:cargo test*` allows one command starting with `cargo test`
+(not a chain of commands); `write_file:src/*` allows writes inside `src`;
+`mcp:docs:*` allows the `docs` server's tools. `--approve-tool` patterns accept
+`*` anywhere.
 
 ```toml
 [profiles.default]
-tool_confirmation_mode = "mcp-only"
+mode = "ask"
 approve_tool = ["mcp:docs:search"]
 
 [profiles.default.permission_rules]
-always_deny = ["github_ops", "execute_bash:git push*", "fs_write:.github/*"]
-always_ask = ["file_edit"]
+always_allow = ["bash:cargo test*"]
+always_deny = ["github_ops", "bash:git push*", "write_file:.github/*"]
+always_ask = ["edit_file"]
 ```
-
-## Shell commands that need no approval
-
-> **Note:** with the governed core this list does not apply: `bash` runs in the
-> OS sandbox, where commands run without asking in BUILD, and with the sandbox
-> turned off every command asks ([`SANDBOX.md`](SANDBOX.md)).
-
-`execute_bash` (with the governed core, `bash`) runs a command without asking
-only when every part of it is a plain read inside the workspace. Anything the check cannot read with certainty
-needs approval, in every mode, including headless runs.
-
-| Rule | Detail |
-|---|---|
-| Programs | `ls`, `cat`, `echo`, `pwd`, `which`, `head`, `tail`, `find`, `grep`, `rg`, `wc`, `stat`, `file`, `diff`, `sort`, `uniq`, `tr`, `cut`, `uname`, `whoami`, `id`, `date`, `basename`, `dirname`, `realpath`, `readlink`, `sha256sum`, `md5sum`, `du`, `df`, and `git` with a read-only subcommand |
-| Shell syntax | None: no quotes, `$`, backticks, redirection, `;`, `&`, `&&`, `\|\|`, subshells, braces, globs (`*`, `?`, `[`), `#`, `!`, backslashes, or a leading `~`. Plain pipelines (`a \| b`) are allowed and every command in them is checked. |
-| Paths | Every operand and `--option=value` must resolve inside the workspace, following symlinks, as `fs_read` resolves paths. `cat ../notes.txt` and `cat /etc/hosts` need approval. Files `fs_read` refuses, such as `.env`, are refused too. |
-| Options refused | `find -exec/-execdir/-ok/-okdir/-delete/-fprint*/-fls`; `sort -o`/`--output`/`--compress-program`; `rg --pre/--pre-glob/-z`; `grep -P`; `uniq` with an output file; `date` with anything but `+FORMAT` or `-u` |
-| Git | `status`, `diff`, `log`, `show`, `blame`, `shortlog`, `describe`, `rev-parse`, `rev-list`, `ls-files`, `ls-tree`, `cat-file`, `diff-tree`, `diff-files`, `diff-index`, `merge-base`, `grep`, `count-objects`, `name-rev`, `for-each-ref`, `whatchanged`, `cherry`; `branch` and `remote` only in listing forms; `stash list/show`; `reflog [show]`. No global options (`-c`, `-C`), and no `--output`, `--ext-diff`, `--no-index`, `-O`/`--open-files-in-pager`, `--exec`, `--upload-pack`, `--receive-pack`. |
-
-Programs such as `awk`, `xxd`, `jq`, `yq`, `less`, `strings`, and `ldd` always
-need approval, because some of their forms run programs, write files, or print
-the environment.
-
-## PLAN mode
-
-`Shift+Tab` or `/mode plan` switches the Workspace to PLAN. In PLAN, a call is
-refused with an explanation unless it cannot change anything: read-only tools,
-`todo_list`, and shell commands that need no approval. Writes, edits, mutating
-shell commands, MCP tools that do not declare themselves read-only, and
-background agents are refused even when they are approved. Switch back with `Shift+Tab` or `/mode build`.
-
-With the governed core, the harness enforces PLAN and the other modes for the
-worker, every specialist and every subagent; PLAN runs `bash` in the OS
-sandbox with the workspace read-only ([`MODES.md`](MODES.md), [`SANDBOX.md`](SANDBOX.md)).
 
 ## Runs with nobody to ask
 
-`ask`, `workflow`, `release-plan`, `agents run`, `agents parallel`, durable agent
-workers, `teams run`, `ralph`, `server serve`, and `mcp serve` never wait for an
-approval at a terminal. A call that would ask is refused, and the refusal is
-returned to the model (and, for the server, to the HTTP caller). With the
-governed core three surfaces hold it for a decision instead:
+`ask`, `workflow`, `release-plan`, `agents run`, `agents parallel`, background
+agents, `teams run`, `ralph`, `server serve` and `mcp serve` never wait for an
+approval at a terminal. Four surfaces hold a call for a decision; the others
+refuse it with a message naming `--approve-tool`, `--always-approve` and a mode
+that allows the call:
 
 | Surface | Held call | Decide and continue |
 |---|---|---|
 | `ask` | Exit code 20, `pending_approvals` in the output | `zavora-cli approvals approve N`, then `approvals resume` ([`HEADLESS.md`](HEADLESS.md#held-calls)) |
-| `server serve` | HTTP `409` with `pending_approvals` | `POST /v1/approvals/{id}/approve`, then `POST /v1/sessions/{id}/resume` ([`SERVER_MODE.md`](SERVER_MODE.md#held-calls-governed-core)) |
-| `mcp serve` | Asked through elicitation; otherwise a tool error naming the call | `zavora-cli --session-id S approvals approve N`, then the client calls again ([`MCP_TOOLSET_MANAGER.md`](MCP_TOOLSET_MANAGER.md#server-mode-mcp-serve)) |
+| `server serve` | HTTP `409` with `pending_approvals` | `POST /v1/approvals/{id}/approve`, then `POST /v1/sessions/{id}/resume` ([`SERVER_MODE.md`](SERVER_MODE.md)) |
+| `mcp serve` | Asked through elicitation; otherwise a tool error naming the call | `zavora-cli --session-id S approvals approve N`, then the client calls again ([`MCP_TOOLSET_MANAGER.md`](MCP_TOOLSET_MANAGER.md)) |
+| Background agents | The run waits as `awaiting_approval` | `zavora-cli approvals approve N --run RUN`, then `agents resume RUN` ([`SUBAGENTS.md`](SUBAGENTS.md#runs-waiting-for-approval)) |
 
 With the [approval reviewer](APPROVAL_REVIEWER.md) on, it answers such a call
 first: an approval runs it, a denial refuses it, and only a call it passes on
 (or one it never answers) is held.
 
-Approve narrowly before the command name:
+Approve narrowly, before the command name:
 
 ```bash
-zavora-cli --approve-tool fs_write ask "Create the requested file"
+zavora-cli --approve-tool write_file ask "Create the requested file"
 zavora-cli --approve-tool "mcp:docs:*" ask "Search the docs for the release date"
 ```
 
 ## `mcp serve`
 
-`zavora-cli mcp serve` exposes the built-in tools to an MCP client. Approval
-comes only from how the server was started; the client's arguments cannot grant
-it. This section describes the build without the governed core; with it, each
-MCP session gets a harness worker whose mode decides each call, and a call that
-needs approval is asked through MCP elicitation or held
-([`MCP_TOOLSET_MANAGER.md`](MCP_TOOLSET_MANAGER.md#with-the-governed-core)).
-
-- `approved` and `allow_dangerous` in a client's arguments are discarded.
-- Every call passes the governed tool path first: the kill switch and
-  `permission_rules.always_deny` refuse it whatever else applies, and an
-  `always_ask` rule refuses it unless the server was started with
-  `--always-approve` or `--approve-tool NAME`.
-- Read-only tools, and shell commands that need no approval, run.
-- Any other call is refused unless the server was started with
-  `--always-approve`, `--approve-tool NAME`, or a profile `approve_tool` or
-  `permission_rules.always_allow` entry naming it.
-- The shell denylist applies, as it does everywhere.
-- Failed calls are returned with `isError: true`.
+`zavora-cli mcp serve` gives an MCP client the harness's file and shell tools
+and Zavora's built-in tools. Each MCP session gets a harness worker, whose mode
+decides each call; the client's arguments never approve anything (`approved`
+and `allow_dangerous` are removed). A call that needs approval is asked through
+MCP elicitation when the client supports it, held for `zavora-cli approvals`
+otherwise, and approved by `--always-approve` or a matching `--approve-tool` the
+server was started with ([`MCP_TOOLSET_MANAGER.md`](MCP_TOOLSET_MANAGER.md)).
 
 ```bash
-zavora-cli --approve-tool fs_write --approve-tool file_edit mcp serve
+zavora-cli --approve-tool write_file --approve-tool edit_file mcp serve
 ```
 
 ## `server serve`
 
-`/v1/ask` runs with nobody to ask: an unapproved call is refused and the refusal
-reaches the HTTP caller in the answer. With the governed core the call is held
-instead: the request answers `409`, an operator decides it with
+`/v1/ask` runs with nobody to ask: a call that needs approval is held, the
+request answers `409`, an operator decides it with
 `POST /v1/approvals/{id}/approve` or `/deny` (which need
 `ZAVORA_SERVER_AUTH_TOKEN`), and `POST /v1/sessions/{id}/resume` continues the
 run. `POST /v1/admin/freeze` stops every run of the server

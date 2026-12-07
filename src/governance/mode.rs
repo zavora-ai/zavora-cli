@@ -6,9 +6,6 @@
 //! | `plan` | Run | Refused | Refused; `exit_plan_mode` asks to leave plan mode |
 //! | `ask` (BUILD) | Run | Ask | Ask |
 //! | `auto` | Run | Run | Ask |
-//!
-//! The type is available in every build so configuration and the interfaces
-//! can name a mode; only a build with the `governed-core` feature enforces it.
 
 use serde::{Deserialize, Serialize};
 

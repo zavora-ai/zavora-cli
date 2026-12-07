@@ -109,69 +109,13 @@ pub fn take_upstream_approval(function_call_id: &str) -> bool {
             .remove(function_call_id)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ApprovalDecision {
-    AllowOnce,
-    TrustSession,
-    Deny,
-    /// `a` with the governed core: approve and remember for every session.
-    RememberUser,
-    /// `e` with the governed core: approve with edited arguments.
-    EditArgs,
-}
-
-/// A person's answer: the decision, and the arguments they edited for
-/// [`ApprovalDecision::EditArgs`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ApprovalAnswer {
-    pub decision: ApprovalDecision,
-    pub edited_args: Option<String>,
-}
-
-impl From<ApprovalDecision> for ApprovalAnswer {
-    fn from(decision: ApprovalDecision) -> Self {
-        Self {
-            decision,
-            edited_args: None,
-        }
-    }
-}
-
-/// The answers an approval card offers beyond yes, no and trust.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct CardOptions {
-    /// `a`: remember for every session (the governed core's standing rules).
-    pub remember: bool,
-    /// `e`: the call's arguments as JSON, for the person to edit.
-    pub edit_args: Option<String>,
-    /// Show the whole detail, line by line (a plan), instead of a summary.
-    pub full_detail: bool,
-}
-
-pub struct ApprovalRequest {
-    pub agent: String,
-    pub tool: String,
-    pub detail: String,
-    pub options: CardOptions,
-    pub response: tokio::sync::oneshot::Sender<ApprovalAnswer>,
-}
-
-static APPROVAL_SENDER: std::sync::LazyLock<
-    Mutex<Option<tokio::sync::mpsc::UnboundedSender<ApprovalRequest>>>,
-> = std::sync::LazyLock::new(|| Mutex::new(None));
-
-pub fn install_approval_bridge() -> tokio::sync::mpsc::UnboundedReceiver<ApprovalRequest> {
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    *APPROVAL_SENDER.lock().unwrap() = Some(tx);
-    rx
-}
-
-pub fn clear_approval_bridge() {
-    *APPROVAL_SENDER.lock().unwrap() = None;
-}
+pub use crate::approval_card::{
+    ApprovalAnswer, ApprovalDecision, ApprovalRequest, CardOptions, clear_approval_bridge,
+    install_approval_bridge,
+};
 
 fn tui_active() -> bool {
-    APPROVAL_SENDER.lock().unwrap().is_some()
+    crate::approval_card::workspace_active()
 }
 
 /// Ask the active frontend to approve a named non-tool runtime action.
@@ -226,20 +170,13 @@ pub fn trust_tool_for(agent: &str, name: &str) {
 
 /// Ask a person about one call: the Workspace approval card, else the classic
 /// `[y/n/t]` prompt. Refuses without asking when nobody can answer.
-///
-/// No session trust answers it; callers that honour trust check it first. A
-/// `TrustSession` answer is returned as is for the caller to apply or not.
 pub async fn ask_person(agent: &str, action: &str, detail: &str) -> ApprovalDecision {
     ask_person_card(agent, action, detail, CardOptions::default())
         .await
         .decision
 }
 
-/// [`ask_person`] with the governed core's extra answers: `a` (remember for
-/// every session) and `e` (edit the arguments), and a full-detail view.
-///
-/// Every card passes here, so no card shows a secret: the detail is redacted,
-/// and `e` is offered only for arguments that hold none.
+/// [`crate::approval_card::ask_person_card`], refused in a headless process.
 pub async fn ask_person_card(
     agent: &str,
     action: &str,
@@ -249,92 +186,7 @@ pub async fn ask_person_card(
     if HEADLESS_MODE.load(Ordering::SeqCst) {
         return ApprovalDecision::Deny.into();
     }
-    let (mut detail, mut kinds) = crate::guardrail::secrets::redact(detail);
-    let mut options = options;
-    if let Some(args) = &options.edit_args {
-        let (_, found) = crate::guardrail::secrets::redact(args);
-        if !found.is_empty() {
-            options.edit_args = None;
-            kinds.extend(found);
-        }
-    }
-    if !kinds.is_empty() {
-        detail.push_str(&format!(
-            "\n{}",
-            crate::guardrail::secrets::card_note(&kinds)
-        ));
-    }
-    let detail = detail.as_str();
-    let approval_sender = { APPROVAL_SENDER.lock().unwrap().clone() };
-    if let Some(sender) = approval_sender {
-        let (response_tx, response_rx) = tokio::sync::oneshot::channel();
-        if sender
-            .send(ApprovalRequest {
-                agent: agent.to_string(),
-                tool: action.to_string(),
-                detail: detail.to_string(),
-                options,
-                response: response_tx,
-            })
-            .is_err()
-        {
-            return ApprovalDecision::Deny.into();
-        }
-        return response_rx
-            .await
-            .unwrap_or_else(|_| ApprovalDecision::Deny.into());
-    }
-
-    let mut keys = format!("{GREEN}y{DIM}/{GREEN}n{DIM}/{GREEN}t{DIM}");
-    if options.remember {
-        keys.push_str(&format!("/{GREEN}a{DIM}"));
-    }
-    if options.edit_args.is_some() {
-        keys.push_str(&format!("/{GREEN}e{DIM}"));
-    }
-    eprintln!("{DIM}Allow {action} for {agent}? [{keys}]:{RESET}");
-    eprintln!("{DIM}{detail}{RESET}");
-    if options.remember || options.edit_args.is_some() {
-        eprintln!(
-            "{DIM}y once · t this session · a every session · e edit the arguments · n deny{RESET}"
-        );
-    }
-    eprint!("{BOLD}> {RESET}");
-    let _ = io::stderr().flush();
-    let Some(answer) = read_stdin_line().await else {
-        return ApprovalDecision::Deny.into();
-    };
-    match answer.trim().to_ascii_lowercase().as_str() {
-        "y" | "yes" => ApprovalDecision::AllowOnce.into(),
-        "t" | "trust" => ApprovalDecision::TrustSession.into(),
-        "a" | "always" if options.remember => ApprovalDecision::RememberUser.into(),
-        "e" | "edit" => match &options.edit_args {
-            Some(args) => {
-                eprintln!("{DIM}Current arguments: {args}{RESET}");
-                eprint!("{BOLD}new arguments (JSON)> {RESET}");
-                let _ = io::stderr().flush();
-                match read_stdin_line().await {
-                    Some(edited) if !edited.trim().is_empty() => ApprovalAnswer {
-                        decision: ApprovalDecision::EditArgs,
-                        edited_args: Some(edited.trim().to_string()),
-                    },
-                    _ => ApprovalDecision::Deny.into(),
-                }
-            }
-            None => ApprovalDecision::Deny.into(),
-        },
-        _ => ApprovalDecision::Deny.into(),
-    }
-}
-
-async fn read_stdin_line() -> Option<String> {
-    tokio::task::spawn_blocking(|| {
-        let mut buf = String::new();
-        io::stdin().read_line(&mut buf).map(|_| buf)
-    })
-    .await
-    .ok()?
-    .ok()
+    crate::approval_card::ask_person_card(agent, action, detail, options).await
 }
 
 /// Approve every tool for the remainder of the process (`--always-approve`).
@@ -932,8 +784,7 @@ impl Tool for ConfirmingTool {
             }));
         }
 
-        let approval_sender = APPROVAL_SENDER.lock().unwrap().clone();
-        if let Some(sender) = approval_sender {
+        if tui_active() {
             let detail = if self.inner.name() == "execute_bash" {
                 args.get("command")
                     .and_then(Value::as_str)
@@ -950,23 +801,14 @@ impl Tool for ConfirmingTool {
                 let (shown, _) = crate::guardrail::secrets::redact_json(&args);
                 crate::text::truncate(&shown.to_string(), 300, "…")
             };
-            let (detail, _) = crate::guardrail::secrets::redact(&detail);
-            let (response_tx, response_rx) = tokio::sync::oneshot::channel();
-            if sender
-                .send(ApprovalRequest {
-                    agent: agent_name.clone(),
-                    tool: self.inner.name().to_string(),
-                    detail,
-                    options: CardOptions::default(),
-                    response: response_tx,
-                })
-                .is_err()
-            {
-                return Ok(serde_json::json!({"error": "approval interface unavailable"}));
-            }
-            match response_rx
-                .await
-                .map_or(ApprovalDecision::Deny, |answer| answer.decision)
+            match crate::approval_card::ask_person_card(
+                &agent_name,
+                self.inner.name(),
+                &detail,
+                CardOptions::default(),
+            )
+            .await
+            .decision
             {
                 ApprovalDecision::TrustSession | ApprovalDecision::RememberUser => {
                     trust_tool_for_agent(&agent_name, self.inner.name());

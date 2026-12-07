@@ -18,14 +18,12 @@ use std::sync::Arc;
 
 use adk_rust::prelude::*;
 
-use crate::cli::ToolConfirmationMode;
 use crate::config::RuntimeConfig;
 use crate::governance::rules::PermissionPolicy;
 use crate::tool_policy::{
-    PermissionDecision, PermissionRules, ToolClass, ToolPattern, ToolProvenance, classify,
-    filter_tools_by_policy, make_provider_safe_tool_names,
+    PermissionRules, ToolClass, ToolPattern, ToolProvenance, classify, filter_tools_by_policy,
+    make_provider_safe_tool_names,
 };
-use crate::tools::confirming::{ConfirmingTool, SurfaceGuard};
 
 /// A tool plus the provenance the builder recorded for it.
 struct Candidate {
@@ -146,7 +144,7 @@ impl ToolSurface {
         let search_tool = FunctionTool::new(
             "tool_search",
             "Search available tools by keyword. Use only when you need a tool that isn't in your current set: \
-             core tools (fs_read, fs_write, file_edit, execute_bash, glob, grep) are already available — call them \
+             core tools (read_file, write_file, edit_file, apply_patch, bash, glob, grep) are already available — call them \
              directly instead of searching for them. Search at most twice per task. \
              Args: query (required, space-separated keywords to match against tool names and descriptions). \
              Returns matching tool names, descriptions, and parameter schemas.",
@@ -179,24 +177,13 @@ impl ToolSurface {
         self
     }
 
-    /// The single enforcement point: classify, filter, decide, wrap, freeze.
+    /// The single assembly point: classify, filter, alias, freeze. Every call
+    /// to a tool of the sealed surface is decided by the governed tool path
+    /// (the run's policy, the harness's mode table, the surface's prompter);
+    /// no tool is wrapped.
     ///
     /// Nothing may be added after this returns.
     pub fn seal(mut self, cfg: &RuntimeConfig) -> ResolvedRuntimeTools {
-        // Bind hooks to this sealed surface. A process-global executor lets one
-        // parallel agent overwrite another agent's policy between sealing and
-        // execution, so wrappers retain their own immutable executor instead.
-        let hook_executor: Option<Arc<crate::hooks::HookExecutor>> = if cfg.hooks.is_empty() {
-            None
-        } else {
-            let configured = cfg.hooks.values().map(Vec::len).sum::<usize>();
-            tracing::info!(
-                hooks = configured,
-                "binding lifecycle hooks to tool surface"
-            );
-            Some(Arc::new(crate::hooks::HookExecutor::new(cfg.hooks.clone())))
-        };
-
         let mut classes = BTreeMap::<String, ToolClass>::new();
         let mut mcp_names = BTreeSet::<String>::new();
         let mut built_in_count = 0usize;
@@ -230,7 +217,7 @@ impl ToolSurface {
         // `always_deny` patterns that name a tool. Content-scoped denials
         // (`execute_bash:rm *`) and asks are decided call by call on the
         // governed tool path, through the policy built below.
-        let permitted =
+        let sealed =
             filter_tools_by_policy(assembled, &cfg.agent_allow_tools, &cfg.agent_deny_tools)
                 .into_iter()
                 .filter(|tool| !rules.denies_tool(tool.name()))
@@ -244,41 +231,21 @@ impl ToolSurface {
             PermissionPolicy::fail_closed(error.to_string())
         });
 
-        let guard = SurfaceGuard {
-            hook_executor,
-            plan_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        };
-        let plan_mode = guard.plan_mode.clone();
-
-        let wrapped = permitted
-            .into_iter()
-            .map(|tool| {
-                let name = tool.name().to_string();
-                let class = classes
-                    .get(&name)
-                    .copied()
-                    // A tool that appeared without being classified is a bug in
-                    // the builder. Fail closed.
-                    .unwrap_or(ToolClass::Mutating);
-                wrap_for_policy(tool, class, &rules, cfg, guard.clone())
-            })
-            .collect::<Vec<_>>();
-
         tracing::info!(
             built_in_tools = built_in_count,
             mcp_tools = mcp_names.len(),
             assembled_tools = assembled_count,
-            total_tools = wrapped.len(),
+            total_tools = sealed.len(),
             agent_allow_tools = cfg.agent_allow_tools.len(),
             agent_deny_tools = cfg.agent_deny_tools.len(),
             "Sealed runtime toolset"
         );
 
-        // Provider APIs impose a narrower function-name grammar than MCP does.
-        // Apply the portable alias outside the policy wrapper so policy, hooks,
-        // and execution retain the original name while the model sees a valid,
-        // collision-safe name. Re-key provenance metadata to those aliases.
-        let metadata = wrapped
+        // Provider APIs impose a narrower function-name grammar than MCP does:
+        // the model sees a valid, collision-safe alias, and the permission
+        // policy maps it back to the configured name. Re-key provenance
+        // metadata to those aliases.
+        let metadata = sealed
             .iter()
             .map(|tool| {
                 let name = tool.name();
@@ -288,14 +255,14 @@ impl ToolSurface {
                 )
             })
             .collect::<Vec<_>>();
-        let configured_names = wrapped
+        let configured_names = sealed
             .iter()
             .map(|tool| tool.name().to_string())
             .collect::<Vec<_>>();
-        let wrapped = make_provider_safe_tool_names(wrapped);
+        let sealed = make_provider_safe_tool_names(sealed);
         // Rules name tools as configured (`mcp:docs:search`); the governed path
         // sees the alias the model called (`mcp__docs__search`).
-        let aliases = wrapped
+        let aliases = sealed
             .iter()
             .zip(configured_names)
             .filter(|(tool, configured)| tool.name() != configured.as_str())
@@ -304,7 +271,7 @@ impl ToolSurface {
         let permission_policy = Arc::new(permission_policy.with_names(aliases));
         classes.clear();
         mcp_names.clear();
-        for (tool, (class, is_mcp)) in wrapped.iter().zip(metadata) {
+        for (tool, (class, is_mcp)) in sealed.iter().zip(metadata) {
             classes.insert(tool.name().to_string(), class);
             if is_mcp {
                 mcp_names.insert(tool.name().to_string());
@@ -312,11 +279,10 @@ impl ToolSurface {
         }
 
         ResolvedRuntimeTools {
-            tools: wrapped,
+            tools: sealed,
             classes,
             mcp_tool_names: mcp_names,
             connect_failures,
-            plan_mode,
             permission_policy,
         }
     }
@@ -350,10 +316,8 @@ pub(crate) fn effective_permission_rules(cfg: &RuntimeConfig) -> PermissionRules
         }
     }
 
-    // With the governed core, `always` asks before every call, reads included.
-    if crate::governance::GOVERNED_CORE
-        && cfg.tool_confirmation_mode == crate::cli::ToolConfirmationMode::Always
-    {
+    // `always` asks before every call, reads included.
+    if cfg.tool_confirmation_mode == crate::cli::ToolConfirmationMode::Always {
         always_ask.push(ToolPattern("*".to_string()));
     }
 
@@ -361,48 +325,6 @@ pub(crate) fn effective_permission_rules(cfg: &RuntimeConfig) -> PermissionRules
         always_allow,
         always_deny,
         always_ask,
-    }
-}
-
-/// Decide how a single tool is wrapped.
-///
-/// `ToolClass::NetworkEgress` is never returned unwrapped, in any confirmation
-/// mode. That is what closes the `web_fetch` gap without a name list, and it is
-/// why an explicit `always_allow` rule still yields a display wrap rather than
-/// a bare tool.
-fn wrap_for_policy(
-    tool: Arc<dyn Tool>,
-    class: ToolClass,
-    rules: &PermissionRules,
-    cfg: &RuntimeConfig,
-    guard: SurfaceGuard,
-) -> Arc<dyn Tool> {
-    let name = tool.name();
-
-    match rules.evaluate(name, None) {
-        // The developer allowed it explicitly, so do not prompt — but egress
-        // and mutation stay visible, and deny and PLAN rules still apply.
-        PermissionDecision::Allow => ConfirmingTool::wrap_display_only_guarded(tool, guard),
-        // Name-level denials are filtered out before wrapping. A surviving deny
-        // rule targets content patterns, so per-call denial happens at execute time.
-        PermissionDecision::Deny | PermissionDecision::Ask => {
-            ConfirmingTool::wrap_guarded(tool, guard)
-        }
-        PermissionDecision::NoMatch => {
-            if class.is_auto_approvable() {
-                return ConfirmingTool::wrap_display_only_guarded(tool, guard);
-            }
-            match cfg.tool_confirmation_mode {
-                // Local mutation of the developer's own workspace is what
-                // `never` skips. Egress is confirmed in every mode.
-                ToolConfirmationMode::Never if class == ToolClass::Mutating => {
-                    ConfirmingTool::wrap_display_only_guarded(tool, guard)
-                }
-                ToolConfirmationMode::Always
-                | ToolConfirmationMode::McpOnly
-                | ToolConfirmationMode::Never => ConfirmingTool::wrap_guarded(tool, guard),
-            }
-        }
     }
 }
 
@@ -419,23 +341,15 @@ pub struct ResolvedRuntimeTools {
     classes: BTreeMap<String, ToolClass>,
     mcp_tool_names: BTreeSet<String>,
     connect_failures: Vec<crate::mcp::McpConnectFailure>,
-    plan_mode: Arc<std::sync::atomic::AtomicBool>,
     /// Profile `always_deny`/`always_ask` rules for the governed tool path,
     /// keyed by the names on this surface.
     permission_policy: Arc<PermissionPolicy>,
 }
 
 impl ResolvedRuntimeTools {
-    /// Enforce PLAN mode on every tool of this surface: calls that could change
-    /// files or run mutating commands are refused until it is switched off.
     /// The permission-rule policy every run over this surface is governed by.
     pub fn permission_policy(&self) -> Arc<PermissionPolicy> {
         self.permission_policy.clone()
-    }
-
-    pub fn set_plan_mode(&self, enabled: bool) {
-        self.plan_mode
-            .store(enabled, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn tools(&self) -> &[Arc<dyn Tool>] {
@@ -482,8 +396,7 @@ impl ResolvedRuntimeTools {
 
     /// Create a strictly narrower surface for a delegated agent. This can only
     /// remove tools from an already sealed parent surface, so it cannot bypass
-    /// provenance classification, confirmation wrappers, hooks, or profile
-    /// policy.
+    /// provenance classification or profile policy.
     pub fn restricted(&self, allow_patterns: &[String], deny_patterns: &[String]) -> Self {
         let tools = filter_tools_by_policy(self.tools.clone(), allow_patterns, deny_patterns);
         let names = tools
@@ -499,7 +412,6 @@ impl ResolvedRuntimeTools {
             classes,
             mcp_tool_names,
             connect_failures: self.connect_failures.clone(),
-            plan_mode: self.plan_mode.clone(),
             permission_policy: self.permission_policy.clone(),
         }
     }
@@ -529,7 +441,6 @@ impl ResolvedRuntimeTools {
             classes,
             mcp_tool_names,
             connect_failures: Vec::new(),
-            plan_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             permission_policy: Arc::new(
                 PermissionPolicy::from_rules(&PermissionRules::default())
                     .expect("empty rules translate"),

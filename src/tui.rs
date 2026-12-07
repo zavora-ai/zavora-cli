@@ -20,6 +20,9 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::approval_card::{
+    ApprovalAnswer, ApprovalDecision, clear_approval_bridge, install_approval_bridge,
+};
 use crate::chat::{ChatCommand, ParsedChatCommand, parse_chat_command};
 use crate::checkpoint::{
     CheckpointStore, format_checkpoint_list, restore_session_events, snapshot_session_events,
@@ -28,13 +31,10 @@ use crate::config::RuntimeConfig;
 use crate::context::compute_context_usage;
 use crate::guardrail::{apply_guardrail, buffered_output_required, enforce_prompt_limit};
 use crate::retrieval::{RetrievalPolicy, RetrievalService, augment_prompt_with_retrieval};
-use crate::runner::{ResolvedRuntimeTools, ToolConfirmationSettings, build_single_runner_for_chat};
+use crate::runner::{ResolvedRuntimeTools, build_single_runner_for_chat};
 use crate::session::build_session_service;
 use crate::streaming::{UiEvent, run_prompt, run_prompt_to_ui};
 use crate::telemetry::TelemetrySink;
-use crate::tools::confirming::{
-    ApprovalAnswer, ApprovalDecision, clear_approval_bridge, install_approval_bridge,
-};
 
 const ORANGE: Color = Color::Rgb(255, 105, 70);
 const PANEL: Color = Color::Reset;
@@ -50,9 +50,8 @@ struct PaletteState {
     selected: usize,
 }
 
-/// The Workspace's mode. BUILD and PLAN exist in every build; the governed
-/// core (`governed-core`) adds AUTO and READ-ONLY and enforces all four through
-/// the harness's mode table.
+/// The Workspace's mode: BUILD, PLAN, AUTO or READ-ONLY, enforced by the
+/// harness's mode table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Build,
@@ -86,15 +85,9 @@ impl Mode {
         }
     }
 
-    /// Shift+Tab: BUILD and PLAN; with the governed core, BUILD, PLAN, AUTO.
+    /// Shift+Tab: BUILD, PLAN, AUTO.
     fn next(self) -> Self {
-        if crate::governance::GOVERNED_CORE {
-            Self::from_work(self.work().next())
-        } else if self == Self::Build {
-            Self::Plan
-        } else {
-            Self::Build
-        }
+        Self::from_work(self.work().next())
     }
 }
 
@@ -222,12 +215,11 @@ struct PendingApproval {
     agent: String,
     tool: String,
     detail: String,
-    /// The governed core's extra answers (`a`, `e`) and the plan view.
-    options: crate::tools::confirming::CardOptions,
+    /// The extra answers (`a`, `e`) and the plan view.
+    options: crate::approval_card::CardOptions,
     /// `e` was pressed: the composer holds the arguments being edited.
     editing: bool,
-    response: Option<tokio::sync::oneshot::Sender<crate::tools::confirming::ApprovalAnswer>>,
-    enables_agent_mode: bool,
+    response: Option<tokio::sync::oneshot::Sender<crate::approval_card::ApprovalAnswer>>,
 }
 
 struct App {
@@ -781,7 +773,7 @@ pub async fn run_tui_chat(
     mut cfg: RuntimeConfig,
     retrieval: Arc<dyn RetrievalService>,
     runtime_tools: ResolvedRuntimeTools,
-    confirmation: ToolConfirmationSettings,
+    confirmation: adk_rust::RunConfig,
     telemetry: &TelemetrySink,
 ) -> Result<()> {
     let mut runtime_tools = Arc::new(runtime_tools);
@@ -832,7 +824,6 @@ pub async fn run_tui_chat(
         }
     };
     let mut app = App::new();
-    #[cfg(feature = "governed-core")]
     {
         app.mode = Mode::from_work(crate::governed::session_mode(&cfg).await);
         cfg.mode = Some(app.mode.work());
@@ -868,7 +859,6 @@ pub async fn run_tui_chat(
                         options: request.options,
                         editing: false,
                         response: Some(request.response),
-                        enables_agent_mode: false,
                     });
                     dirty = true;
                 }

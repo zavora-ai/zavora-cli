@@ -55,7 +55,7 @@ guardrail_output_mode = "redact"
 guardrail_terms = ["password", "secret", "api key", "private key"]
 
 [profiles.default.permission_rules]
-always_deny = ["execute_bash:git push*"]
+always_deny = ["bash:git push*"]
 ```
 
 ## Start/Stop Procedures

@@ -19,8 +19,8 @@ use crate::guardrail::{apply_guardrail, enforce_prompt_limit};
 use crate::provider::resolve_model;
 use crate::retrieval::{RetrievalService, build_retrieval_service};
 use crate::runner::{
-    build_runner_with_session_service, build_single_agent_with_tools, resolve_runtime_tools,
-    resolve_tool_confirmation_settings,
+    build_runner_with_session_service, build_single_agent_with_tools, governed_run_config,
+    resolve_runtime_tools,
 };
 use crate::session::build_session_service;
 use crate::streaming::{run_prompt, run_prompt_with_retrieval};
@@ -254,7 +254,6 @@ async fn complete_run(
         .await
         .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
     // A session that held calls before a restart comes back from its kept copy.
-    #[cfg(feature = "governed-core")]
     crate::governed::held::restore_session(&cfg, &state.session_service)
         .await
         .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
@@ -284,7 +283,6 @@ async fn complete_run(
     )
     .map_err(|err| api_error(StatusCode::FORBIDDEN, err.to_string()))?;
 
-    #[cfg(feature = "governed-core")]
     held_calls::refuse_if_held(state, &cfg, &answer).await?;
 
     state.telemetry.emit(
@@ -519,7 +517,6 @@ pub fn build_server_router(state: Arc<ServerState>) -> AxumRouter {
         .route("/v1/admin/freeze", post(handle_admin_freeze))
         .route("/v1/admin/unfreeze", post(handle_admin_unfreeze))
         .route("/v1/a2a/ping", post(handle_a2a_ping));
-    #[cfg(feature = "governed-core")]
     let router = held_calls::routes(router);
     router.with_state(state)
 }
@@ -541,7 +538,6 @@ pub fn build_server_router(state: Arc<ServerState>) -> AxumRouter {
 /// configured: without one, any local process could approve a command to run
 /// outside the sandbox, so the decision endpoints answer `403` and held calls
 /// are decided with `zavora-cli approvals` as the server's user.
-#[cfg(feature = "governed-core")]
 mod held_calls {
     use super::*;
     use crate::governed::held;
@@ -851,7 +847,7 @@ pub async fn run_server(
         .with_context(|| format!("invalid server bind address '{}:{}'", host, port))?;
     let retrieval = build_retrieval_service(&cfg)?;
     let runtime_tools = resolve_runtime_tools(&cfg).await;
-    let tool_confirmation = resolve_tool_confirmation_settings(&cfg, &runtime_tools);
+    let run_config = governed_run_config(&cfg, &runtime_tools);
     let (model, resolved_provider, model_name) = resolve_model(&cfg)?;
     let provider_label = format!("{:?}", resolved_provider).to_ascii_lowercase();
     telemetry.emit(
@@ -865,17 +861,13 @@ pub async fn run_server(
     let server_agent = build_single_agent_with_tools(
         model,
         runtime_tools.tools(),
-        tool_confirmation.policy.clone(),
         Duration::from_secs(cfg.tool_timeout_secs),
         Some(&cfg),
     )?;
     let session_service = build_session_service(&cfg).await?;
-    // Nobody waits at a terminal for a server run: with the governed core a
-    // call that needs approval is held, and the request answers 409.
-    #[cfg(feature = "governed-core")]
-    let run_config = crate::governed::held::hold_calls(tool_confirmation.run_config.clone());
-    #[cfg(not(feature = "governed-core"))]
-    let run_config = tool_confirmation.run_config.clone();
+    // Nobody waits at a terminal for a server run: a call that needs approval
+    // is held, and the request answers 409.
+    let run_config = crate::governed::held::hold_calls(run_config);
     let warm_runner = Arc::new(
         build_runner_with_session_service(
             server_agent.clone(),
@@ -917,10 +909,7 @@ pub async fn run_server(
         }),
     );
 
-    #[cfg(feature = "governed-core")]
     let held_endpoints = ", approvals: /v1/approvals, resume: /v1/sessions/{id}/resume";
-    #[cfg(not(feature = "governed-core"))]
-    let held_endpoints = "";
     println!(
         "Server mode listening on http://{addr} (health: /healthz, ask: /v1/ask, interrupt: /v1/interrupt, a2a: /v1/a2a/ping{held_endpoints})"
     );

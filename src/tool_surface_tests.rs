@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 
 use crate::cli::ToolConfirmationMode;
 use crate::config::RuntimeConfig;
+use crate::governance::WorkMode;
 use crate::tool_policy::{ToolClass, ToolProvenance, classify};
 use crate::tool_surface::{ResolvedRuntimeTools, ToolSurface};
 use crate::tools::build_builtin_tools;
@@ -131,17 +132,15 @@ fn external_provenance_classifies_as_egress() {
 #[test]
 fn mutating_builtins_are_not_read_only() {
     let tools = build_builtin_tools();
-    for name in ["fs_write", "file_edit", "execute_bash"] {
-        let tool = tools
-            .iter()
-            .find(|tool| tool.name() == name)
-            .unwrap_or_else(|| panic!("built-in '{name}' not registered"));
-        assert_eq!(
-            classify(tool, ToolProvenance::BuiltIn),
-            ToolClass::Mutating,
-            "'{name}' must be classified as mutating"
-        );
-    }
+    let tool = tools
+        .iter()
+        .find(|tool| tool.name() == "capability_enable")
+        .expect("capability_enable is registered");
+    assert_eq!(
+        classify(tool, ToolProvenance::BuiltIn),
+        ToolClass::Mutating,
+        "capability_enable must be classified as mutating"
+    );
 }
 
 /// Property 5: `github_ops` leaves the machine, so it is egress rather than
@@ -220,17 +219,17 @@ fn scrubbing_tolerates_non_object_arguments() {
 #[test]
 fn deny_rules_apply_to_the_whole_surface() {
     let mut cfg = base_config();
-    cfg.agent_deny_tools = vec!["execute_bash".to_string()];
+    cfg.agent_deny_tools = vec!["github_ops".to_string()];
 
     let sealed = ToolSurface::new().add_builtins().seal(&cfg);
 
     assert!(
-        !sealed.names().contains("execute_bash"),
+        !sealed.names().contains("github_ops"),
         "a denied tool survived sealing: {:?}",
         sealed.names()
     );
     assert!(
-        sealed.class_of("execute_bash").is_none(),
+        sealed.class_of("github_ops").is_none(),
         "class map retained a tool that was filtered out"
     );
 }
@@ -289,54 +288,53 @@ fn the_removed_placeholder_agents_are_not_advertised() {
     }
 }
 
-/// Requirement 7.8: a configured `pre_tool` hook must actually run, and exit
-/// code 2 must stop the call.
-///
-/// `HookExecutor` existed, was unit-tested, and was never invoked by the
-/// runtime, so documented hook configuration silently did nothing.
-#[tokio::test]
-async fn a_pre_tool_hook_blocks_the_call() {
+/// Requirement 7.8: a configured `pre_tool` hook reaches the harness, which
+/// runs it inside its policy for every call its matcher names, whatever the
+/// tool. The process test `a_pre_tool_hook_blocks_a_call_through_the_hook_shim`
+/// runs one end to end.
+#[test]
+fn a_pre_tool_hook_reaches_the_harness_for_every_tool_it_names() {
     use crate::hooks::{HookConfig, HookPoint};
 
     let mut cfg = base_config();
     cfg.hooks.insert(
         HookPoint::PreTool,
-        vec![HookConfig {
-            // Exit 2 is the documented "block this tool call" contract.
-            command: "exit 2".to_string(),
-            timeout_ms: 5_000,
-            max_output: 4_096,
-            matcher: None,
-        }],
+        vec![
+            HookConfig {
+                command: "exit 2".to_string(),
+                timeout_ms: 5_000,
+                max_output: 4_096,
+                matcher: None,
+            },
+            HookConfig {
+                command: "exit 2".to_string(),
+                timeout_ms: 5_000,
+                max_output: 4_096,
+                matcher: Some("mcp:docs:*".to_string()),
+            },
+        ],
     );
-
-    // Sealing binds the executor to every wrapped tool in this surface.
-    let sealed = ToolSurface::new().add_builtins().seal(&cfg);
-    assert!(!sealed.is_empty());
-
-    let tool = sealed
-        .tools()
-        .iter()
-        .find(|tool| tool.name() == "current_unix_time")
-        .cloned()
-        .expect("current_unix_time is registered");
-
-    let ctx: std::sync::Arc<dyn adk_rust::ToolContext> =
-        std::sync::Arc::new(adk_tool::SimpleToolContext::new("hook-test"));
-    let result = tool
-        .execute(ctx, serde_json::json!({}))
-        .await
-        .expect("execute should return a payload");
-
-    let error = result.get("error").and_then(|v| v.as_str()).unwrap_or("");
-    assert!(
-        error.contains("blocked by pre_tool hook"),
-        "the pre_tool hook did not block the call: {result}"
+    let set = crate::governed::hook_set(&cfg, false).expect("the user's hooks reach the harness");
+    let pre = set
+        .for_event(adk_harness::hooks::HookEvent::PreTool)
+        .collect::<Vec<_>>();
+    // No matcher: every call. An MCP matcher: the configured name and the alias.
+    assert!(pre.iter().any(|spec| spec.matcher.is_none()), "{pre:?}");
+    for tool in ["mcp__docs__search", "github_ops", "write_file"] {
+        assert!(pre.iter().any(|spec| spec.matches(tool)), "{tool}");
+    }
+    assert_eq!(
+        pre.iter()
+            .filter(|spec| spec.matches("mcp__docs__search"))
+            .count(),
+        2
     );
 }
 
-#[tokio::test]
-async fn parallel_tool_surfaces_keep_hook_policy_isolated() {
+/// Hooks belong to the agent whose configuration names them: one agent's
+/// hooks never reach another's worker, even in the same process.
+#[test]
+fn hook_policy_stays_with_its_own_agent() {
     use crate::hooks::{HookConfig, HookPoint};
 
     let mut blocked_cfg = base_config();
@@ -350,36 +348,8 @@ async fn parallel_tool_surfaces_keep_hook_policy_isolated() {
         }],
     );
     let open_cfg = base_config();
-    let blocked = ToolSurface::new().add_builtins().seal(&blocked_cfg);
-    let open = ToolSurface::new().add_builtins().seal(&open_cfg);
-    let find_time = |surface: &ResolvedRuntimeTools| {
-        surface
-            .tools()
-            .iter()
-            .find(|tool| tool.name() == "current_unix_time")
-            .cloned()
-            .expect("current_unix_time is registered")
-    };
-    let blocked_tool = find_time(&blocked);
-    let open_tool = find_time(&open);
-    let blocked_ctx: std::sync::Arc<dyn adk_rust::ToolContext> =
-        std::sync::Arc::new(adk_tool::SimpleToolContext::new("blocked-agent"));
-    let open_ctx: std::sync::Arc<dyn adk_rust::ToolContext> =
-        std::sync::Arc::new(adk_tool::SimpleToolContext::new("open-agent"));
-
-    let (blocked_result, open_result) = tokio::join!(
-        blocked_tool.execute(blocked_ctx, serde_json::json!({})),
-        open_tool.execute(open_ctx, serde_json::json!({}))
-    );
-    let blocked_result = blocked_result.expect("blocked tool returns policy payload");
-    let open_result = open_result.expect("open tool runs");
-    assert!(
-        blocked_result
-            .get("error")
-            .and_then(|value| value.as_str())
-            .is_some_and(|error| error.contains("blocked by pre_tool hook"))
-    );
-    assert!(open_result.get("unix_utc_seconds").is_some());
+    assert!(crate::governed::hook_set(&blocked_cfg, false).is_some());
+    assert!(crate::governed::hook_set(&open_cfg, false).is_none());
 }
 
 /// Requirement 6.5: a conditionally attached agent must be absent from the
@@ -481,17 +451,6 @@ fn find_tool(surface: &ResolvedRuntimeTools, name: &str) -> std::sync::Arc<dyn a
         .unwrap_or_else(|| panic!("{name} is registered"))
 }
 
-async fn run(
-    tool: &std::sync::Arc<dyn adk_rust::Tool>,
-    args: serde_json::Value,
-) -> serde_json::Value {
-    let ctx: std::sync::Arc<dyn adk_rust::ToolContext> =
-        std::sync::Arc::new(adk_tool::SimpleToolContext::new("policy-test"));
-    tool.execute(ctx, args)
-        .await
-        .expect("execute returns a payload")
-}
-
 /// D-M3: a profile `always_deny` naming a tool removes it, and a content
 /// pattern refuses matching calls even when the tool is explicitly approved.
 /// The refusal is made on the governed tool path, with the run config every
@@ -507,13 +466,11 @@ async fn profile_deny_rules_win_over_approval() {
     ];
     cfg.approve_tool = vec!["execute_bash".into(), "fs_write".into()];
     let sealed = ToolSurface::new().add_builtins().seal(&cfg);
-    assert!(
-        !sealed.names().contains("fs_write"),
-        "a denied tool must not reach the surface"
-    );
 
-    let mut run_config =
-        crate::runner::resolve_tool_confirmation_settings(&cfg, &sealed).run_config;
+    let mut run_config = crate::runner::governed_run_config(&cfg, &sealed);
+    // Every approval source says yes, as `--always-approve` does.
+    run_config.tool_confirmation_handler =
+        Some(std::sync::Arc::new(crate::test_support::ApprovesEverything));
     // Keep the process kill switch out of a test that runs beside others.
     run_config.governance = vec![adk_rust::GovernanceControl::new()];
     let gate = adk_rust::ToolGate::new(
@@ -522,7 +479,28 @@ async fn profile_deny_rules_win_over_approval() {
         "inv-1",
         adk_rust::ApprovalScope::new("zavora", "u", "s"),
     );
-    let shell = find_tool(&sealed, "execute_bash");
+    let shell: std::sync::Arc<dyn adk_rust::Tool> = std::sync::Arc::new(
+        adk_rust::prelude::FunctionTool::new("bash", "a shell", |_ctx, _args| async move {
+            Ok(serde_json::json!({ "ran": true }))
+        }),
+    );
+    let write: std::sync::Arc<dyn adk_rust::Tool> = std::sync::Arc::new(
+        adk_rust::prelude::FunctionTool::new("write_file", "a write", |_ctx, _args| async move {
+            Ok(serde_json::json!({ "ran": true }))
+        }),
+    );
+    let call = adk_rust::GovernedCall::for_tool(
+        write.as_ref(),
+        "call-w",
+        serde_json::json!({ "path": "a.txt", "content": "x" }),
+    );
+    assert!(
+        matches!(
+            adk_rust::authorize_tool_call(&gate, call).await,
+            Ok(adk_rust::ToolAuthorization::Refuse { .. })
+        ),
+        "a tool-level deny on fs_write refuses write_file"
+    );
     for command in [
         "rm -r target/stage1-deny-probe",
         "cd target && rm -r stage1-deny-probe",
@@ -543,118 +521,41 @@ async fn profile_deny_rules_win_over_approval() {
     }
 }
 
-/// D-M4: PLAN mode refuses calls that could change anything, even for tools
-/// the developer approved, and still runs read-only ones.
-#[tokio::test]
-async fn plan_mode_refuses_changes_and_allows_reads() {
-    let mut cfg = base_config();
-    cfg.approve_tool = vec!["execute_bash".into(), "fs_write".into()];
-    let sealed = ToolSurface::new().add_builtins().seal(&cfg);
-    sealed.set_plan_mode(true);
-
-    let probe = "target/stage1-plan-probe.txt";
-    let write = run(
-        &find_tool(&sealed, "fs_write"),
-        serde_json::json!({ "path": probe, "mode": "create", "content": "x" }),
-    )
-    .await;
-    assert!(
-        write
-            .get("error")
-            .and_then(|v| v.as_str())
-            .is_some_and(|error| error.contains("not available in PLAN mode")),
-        "{write}"
-    );
-    assert!(!std::path::Path::new(probe).exists());
-
-    let shell = find_tool(&sealed, "execute_bash");
-    let touch = run(
-        &shell,
-        serde_json::json!({ "command": "touch target/stage1-plan-probe" }),
-    )
-    .await;
-    assert!(
-        touch
-            .get("error")
-            .and_then(|v| v.as_str())
-            .is_some_and(|error| error.contains("not available in PLAN mode")),
-        "{touch}"
-    );
-    let listing = run(&shell, serde_json::json!({ "command": "ls" })).await;
-    assert_eq!(
-        listing.get("status").and_then(|v| v.as_str()),
-        Some("ok"),
-        "{listing}"
-    );
-
-    sealed.set_plan_mode(false);
-    let time = run(
-        &find_tool(&sealed, "current_unix_time"),
-        serde_json::json!({}),
-    )
-    .await;
-    assert!(time.get("error").is_none(), "{time}");
-}
-
 /// D-M2: an approval naming an MCP tool by the name in the error message
 /// (`mcp:server:tool`) matches it; the `tool:content` form keeps working.
 #[test]
 fn approval_patterns_match_mcp_tool_names() {
-    use crate::tool_policy::{PermissionDecision, PermissionRules, ToolPattern};
+    use crate::tool_policy::ToolPattern;
 
-    let mut cfg = base_config();
-    cfg.approve_tool = vec!["mcp:tiny:echo".into()];
-    let rules = crate::tool_surface::effective_permission_rules(&cfg);
-    assert_eq!(
-        rules.evaluate("mcp:tiny:echo", None),
-        PermissionDecision::Allow
-    );
-    assert_eq!(
-        rules.evaluate("mcp:tiny:other", None),
-        PermissionDecision::NoMatch
-    );
+    // `--approve-tool` patterns, as the prompter matches them.
+    let named = ToolPattern("mcp:tiny:echo".into());
+    assert!(named.matches("mcp:tiny:echo", None));
+    assert!(!named.matches("mcp:tiny:other", None));
 
-    let content = PermissionRules {
-        always_allow: vec![ToolPattern("execute_bash:git status*".into())],
-        ..PermissionRules::default()
-    };
-    assert_eq!(
-        content.evaluate("execute_bash", None),
-        PermissionDecision::NoMatch
-    );
-    assert_eq!(
-        content.evaluate("execute_bash", Some("git status --short")),
-        PermissionDecision::Allow
-    );
+    let content = ToolPattern("execute_bash:git status*".into());
+    assert!(!content.matches("execute_bash", None));
+    assert!(content.matches("execute_bash", Some("git status --short")));
 
-    // `--always-approve` is the session rule `*`, which covers every name.
-    let all = PermissionRules {
-        always_allow: vec![ToolPattern("*".into())],
-        ..PermissionRules::default()
-    };
-    assert_eq!(
-        all.evaluate("mcp:tiny:echo", None),
-        PermissionDecision::Allow
-    );
+    assert!(ToolPattern("*".into()).matches("mcp:tiny:echo", None));
 }
 
-/// D-m13: `tool_confirmation_mode = never` skips confirmation for local
-/// mutation (the call runs without asking) but not for egress.
-#[tokio::test]
-async fn never_mode_skips_confirmation_for_local_mutation_only() {
+/// D-m13: `tool_confirmation_mode = never` starts sessions in AUTO, where
+/// local edits run without asking and tools that leave the machine still ask.
+#[test]
+fn never_mode_skips_confirmation_for_local_mutation_only() {
+    use adk_harness::{HarnessMode, ModeCell, TableRow, decision_cell};
     let mut cfg = base_config();
     cfg.tool_confirmation_mode = ToolConfirmationMode::Never;
+    assert_eq!(cfg.default_mode(), WorkMode::Auto);
+    assert_eq!(
+        decision_cell(HarnessMode::Auto, TableRow::Edit),
+        ModeCell::Allow
+    );
+    assert_eq!(
+        decision_cell(HarnessMode::Auto, TableRow::ExternalOther),
+        ModeCell::Ask
+    );
     let sealed = ToolSurface::new().add_builtins().seal(&cfg);
-    let probe = "target/stage1-never-probe.txt";
-    let _ = std::fs::remove_file(probe);
-    let write = run(
-        &find_tool(&sealed, "fs_write"),
-        serde_json::json!({ "path": probe, "mode": "create", "content": "x" }),
-    )
-    .await;
-    assert!(write.get("error").is_none(), "{write}");
-    assert!(std::path::Path::new(probe).exists());
-    let _ = std::fs::remove_file(probe);
     assert_eq!(
         sealed.class_of("github_ops"),
         Some(ToolClass::NetworkEgress)
@@ -710,8 +611,8 @@ impl adk_rust::Tool for PublishedTool {
     }
 }
 
-/// F7: the configured MCP name (`mcp:tiny:echo`), the confirmation wrapper and
-/// the provider-safe alias (`mcp__tiny__echo`) all keep what the tool declares,
+/// F7: the configured MCP name (`mcp:tiny:echo`) and the provider-safe alias
+/// (`mcp__tiny__echo`) both keep what the tool declares,
 /// so the governed path classifies and fingerprints the real publisher, and
 /// permission rules still match the configured name.
 #[test]

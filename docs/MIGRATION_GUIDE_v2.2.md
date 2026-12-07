@@ -2,8 +2,8 @@
 
 Zavora 2.2 moves tool safety onto ADK-Rust 3.0's governed tool path. This guide
 lists every configuration key, flag and behaviour that changes, with before and
-after examples. It grows with each part of the release; see
-[`PERMISSIONS.md`](PERMISSIONS.md) for the rules as they stand.
+after examples; [`SAFETY_CHANGES_2.2.md`](SAFETY_CHANGES_2.2.md) is the short
+version, and [`PERMISSIONS.md`](PERMISSIONS.md) has the rules as they stand.
 
 ## Permission rule patterns
 
@@ -160,18 +160,20 @@ folder it starts with `--trust` and reads the parent's project configuration;
 in an untrusted folder it receives no project configuration. In 2.1 the worker
 was always given the project file with `--config-path`.
 
-## Governed core (opt-in)
+## The governed core
 
-2.2 ships the governed core behind the cargo feature `governed-core`
-([`GOVERNED_CORE.md`](GOVERNED_CORE.md)). Without the feature nothing below
-applies. With it, the worker uses the harness's tool names and four modes
-([`MODES.md`](MODES.md)).
+In 2.2 the worker is ADK-Rust's harness agent and every tool call passes the
+governed tool path ([`GOVERNED_CORE.md`](GOVERNED_CORE.md)). There is one build:
+the cargo feature `governed-core` of the 2.2 previews is gone, and installing
+with `--features governed-core` fails with an unknown feature; install without
+it.
 
 ### Tool names
 
-Configuration written with Zavora's names keeps working: rules, approvals,
-session rules, agent tool lists and hook matchers are enforced on both names.
-New configuration should use the harness names:
+The model's file and shell tools are the harness's. Configuration written with
+Zavora's 2.1 names keeps working in 2.2: rules, approvals, `/permissions` rules,
+agent tool lists and hook matchers are enforced on both names, with one note per
+process. The old names stop working in 3.0.
 
 ```toml
 # 2.1
@@ -180,34 +182,71 @@ tool_confirmation_mode = "never"
 approve_tool = ["fs_write"]
 [profiles.default.permission_rules]
 always_deny = ["execute_bash:rm -rf*"]
+always_ask = ["file_edit:src/*"]
 ```
 
 ```toml
-# 2.2 with the governed core
+# 2.2
 [profiles.default]
 mode = "auto"
 approve_tool = ["write_file"]
 [profiles.default.permission_rules]
 always_deny = ["bash:rm -rf*"]
+always_ask = ["edit_file:src/*"]
 ```
+
+```bash
+# 2.1
+zavora-cli --approve-tool fs_write ask "Create the file"
+# 2.2 (the old name still works, with a note, until 3.0)
+zavora-cli --approve-tool write_file ask "Create the file"
+```
+
+### Deprecated, still accepted until 3.0
+
+Each prints one note naming its replacement.
+
+| 2.1 | 2.2 |
+|---|---|
+| `tool_confirmation_mode` (profile key), `--tool-confirmation-mode`, `ZAVORA_TOOL_CONFIRMATION_MODE` | `mode`, `--mode`, `ZAVORA_MODE`: `never` is `auto`, `mcp-only` is `ask`, `always` is `ask` with every call asking |
+| `tool_confirmation_mode` in an agent definition | The profile's `mode` |
+| `fs_read`, `fs_write`, `file_edit`, `execute_bash` in rules, flags, agent tool lists and hook matchers | `read_file`, `write_file`, `edit_file`, `bash` |
+| `/agent` | `/mode auto` |
+| `/allow PATTERN` | `T` on the card, or `/permissions allow PATTERN` (every session) |
+| `/deny PATTERN` | `/permissions deny PATTERN` |
+
+### Removed
+
+| 2.1 | 2.2 |
+|---|---|
+| `execute_bash` arguments `approved`, `allow_dangerous` | No tool takes an approval argument; `bash` takes the `command`, and `unsandboxed`, `retry_of` and `reason` for a retry on the host |
+| `capability_enable` argument `approved` | Gone: the approval on the governed path is the approval |
+| `fs_write` modes `append` and `patch` | `edit_file` or `apply_patch` |
+| The read-only shell command list (`ls`, `cat`, `git status`, ... ran unasked) | Commands run in the OS sandbox, unasked in BUILD and AUTO; with `--no-sandbox` every command asks |
+| `post_tool` hooks on Zavora's other tools and MCP tools | `post_tool` hooks run after the harness's file and shell tools; `pre_tool` hooks run for every tool |
+| A build without the governed core | None |
 
 ### Behaviour you will notice
 
-| 2.1 | 2.2 with the governed core |
+| 2.1 | 2.2 |
 |---|---|
-| `/agent` trusts `fs_read`, `fs_write` and `execute_bash` for the session | `/agent` is `/mode auto`: edits run, commands still ask |
+| `/agent` trusts `fs_read`, `fs_write` and `execute_bash` for the session | `/agent` is `/mode auto`: edits run, sandboxed commands run, tools with effects still ask |
 | `execute_bash` runs on the host; read-only commands skip approval | `bash` runs in the OS sandbox and runs unasked in BUILD; nothing outside the workspace is writable and there is no network unless you allow it (`--add-dir`, `--allow-host`, `[sandbox]`) |
 | PLAN runs read-only shell commands | PLAN runs any command in the sandbox with the workspace read-only |
-| Linux without bubblewrap runs commands | The worker has no `bash` until bubblewrap is installed, or with `--no-sandbox` |
+| Linux without bubblewrap runs commands | The worker has no `bash` until bubblewrap is installed, or with `--no-sandbox`; file tools still work. `zavora-cli doctor` says what to install |
+| Windows runs commands on the host after an approval | Commands run under a restricted token that confines writes to protected paths only partly; every command asks |
 | `execute_bash` inherits your environment | `bash` gets a minimal environment; your API keys are not visible to commands |
-| Hook scripts see `fs_write` arguments | They see `write_file` arguments; `tool_name` still says `fs_write`, `harness_tool_name` says `write_file` |
+| Specialists and configured subagents use `fs_read`, `fs_write`, `execute_bash`, and Stage 1's read-only commands run without asking | They use the harness's tools, under the session's mode: reads run, edits and commands ask in BUILD and AUTO, PLAN and READ-ONLY refuse them; their `bash` runs in the sandbox and never retries on the host |
+| Team members ask through their own approval handler, and `T` trusts a tool for the session | Team members run under a harness of the team's: the same tools, mode, rules and card (`Y`, `T`, `A`, `E`, `N`), standing rules included; `--approve-tool MEMBER` or `--always-approve` answers a relationship that requires confirmation |
+| `--always-approve` trusts every tool for the process | It answers every call that needs approval; deny rules, PLAN and READ-ONLY still refuse, the sandbox stays on, and a retry on the host also needs `--allow-unsandboxed` |
+| Hook scripts see `fs_write` arguments | They see `write_file` arguments; `tool_name` still says `fs_write`, `harness_tool_name` says `write_file`; an MCP tool's `tool_name` is its alias (`mcp__docs__search`) |
 | A rule on `fs_write:path*` | Also covers every `apply_patch`, which names its files in its body |
 | `web_fetch` (feature `web-fetch`) | `zavora_web_fetch`, because the harness reserves `web_fetch` |
 | `T` trusts a tool for the session | `T` remembers the call's rule (program and subcommand, folder, or tool) for the session; `A` remembers it in `~/.zavora/rules/` |
 | `/allow` and `/deny` keep session rules in memory | They write session-scoped standing rules; `/permissions` lists and revokes them |
 | `tool_confirmation_mode = "always"` behaves as `mcp-only` | It asks before every call, reads included |
 | A headless `ask` refuses a call that needs approval and carries on | It holds the call, exits with code 20 and lists it; `zavora-cli approvals approve N` and `approvals resume` continue the run. Scripts that treat any non-zero exit as failure should handle 20 |
-| A background agent (`agents spawn`, `/spawn`) refuses a call that needs approval | Its run waits as `awaiting_approval` with the calls listed; decide with `zavora-cli approvals approve N --run RUN` (or `/runs decide RUN`) and continue with `agents resume RUN`. Scripts polling for a terminal state should also stop on `awaiting_approval`, which `agents wait` now returns at once. `agents run`, `workflow` and `ralph` still refuse |
+| A background agent (`agents spawn`, `/spawn`) refuses a call that needs approval | Its run waits as `awaiting_approval` with the calls listed; decide with `zavora-cli approvals approve N --run RUN` (or `/runs decide RUN`) and continue with `agents resume RUN`. Scripts polling for a terminal state should also stop on `awaiting_approval`, which `agents wait` now returns at once. `agents run`, `workflow`, `teams run` and `ralph` still refuse |
 | With the `memory` session backend nothing outlives the process | A session that holds calls is copied to `~/.zavora/held-sessions/<project>.db` until its calls are resumed, so `approvals resume` and `server serve` after a restart continue it. `approvals resume` on a session with nothing to resume exits with `11` |
 | `server serve` refuses a call that needs approval; `/v1/ask` answers `200` with the refusal in `answer` | `/v1/ask` answers `409` with `pending_approvals`; decide with `POST /v1/approvals/{id}/approve` or `/deny` (needs `ZAVORA_SERVER_AUTH_TOKEN`) and continue with `POST /v1/sessions/{id}/resume`. Clients that read only `200` responses should handle `409` |
 | `mcp serve` exposes `fs_read`, `fs_write`, `file_edit`, `execute_bash`, `glob`, `grep` and the other built-ins, and refuses unapproved changes | It exposes `read_file`, `write_file`, `edit_file`, `apply_patch`, `glob`, `grep`, `bash` (sandboxed) and the other built-ins; the session's mode decides each call, a client with elicitation is asked, and any other client gets a held call to approve with `zavora-cli --session-id S approvals approve N` |
@@ -239,17 +278,17 @@ kind detected, what is left alone, and what is not detected.
 
 ## Approval reviewer (opt-in)
 
-With the governed core, a small model can answer the calls that would wait for
+A small model can answer the calls that would wait for
 you ([`APPROVAL_REVIEWER.md`](APPROVAL_REVIEWER.md)). It is off unless you turn
 it on; nothing changes for a 2.1 configuration.
 
-| 2.1 | 2.2 with the governed core |
+| 2.1 | 2.2 |
 |---|---|
 | No equivalent; `--always-approve` answered everything or you answered each call | `--reviewer` or `[reviewer] enabled = true`: the reviewer approves a call once, denies it with a reason, or passes it to you. Deny rules, ask rules, protected paths, retries on the host and `exit_plan_mode` stay yours |
 | — | A project's `.zavora/config.toml` may turn it off or narrow it, never turn it on or choose its model |
 
 ```toml
-# 2.2 with the governed core, in ~/.zavora/config.toml
+# 2.2, in ~/.zavora/config.toml
 [profiles.default.reviewer]
 enabled = true
 model = "claude-haiku-5-5"

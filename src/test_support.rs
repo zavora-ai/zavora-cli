@@ -50,6 +50,9 @@ pub(crate) fn base_cfg() -> RuntimeConfig {
         mode: None,
         sandbox: Default::default(),
         allow_unsandboxed: false,
+        always_approve: false,
+        unattended: false,
+        deprecated_settings: Vec::new(),
         reviewer: crate::governance::reviewer::ReviewerSettings::default(),
         require_confirm_tool: Vec::new(),
         approve_tool: Vec::new(),
@@ -72,5 +75,19 @@ pub(crate) fn base_cfg() -> RuntimeConfig {
         compact_overlap: 2,
         compaction_threshold: 0.75,
         compaction_target: 0.10,
+    }
+}
+
+/// Answers every held call the way `--always-approve` does: approve.
+#[derive(Debug)]
+pub(crate) struct ApprovesEverything;
+
+#[adk_rust::async_trait]
+impl adk_rust::ToolConfirmationHandler for ApprovesEverything {
+    async fn decide(
+        &self,
+        _request: &adk_rust::ToolConfirmationRequest,
+    ) -> adk_rust::Result<adk_rust::ToolConfirmationDecision> {
+        Ok(adk_rust::ToolConfirmationDecision::Approve)
     }
 }

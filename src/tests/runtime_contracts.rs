@@ -118,50 +118,11 @@ fn load_eval_dataset_reports_empty_case_set() {
     assert!(err.to_string().contains("has no cases"));
 }
 
+/// Every run starts from the profile's rules and the process kill switch; who
+/// answers a held call is the harness's prompter, so the run config names no
+/// handler and no per-tool decision.
 #[test]
-fn tool_confirmation_defaults_deny_unapproved_mcp_tools() {
-    let cfg = base_cfg();
-    let runtime_tools = make_runtime_tools(
-        &["current_unix_time", "search_incidents"],
-        &["search_incidents"],
-    );
-
-    // ADK policy is always Never — confirmation handled by ConfirmingTool wrappers
-    let settings = resolve_tool_confirmation_settings(&cfg, &runtime_tools);
-    assert!(!settings.policy.requires_confirmation("search_incidents"));
-    assert!(!settings.policy.requires_confirmation("current_unix_time"));
-}
-
-#[test]
-fn tool_confirmation_requires_fs_write_by_default() {
-    let cfg = base_cfg();
-    let runtime_tools = make_runtime_tools(&["current_unix_time", "fs_write"], &[]);
-
-    // ADK policy is Never — fs_write confirmation handled by ConfirmingTool wrapper
-    let settings = resolve_tool_confirmation_settings(&cfg, &runtime_tools);
-    assert!(!settings.policy.requires_confirmation("fs_write"));
-}
-
-#[test]
-fn tool_confirmation_requires_execute_bash_by_default() {
-    let cfg = base_cfg();
-    let runtime_tools = make_runtime_tools(&["current_unix_time", "execute_bash"], &[]);
-
-    let settings = resolve_tool_confirmation_settings(&cfg, &runtime_tools);
-    assert!(!settings.policy.requires_confirmation("execute_bash"));
-}
-
-#[test]
-fn tool_confirmation_requires_github_ops_by_default() {
-    let cfg = base_cfg();
-    let runtime_tools = make_runtime_tools(&["current_unix_time", "github_ops"], &[]);
-
-    let settings = resolve_tool_confirmation_settings(&cfg, &runtime_tools);
-    assert!(!settings.policy.requires_confirmation("github_ops"));
-}
-
-#[test]
-fn tool_confirmation_approve_list_overrides_default_deny() {
+fn the_governed_run_config_carries_the_rules_and_the_kill_switch() {
     let mut cfg = base_cfg();
     cfg.approve_tool = vec!["search_incidents".to_string()];
     let runtime_tools = make_runtime_tools(
@@ -169,37 +130,33 @@ fn tool_confirmation_approve_list_overrides_default_deny() {
         &["search_incidents"],
     );
 
-    let settings = resolve_tool_confirmation_settings(&cfg, &runtime_tools);
-    assert_eq!(
-        settings
-            .run_config
-            .tool_confirmation_decisions
-            .get("search_incidents"),
-        Some(&ToolConfirmationDecision::Approve)
-    );
+    let run_config = governed_run_config(&cfg, &runtime_tools);
+    assert!(run_config.tool_policy.is_some());
+    assert!(run_config.tool_confirmation_handler.is_none());
+    assert!(run_config.tool_confirmation_decisions.is_empty());
+    assert_eq!(run_config.governance.len(), 1);
+    assert!(run_config.governance[0].same_as(crate::governance::process_control()));
 }
 
+/// `require_confirm_tool` holds the named tool on the governed path, written
+/// with either tool vocabulary, whatever the confirmation mode.
 #[test]
-fn tool_confirmation_custom_required_tools_enforced() {
+fn required_confirmation_holds_the_named_tools_in_every_mode() {
+    use adk_rust::{PolicyDecision, ToolPolicyRequest};
     let mut cfg = base_cfg();
     cfg.tool_confirmation_mode = ToolConfirmationMode::Never;
-    cfg.require_confirm_tool = vec!["release_template".to_string()];
-    let runtime_tools = make_runtime_tools(&["release_template", "current_unix_time"], &[]);
+    cfg.require_confirm_tool = vec!["release_template".to_string(), "fs_read".to_string()];
 
-    // ADK policy is Never — custom required tools handled by ConfirmingTool wrapper
-    let settings = resolve_tool_confirmation_settings(&cfg, &runtime_tools);
-    assert!(!settings.policy.requires_confirmation("release_template"));
-}
-
-#[test]
-fn tool_confirmation_can_require_fs_read() {
-    let mut cfg = base_cfg();
-    cfg.tool_confirmation_mode = ToolConfirmationMode::Never;
-    cfg.require_confirm_tool = vec!["fs_read".to_string()];
-    let runtime_tools = make_runtime_tools(&["fs_read", "current_unix_time"], &[]);
-
-    let settings = resolve_tool_confirmation_settings(&cfg, &runtime_tools);
-    assert!(!settings.policy.requires_confirmation("fs_read"));
+    let rules = crate::tool_surface::effective_permission_rules(&cfg);
+    let policy = crate::governance::rules::PermissionPolicy::from_rules(&rules).unwrap();
+    let decide = |tool: &str| policy.decide(&ToolPolicyRequest::new(tool, json!({ "path": "a" })));
+    for tool in ["release_template", "read_file", "fs_read"] {
+        assert!(
+            matches!(decide(tool), PolicyDecision::RequireApproval { .. }),
+            "{tool} is not held"
+        );
+    }
+    assert!(matches!(decide("current_unix_time"), PolicyDecision::Allow));
 }
 
 #[test]
@@ -353,8 +310,7 @@ fn chat_command_parser_recognizes_built_in_commands() {
         parse_chat_command("/model"),
         ParsedChatCommand::Command(ChatCommand::Model(None))
     );
-    // Both chats parse `/mode` and `/permissions`; a build without the governed
-    // core answers them with what they need.
+    // Both chats parse `/mode` and `/permissions`.
     assert_eq!(
         parse_chat_command("/mode plan"),
         ParsedChatCommand::Command(ChatCommand::Mode("plan".to_string()))

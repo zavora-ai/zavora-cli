@@ -557,6 +557,8 @@ fn add_team_edges(spec: &TeamSpec, edges: &mut Vec<TopologyEdge>) {
 }
 
 pub struct BuiltTeam {
+    /// The compiled team under its delegate harness's layer; run it as the
+    /// root agent of a runner.
     pub root: Arc<dyn Agent>,
     pub name: String,
     pub architecture: String,
@@ -572,34 +574,6 @@ impl BuiltTeam {
             .as_ref()
             .map(|team| team.execution_snapshots())
             .unwrap_or_default()
-    }
-}
-
-/// Make sure a team run has someone to answer governed relationship calls.
-///
-/// Run configs from `resolve_tool_confirmation_settings` already carry the
-/// governance approval handler, which answers team relationships through the
-/// same Workspace card, classic prompt and headless refusal as before, and
-/// permission-rule asks besides; it is kept. A bare config gets one with no
-/// permission rules.
-pub fn with_team_confirmation_handler(mut run_config: RunConfig) -> RunConfig {
-    if run_config.tool_confirmation_handler.is_none() {
-        let policy = Arc::new(
-            crate::governance::rules::PermissionPolicy::from_rules(
-                &crate::tool_policy::PermissionRules::default(),
-            )
-            .expect("empty rules translate"),
-        );
-        run_config.tool_confirmation_handler = Some(Arc::new(
-            crate::governance::approvals::ApprovalHandler::new(policy, &[]),
-        ));
-    }
-    run_config
-}
-
-pub fn trust_team_relationships(team: &BuiltTeam) {
-    for member in &team.roster {
-        crate::tools::confirming::trust_tool(member);
     }
 }
 
@@ -626,6 +600,24 @@ pub async fn build_team(
         .filter(|agent| use_discovery || requested.contains(&agent.name))
         .collect::<Vec<_>>();
 
+    // Members are plain agents below the team's root. They get the harness's
+    // file and shell tools from a delegate harness built for this run, and the
+    // team's root applies that harness's layer to every call they make: the
+    // permission rules, protected paths, the session's mode, the kill switch,
+    // and its prompter for a call that needs approval.
+    let harness = crate::governed::DelegateHarness::build(
+        Some(cfg),
+        std::env::current_dir().context("failed to resolve the workspace directory")?,
+        Duration::from_secs(cfg.tool_timeout_secs),
+        candidates.iter().map(|agent| agent.name.clone()).collect(),
+    )?;
+    let member_tools = runtime_tools
+        .tools()
+        .iter()
+        .filter(|tool| !crate::governed::is_replaced_tool(tool.name()))
+        .cloned()
+        .chain(harness.tools())
+        .collect::<Vec<_>>();
     let mut bindings = Vec::new();
     let mut routes = Vec::new();
     for resolved in candidates {
@@ -636,16 +628,13 @@ pub async fn build_team(
                 format!("failed to resolve model for team agent '{}'", resolved.name)
             })?;
         let scoped_tools = crate::tool_policy::filter_tools_by_policy(
-            runtime_tools.tools().to_vec(),
-            &resolved.config.allow_tools,
-            &resolved.config.deny_tools,
+            member_tools.clone(),
+            &crate::governed::with_harness_names(&resolved.config.allow_tools),
+            &crate::governed::with_harness_names(&resolved.config.deny_tools),
         );
-        let confirmation =
-            crate::runner::resolve_tool_confirmation_settings(&member_cfg, runtime_tools);
         let agent = build_team_member_agent(
             model,
             &scoped_tools,
-            confirmation.policy,
             Duration::from_secs(member_cfg.tool_timeout_secs),
             Some(&member_cfg),
         )?;
@@ -688,7 +677,7 @@ pub async fn build_team(
     };
 
     Ok(BuiltTeam {
-        root,
+        root: harness.govern(root),
         name: team.name().to_string(),
         architecture: team.definition.architecture().to_string(),
         roster: team.definition.member_names(),

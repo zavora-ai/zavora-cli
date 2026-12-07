@@ -1,4 +1,3 @@
-use adk_rust::ToolConfirmationDecision;
 use std::io::{self, Write};
 use std::sync::Arc;
 
@@ -20,7 +19,7 @@ use crate::error::format_cli_error;
 use crate::guardrail::{apply_guardrail, buffered_output_required};
 use crate::provider::parse_provider_name;
 use crate::retrieval::RetrievalService;
-use crate::runner::{ResolvedRuntimeTools, ToolConfirmationSettings, build_single_runner_for_chat};
+use crate::runner::{ResolvedRuntimeTools, build_single_runner_for_chat};
 use crate::session::build_session_service;
 use crate::streaming::{run_prompt_streaming_with_retrieval, run_prompt_with_retrieval};
 use crate::telemetry::TelemetrySink;
@@ -533,11 +532,9 @@ pub fn print_model_catalog(cfg: &RuntimeConfig) {
     println!();
 }
 
-pub fn print_chat_tools(
-    cfg: &RuntimeConfig,
-    runtime_tools: &ResolvedRuntimeTools,
-    tool_confirmation: &ToolConfirmationSettings,
-) {
+/// `/tools` in classic chat: the harness's file and shell tools, then the
+/// sealed surface, with the agent's allow and deny lists marked.
+pub fn print_chat_tools(cfg: &RuntimeConfig, runtime_tools: &ResolvedRuntimeTools) {
     let mut built_in_tools = Vec::<String>::new();
     let mut mcp_tools = Vec::<String>::new();
 
@@ -554,53 +551,38 @@ pub fn print_chat_tools(
     built_in_tools.dedup();
     mcp_tools.sort();
     mcp_tools.dedup();
-
-    let required_count = tool_confirmation
-        .run_config
-        .tool_confirmation_decisions
-        .len();
-    let approved_count = tool_confirmation
-        .run_config
-        .tool_confirmation_decisions
-        .values()
-        .filter(|decision| matches!(decision, ToolConfirmationDecision::Approve))
-        .count();
+    let harness = crate::governance::rules::HARNESS_TOOL_NAMES;
 
     println!(
-        "Tools: total={} built_in={} mcp={}",
-        runtime_tools.tools().len(),
+        "Tools: total={} harness={} built_in={} mcp={}",
+        harness.len() + runtime_tools.tools().len(),
+        harness.len(),
         built_in_tools.len(),
         mcp_tools.len()
     );
-    println!("Tool confirmation mode: {:?}", cfg.tool_confirmation_mode);
     println!(
-        "Confirmation decisions: required={} approved={} denied={}",
-        required_count,
-        approved_count,
-        required_count.saturating_sub(approved_count)
+        "Mode at start: {} (the session's mode decides what asks; /mode, /permissions)",
+        cfg.default_mode()
     );
 
     let allow = &cfg.agent_allow_tools;
     let deny = &cfg.agent_deny_tools;
     let has_policy = !allow.is_empty() || !deny.is_empty();
 
-    println!("Built-in tools:");
-    if built_in_tools.is_empty() {
-        println!("  <none>");
-    } else {
-        for name in &built_in_tools {
-            let suffix =
-                tool_permission_label(name, allow, deny, has_policy, &tool_confirmation.run_config);
-            println!("  - {name}{suffix}");
+    for (heading, names) in [
+        (
+            "File and shell tools (harness):",
+            harness.iter().map(|name| (*name).to_string()).collect(),
+        ),
+        ("Built-in tools:", built_in_tools),
+        ("MCP tools:", mcp_tools),
+    ] {
+        println!("{heading}");
+        if names.is_empty() {
+            println!("  <none>");
         }
-    }
-    println!("MCP tools:");
-    if mcp_tools.is_empty() {
-        println!("  <none>");
-    } else {
-        for name in &mcp_tools {
-            let suffix =
-                tool_permission_label(name, allow, deny, has_policy, &tool_confirmation.run_config);
+        for name in &names {
+            let suffix = tool_permission_label(name, allow, deny, has_policy);
             println!("  - {name}{suffix}");
         }
     }
@@ -611,10 +593,11 @@ fn tool_permission_label(
     allow: &[String],
     deny: &[String],
     has_policy: bool,
-    run_config: &RunConfig,
 ) -> String {
     let mut tags = Vec::new();
     if has_policy {
+        let allow = crate::governed::with_harness_names(allow);
+        let deny = crate::governed::with_harness_names(deny);
         if !allow.is_empty() && allow.iter().any(|p| matches_wildcard(p.trim(), name)) {
             tags.push("allowed");
         }
@@ -622,16 +605,10 @@ fn tool_permission_label(
             tags.push("denied");
         }
     }
-    if let Some(decision) = run_config.tool_confirmation_decisions.get(name) {
-        match decision {
-            ToolConfirmationDecision::Approve => tags.push("approved"),
-            ToolConfirmationDecision::Deny => tags.push("requires-approval"),
-        }
-    }
     if tags.is_empty() {
         String::new()
     } else {
-        format!(" ({})", tags.join(", "))
+        format!(" [{}]", tags.join(", "))
     }
 }
 
@@ -694,7 +671,7 @@ pub async fn dispatch_chat_command(
     model_name: &mut String,
     session_service: &Arc<dyn SessionService>,
     runtime_tools: &ResolvedRuntimeTools,
-    tool_confirmation: &ToolConfirmationSettings,
+    tool_confirmation: &adk_rust::RunConfig,
     retrieval_service: &Arc<dyn RetrievalService>,
     telemetry: &TelemetrySink,
     context_usage: Option<&ContextUsage>,
@@ -1094,7 +1071,7 @@ pub async fn dispatch_chat_command(
             Ok(ChatCommandAction::Continue)
         }
         ChatCommand::Tools => {
-            print_chat_tools(cfg, runtime_tools, tool_confirmation);
+            print_chat_tools(cfg, runtime_tools);
             Ok(ChatCommandAction::Continue)
         }
         ChatCommand::Mcp => {
@@ -1191,9 +1168,7 @@ pub async fn dispatch_chat_command(
                         built.root.clone(),
                         cfg,
                         session_service.clone(),
-                        Some(crate::teams::with_team_confirmation_handler(
-                            tool_confirmation.run_config.clone(),
-                        )),
+                        Some(tool_confirmation.clone()),
                     )
                     .await?;
                     let answer = run_prompt_with_retrieval(
@@ -1439,48 +1414,11 @@ pub async fn dispatch_chat_command(
             }
             Ok(ChatCommandAction::Continue)
         }
-        #[cfg(feature = "governed-core")]
         ChatCommand::Agent => {
             match crate::governed::set_session_mode(cfg, crate::governance::WorkMode::Auto).await {
-                Ok(()) => println!(
-                    "  {DIM}Mode is now AUTO (`/agent` is `--mode auto` with the governed core): \
-                     edits run without asking; commands and tools with effects still ask.{RESET}"
-                ),
+                Ok(()) => println!("  {DIM}{}{RESET}", crate::governance::AGENT_COMMAND_NOTE),
                 Err(error) => eprintln!("{}", format_cli_error(&error, cfg.show_sensitive_config)),
             }
-            Ok(ChatCommandAction::Continue)
-        }
-        #[cfg(not(feature = "governed-core"))]
-        ChatCommand::Agent => {
-            use crate::tools::confirming::{is_agent_mode, trust_tool};
-            if is_agent_mode() {
-                println!("  {DIM}Agent mode is already active.{RESET}");
-                return Ok(ChatCommandAction::Continue);
-            }
-            eprintln!();
-            eprintln!("  {BOLD}{YELLOW}⚠  Agent mode{RESET}");
-            eprintln!("  {DIM}This will auto-approve fs_read, fs_write, and execute_bash");
-            eprintln!("  for the rest of this session. The agent will be able to read,");
-            eprintln!("  write, and execute without asking.{RESET}");
-            eprintln!();
-            eprint!("  {DIM}Enable agent mode? [{GREEN}y{DIM}/{GREEN}n{DIM}]:{RESET} ");
-            let _ = std::io::stderr().flush();
-            let input = tokio::task::spawn_blocking(|| {
-                let mut buf = String::new();
-                let _ = std::io::stdin().read_line(&mut buf);
-                buf.trim().to_lowercase()
-            })
-            .await
-            .unwrap_or_default();
-            if input == "y" || input == "yes" {
-                trust_tool("fs_read");
-                trust_tool("fs_write");
-                trust_tool("execute_bash");
-                eprintln!("  {GREEN}✓ Agent mode enabled.{RESET}");
-            } else {
-                eprintln!("  {DIM}Cancelled.{RESET}");
-            }
-            eprintln!();
             Ok(ChatCommandAction::Continue)
         }
         ChatCommand::AutoCompact => {
@@ -1558,39 +1496,24 @@ pub async fn dispatch_chat_command(
             }
             Ok(ChatCommandAction::Continue)
         }
-        #[cfg(feature = "governed-core")]
         ChatCommand::Allow(pattern) => {
             println!(
-                "{}",
-                crate::governed::rules::command(cfg, &format!("allow-session {pattern}")).await
+                "{}\n{}",
+                crate::governed::rules::command(cfg, &format!("allow-session {pattern}")).await,
+                crate::governed::rules::ALLOW_COMMAND_NOTE
             );
             Ok(ChatCommandAction::Continue)
         }
-        #[cfg(feature = "governed-core")]
         ChatCommand::Deny(pattern) => {
             println!(
-                "{}",
-                crate::governed::rules::command(cfg, &format!("deny {pattern}")).await
+                "{}\n{}",
+                crate::governed::rules::command(cfg, &format!("deny {pattern}")).await,
+                crate::governed::rules::DENY_COMMAND_NOTE
             );
-            Ok(ChatCommandAction::Continue)
-        }
-        #[cfg(not(feature = "governed-core"))]
-        ChatCommand::Allow(pattern) => {
-            crate::tools::confirming::trust_tool(&pattern);
-            println!("Session rule added: always allow '{pattern}'");
-            Ok(ChatCommandAction::Continue)
-        }
-        #[cfg(not(feature = "governed-core"))]
-        ChatCommand::Deny(pattern) => {
-            crate::tools::confirming::deny_tool(&pattern);
-            println!("Session rule added: always deny '{pattern}'");
             Ok(ChatCommandAction::Continue)
         }
         ChatCommand::Sandbox => {
-            #[cfg(feature = "governed-core")]
             println!("{}", crate::governed::sandbox::describe(cfg));
-            #[cfg(not(feature = "governed-core"))]
-            println!("{}", crate::governance::SANDBOX_NEEDS_GOVERNED_CORE);
             Ok(ChatCommandAction::Continue)
         }
         ChatCommand::Permissions(argument) => {
@@ -1602,46 +1525,29 @@ pub async fn dispatch_chat_command(
                 );
                 return Ok(ChatCommandAction::Continue);
             }
-            #[cfg(feature = "governed-core")]
             println!("{}", crate::governed::rules::command(cfg, &argument).await);
-            #[cfg(not(feature = "governed-core"))]
-            {
-                let _ = argument;
-                println!("{}", crate::governance::PERMISSIONS_NEED_GOVERNED_CORE);
-            }
             Ok(ChatCommandAction::Continue)
         }
         ChatCommand::Mode(argument) => {
-            #[cfg(feature = "governed-core")]
-            {
-                let argument = argument.trim();
-                if argument.is_empty() {
-                    let mode = crate::governed::session_mode(cfg).await;
-                    println!(
-                        "Mode: {} (`/mode build|plan|auto|read-only` changes it)",
-                        mode.label()
-                    );
-                } else if let Some(mode) = crate::governance::WorkMode::parse(argument) {
-                    match crate::governed::set_session_mode(cfg, mode).await {
-                        Ok(()) => {
-                            cfg.mode = Some(mode);
-                            println!("Mode is now {}.", mode.label());
-                        }
-                        Err(error) => {
-                            eprintln!("{}", format_cli_error(&error, cfg.show_sensitive_config))
-                        }
-                    }
-                } else {
-                    println!("Usage: /mode build|plan|auto|read-only");
-                }
-            }
-            #[cfg(not(feature = "governed-core"))]
-            {
-                let _ = argument;
+            let argument = argument.trim();
+            if argument.is_empty() {
+                let mode = crate::governed::session_mode(cfg).await;
                 println!(
-                    "The classic chat has no modes in this build; the Workspace has BUILD and \
-                     PLAN, and a build with the governed core adds modes here too."
+                    "Mode: {} (`/mode build|plan|auto|read-only` changes it)",
+                    mode.label()
                 );
+            } else if let Some(mode) = crate::governance::WorkMode::parse(argument) {
+                match crate::governed::set_session_mode(cfg, mode).await {
+                    Ok(()) => {
+                        cfg.mode = Some(mode);
+                        println!("Mode is now {}.", mode.label());
+                    }
+                    Err(error) => {
+                        eprintln!("{}", format_cli_error(&error, cfg.show_sensitive_config))
+                    }
+                }
+            } else {
+                println!("Usage: /mode build|plan|auto|read-only");
             }
             Ok(ChatCommandAction::Continue)
         }
@@ -1711,12 +1617,11 @@ async fn run_chat_classic(
     mut cfg: RuntimeConfig,
     retrieval_service: Arc<dyn RetrievalService>,
     runtime_tools: ResolvedRuntimeTools,
-    tool_confirmation: ToolConfirmationSettings,
+    tool_confirmation: adk_rust::RunConfig,
     telemetry: &TelemetrySink,
 ) -> Result<()> {
     let session_service = build_session_service(&cfg).await?;
     // Runs the chat starts begin in the session's mode.
-    #[cfg(feature = "governed-core")]
     {
         cfg.mode = Some(crate::governed::session_mode(&cfg).await);
     }
@@ -1968,7 +1873,7 @@ pub async fn run_chat(
     cfg: RuntimeConfig,
     retrieval_service: Arc<dyn RetrievalService>,
     runtime_tools: ResolvedRuntimeTools,
-    tool_confirmation: ToolConfirmationSettings,
+    tool_confirmation: adk_rust::RunConfig,
     telemetry: &TelemetrySink,
 ) -> Result<()> {
     use std::io::IsTerminal;

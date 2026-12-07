@@ -12,9 +12,7 @@
 //! | `max_consecutive_denials` | `3` denials in a row, then it stops | Only lower it |
 //! | `timeout_secs` | `20` | Only lower it |
 //!
-//! The type exists in every build so configuration loads the same way; only a
-//! build with the `governed-core` feature has a reviewer
-//! (`crate::governed::reviewer`).
+//! The reviewer itself is `crate::governed::reviewer`.
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
@@ -362,11 +360,6 @@ pub fn last_build() -> Option<String> {
 pub fn status_line(cfg: &crate::config::RuntimeConfig) -> String {
     if !cfg.reviewer.enabled() {
         return "off".to_string();
-    }
-    if !crate::governance::GOVERNED_CORE {
-        return "configured, but this build has no reviewer (it needs the governed core, a \
-                build with `--features governed-core`)"
-            .to_string();
     }
     let stats = stats(&cfg.app_name, &cfg.user_id, &cfg.session_id);
     let mut line = last_build().unwrap_or_else(|| {

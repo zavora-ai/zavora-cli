@@ -344,6 +344,15 @@ fn scope_for(cfg: &RuntimeConfig, lifetime: RuleLifetime) -> RuleScope {
     }
 }
 
+/// What `/allow` adds to its answer: it is `/permissions allow`, for this
+/// session only, kept as an alias until 3.0.
+pub const ALLOW_COMMAND_NOTE: &str = "`/allow` is deprecated and goes in Zavora 3.0: use \
+     `/permissions allow PATTERN` (every session) or answer T on the card (this session).";
+
+/// What `/deny` adds to its answer.
+pub const DENY_COMMAND_NOTE: &str =
+    "`/deny` is deprecated and goes in Zavora 3.0: use `/permissions deny PATTERN`.";
+
 /// `/permissions allow PATTERN` (`User`) and `/allow PATTERN` (`Session`).
 ///
 /// # Errors
@@ -528,7 +537,7 @@ pub async fn command(cfg: &RuntimeConfig, argument: &str) -> String {
             })
         }
         ("allow", false) => grant_pattern(cfg, rest, RuleLifetime::User, false).await,
-        // `/allow PATTERN`: this session only, as before the governed core.
+        // `/allow PATTERN` (deprecated): this session only.
         ("allow-session", false) => grant_pattern(cfg, rest, RuleLifetime::Session, false).await,
         ("deny", false) => grant_pattern(cfg, rest, RuleLifetime::Session, true).await,
         ("revoke", false) => revoke(cfg, rest).await,
