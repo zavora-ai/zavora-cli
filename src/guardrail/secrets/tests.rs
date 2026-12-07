@@ -582,14 +582,6 @@ fn a_write_that_would_store_a_placeholder_is_refused() {
         json!({"path": "a.env", "content": format!("KEY={placeholder}\n")})
     ));
     assert!(denied(
-        crate::tools::FS_WRITE_TOOL_NAME,
-        json!({"path": "a", "content": placeholder})
-    ));
-    assert!(denied(
-        crate::tools::FS_WRITE_TOOL_NAME,
-        json!({"path": "a", "mode": "patch", "patch": {"find": "x", "replace": placeholder}})
-    ));
-    assert!(denied(
         "edit_file",
         json!({"path": "a", "old_string": "KEY=old", "new_string": format!("KEY={placeholder}")})
     ));

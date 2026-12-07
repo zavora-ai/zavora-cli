@@ -15,8 +15,7 @@ exclude = ["docs/images/*", ".kiro/*", "docs/history/*"]
 
 [features]
 # `semantic-search` is on by default: it is a single small dependency (strsim)
-# and it powers the "did you mean" hint on a failed file_edit match, which is an
-# error path users actually hit. Without it the hint degrades to a prefix search.
+# and it powers the `semantic` retrieval backend.
 # `rag` is on by default: it adds only adk-rag (its OpenAI and Gemini embedders
 # reuse reqwest and adk-gemini, already linked) and keeps the index in the SQLite
 # already linked for sessions. `rag-local` adds the in-process ONNX embedder; it
@@ -34,9 +33,6 @@ checkpoints = []
 web-fetch = ["dep:reqwest", "dep:htmd"]
 oauth = ["dep:reqwest", "dep:rand", "dep:base64", "dep:open", "dep:url"]
 browser = ["dep:adk-browser"]
-# The process sandbox for code execution (`SandboxTool`); the OS sandbox for
-# shell commands is always built.
-sandbox = []
 rag = ["dep:adk-rag", "adk-rag/openai", "adk-rag/gemini"]
 rag-local = ["rag", "adk-rag/onnx"]
 
@@ -93,9 +89,9 @@ open = { version = "5", optional = true }
 url = { version = "2", optional = true }
 toml = "0.8.19"
 toml_edit = "0.22"
-# `io-util` and `process` are declared explicitly: execute_bash drains child
-# pipes and reaps process groups directly rather than relying on another
-# crate in the graph to enable those features.
+# `io-util` and `process` are declared explicitly: the hook shim, MCP stdio
+# servers and language servers start child processes and write to their pipes,
+# rather than relying on another crate in the graph to enable those features.
 tokio = { version = "1.49.0", features = ["macros", "rt-multi-thread", "net", "signal", "process", "io-util"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.22", features = ["env-filter", "fmt"] }
@@ -104,12 +100,11 @@ crossterm = "0.28"
 ratatui = "0.29"
 unicode-width = "0.2"
 rustyline = "15"
-similar = "2.7"
 winnow = "0.7"
 ignore = "0.4"
 # Features are listed explicitly rather than relying on another crate in the
 # graph to enable them: this crate is both an MCP client (src/mcp.rs) and an
-# MCP server over stdio (src/mcp_server.rs). It previously declared only
+# MCP server over stdio (src/governed/mcp.rs). It previously declared only
 # transport-io and compiled solely because adk-tool happened to enable rmcp's
 # client feature, which stopped applying when adk-tool moved to rmcp 3.
 # 3.12 is the first release with server-side elicitation (`elicitation/create`),
@@ -126,7 +121,7 @@ regex = "1"
 [profile.dev]
 debug = 1  # line tables only (vs full debug = 2)
 
-# Process-group signalling for shell command timeouts, so a command that exceeds
-# its deadline leaves no surviving grandchildren.
+# Signals to background agent workers, and restoring the terminal from a signal
+# handler.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

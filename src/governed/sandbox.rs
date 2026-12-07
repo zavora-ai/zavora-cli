@@ -327,14 +327,8 @@ impl ProtectedPaths {
 /// The paths an edit call writes.
 pub fn edit_paths(tool: &str, args: &Value) -> Vec<String> {
     match tool {
-        "write_file" | "edit_file" | "fs_write" => args
+        "write_file" | "edit_file" => args
             .get("path")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .into_iter()
-            .collect(),
-        "file_edit" => args
-            .get("file_path")
             .and_then(Value::as_str)
             .map(str::to_string)
             .into_iter()

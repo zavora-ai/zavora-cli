@@ -87,7 +87,7 @@ pub(super) async fn handle_key(
     telemetry: TelemetrySink,
     tx: tokio::sync::mpsc::UnboundedSender<UiEvent>,
     runtime_tools: Arc<ResolvedRuntimeTools>,
-    confirmation: &adk_rust::RunConfig,
+    run_config: &adk_rust::RunConfig,
 ) -> bool {
     if let Some(approval) = app.approval.as_mut() {
         if approval.editing {
@@ -192,7 +192,7 @@ pub(super) async fn handle_key(
                     telemetry,
                     tx,
                     runtime_tools,
-                    confirmation,
+                    run_config,
                 )
                 .await;
             }
@@ -315,7 +315,7 @@ pub(super) async fn handle_key(
                 telemetry,
                 tx,
                 runtime_tools,
-                confirmation,
+                run_config,
             )
             .await;
         }
@@ -341,7 +341,7 @@ pub(super) async fn submit_input(
     telemetry: TelemetrySink,
     tx: tokio::sync::mpsc::UnboundedSender<UiEvent>,
     runtime_tools: Arc<ResolvedRuntimeTools>,
-    confirmation: &adk_rust::RunConfig,
+    run_config: &adk_rust::RunConfig,
 ) -> bool {
     let mut raw = app.input.trim().to_string();
     if raw.is_empty() {
@@ -552,7 +552,7 @@ pub(super) async fn submit_input(
                 session_service,
                 checkpoint_store,
                 runtime_tools.as_ref(),
-                confirmation,
+                run_config,
                 retrieval.clone(),
                 &telemetry,
                 &tx,

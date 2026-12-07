@@ -41,9 +41,6 @@ use crate::streaming::*;
 use crate::telemetry::*;
 use crate::test_support::base_cfg;
 use crate::tool_policy::*;
-use crate::tools::execute_bash::*;
-use crate::tools::fs_read::*;
-use crate::tools::fs_write::*;
 use crate::tools::github_ops::*;
 use crate::tools::*;
 use crate::workflow::*;
@@ -154,18 +151,6 @@ fn test_cli(config_path: &str, profile: &str) -> Cli {
     }
 }
 
-fn test_execute_bash_request(command: &str) -> ExecuteBashRequest {
-    ExecuteBashRequest {
-        command: command.to_string(),
-        approved: false,
-        allow_dangerous: false,
-        timeout_secs: EXECUTE_BASH_DEFAULT_TIMEOUT_SECS,
-        retry_attempts: EXECUTE_BASH_DEFAULT_RETRY_ATTEMPTS,
-        retry_delay_ms: 0,
-        max_output_chars: EXECUTE_BASH_DEFAULT_MAX_OUTPUT_CHARS,
-    }
-}
-
 async fn create_session(cfg: &RuntimeConfig, session_id: &str) {
     let service = build_session_service(cfg)
         .await
@@ -205,7 +190,7 @@ mod checkpoints;
 mod compaction;
 mod configuration_quality;
 mod context_usage;
-mod filesystem_egress;
+mod github_egress;
 mod hooks;
 mod mcp_diagnostics;
 mod retrieval_sessions;

@@ -49,11 +49,6 @@ pub static BOLD_GREEN: Ansi = Ansi("\x1b[1;32m");
 pub static BOLD_YELLOW: Ansi = Ansi("\x1b[1;33m");
 pub static BOLD_RED: Ansi = Ansi("\x1b[1;31m");
 pub static BOLD_MAGENTA: Ansi = Ansi("\x1b[1;35m");
-pub static BG_DELETE: Ansi = Ansi("\x1b[48;2;36;25;28m");
-pub static BG_INSERT: Ansi = Ansi("\x1b[48;2;24;38;30m");
-pub static BG_GUTTER_DELETE: Ansi = Ansi("\x1b[48;2;79;40;40m");
-pub static BG_GUTTER_INSERT: Ansi = Ansi("\x1b[48;2;40;67;43m");
-pub static CLEAR_LINE: Ansi = Ansi("\x1b[K");
 
 // ---------------------------------------------------------------------------
 // Known commands for fuzzy matching
@@ -332,7 +327,7 @@ fn random_tip() -> &'static str {
     SPINNER_TIPS[idx]
 }
 
-/// Global flag to pause the spinner (e.g. during tool confirmation prompts).
+/// Global flag to pause the spinner while the approval card asks.
 static SPINNER_PAUSED: AtomicBool = AtomicBool::new(false);
 
 /// Pause the spinner and clear its line. Call before prompting for user input.

@@ -3,7 +3,7 @@
 > **Note:** moving from 2.1 to 2.2 changes how tools are approved and where
 > commands run; see [`MIGRATION_GUIDE_v2.2.md`](MIGRATION_GUIDE_v2.2.md).
 
-Zavora CLI v2.1 used ADK-Rust 2.1 throughout the application; v2.1.1 and later build on ADK-Rust 3.0. The visible configuration change from v1 is the split between the model that performs everyday work and the model that plans complex work.
+Zavora CLI v2.1 used ADK-Rust 2.1 throughout the application; v2.2 and later build on ADK-Rust 3.0. The visible configuration change from v1 is the split between the model that performs everyday work and the model that plans complex work.
 
 ## Toolchain
 

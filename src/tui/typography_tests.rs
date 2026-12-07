@@ -97,7 +97,7 @@ fn autohide_is_the_default_and_tracks_the_turn() {
     app.busy = true;
     app.activities.push(Activity {
         call_id: None,
-        name: "fs_read".into(),
+        name: "read_file".into(),
         detail: "src/main.rs".into(),
         state: ActivityState::Running,
         started: Instant::now(),
@@ -164,7 +164,7 @@ fn hiding_the_pane_removes_its_chrome_from_the_frame() {
         app.busy = busy;
         app.activities.push(Activity {
             call_id: None,
-            name: "fs_read".into(),
+            name: "read_file".into(),
             detail: "src/main.rs".into(),
             state: ActivityState::Passed,
             started: Instant::now(),

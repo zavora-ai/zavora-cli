@@ -671,7 +671,7 @@ pub async fn dispatch_chat_command(
     model_name: &mut String,
     session_service: &Arc<dyn SessionService>,
     runtime_tools: &ResolvedRuntimeTools,
-    tool_confirmation: &adk_rust::RunConfig,
+    run_config: &adk_rust::RunConfig,
     retrieval_service: &Arc<dyn RetrievalService>,
     telemetry: &TelemetrySink,
     context_usage: Option<&ContextUsage>,
@@ -941,7 +941,7 @@ pub async fn dispatch_chat_command(
                     cfg,
                     session_service.clone(),
                     runtime_tools,
-                    tool_confirmation,
+                    run_config,
                     telemetry,
                 )
                 .await;
@@ -1168,7 +1168,7 @@ pub async fn dispatch_chat_command(
                         built.root.clone(),
                         cfg,
                         session_service.clone(),
-                        Some(tool_confirmation.clone()),
+                        Some(run_config.clone()),
                     )
                     .await?;
                     let answer = run_prompt_with_retrieval(
@@ -1240,7 +1240,7 @@ pub async fn dispatch_chat_command(
                 &switched_cfg,
                 session_service.clone(),
                 runtime_tools,
-                tool_confirmation,
+                run_config,
                 telemetry,
             )
             .await
@@ -1309,7 +1309,7 @@ pub async fn dispatch_chat_command(
                 &switched_cfg,
                 session_service.clone(),
                 runtime_tools,
-                tool_confirmation,
+                run_config,
                 telemetry,
             )
             .await
@@ -1362,7 +1362,7 @@ pub async fn dispatch_chat_command(
                 &switched_cfg,
                 session_service.clone(),
                 runtime_tools,
-                tool_confirmation,
+                run_config,
                 telemetry,
             )
             .await
@@ -1397,7 +1397,7 @@ pub async fn dispatch_chat_command(
                 &switched_cfg,
                 session_service.clone(),
                 runtime_tools,
-                tool_confirmation,
+                run_config,
                 telemetry,
             )
             .await
@@ -1617,7 +1617,7 @@ async fn run_chat_classic(
     mut cfg: RuntimeConfig,
     retrieval_service: Arc<dyn RetrievalService>,
     runtime_tools: ResolvedRuntimeTools,
-    tool_confirmation: adk_rust::RunConfig,
+    run_config: adk_rust::RunConfig,
     telemetry: &TelemetrySink,
 ) -> Result<()> {
     let session_service = build_session_service(&cfg).await?;
@@ -1629,7 +1629,7 @@ async fn run_chat_classic(
         &cfg,
         session_service.clone(),
         &runtime_tools,
-        &tool_confirmation,
+        &run_config,
         telemetry,
     )
     .await?;
@@ -1738,7 +1738,7 @@ async fn run_chat_classic(
                     &mut model_name,
                     &session_service,
                     &runtime_tools,
-                    &tool_confirmation,
+                    &run_config,
                     &retrieval_service,
                     telemetry,
                     context_usage.as_ref(),
@@ -1873,7 +1873,7 @@ pub async fn run_chat(
     cfg: RuntimeConfig,
     retrieval_service: Arc<dyn RetrievalService>,
     runtime_tools: ResolvedRuntimeTools,
-    tool_confirmation: adk_rust::RunConfig,
+    run_config: adk_rust::RunConfig,
     telemetry: &TelemetrySink,
 ) -> Result<()> {
     use std::io::IsTerminal;
@@ -1884,22 +1884,8 @@ pub async fn run_chat(
         || std::env::var("TERM").is_ok_and(|term| term == "dumb");
 
     if classic {
-        run_chat_classic(
-            cfg,
-            retrieval_service,
-            runtime_tools,
-            tool_confirmation,
-            telemetry,
-        )
-        .await
+        run_chat_classic(cfg, retrieval_service, runtime_tools, run_config, telemetry).await
     } else {
-        crate::tui::run_tui_chat(
-            cfg,
-            retrieval_service,
-            runtime_tools,
-            tool_confirmation,
-            telemetry,
-        )
-        .await
+        crate::tui::run_tui_chat(cfg, retrieval_service, runtime_tools, run_config, telemetry).await
     }
 }

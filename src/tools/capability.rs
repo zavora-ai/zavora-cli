@@ -6,11 +6,11 @@
 //! separate consequences.
 //!
 //! [`capability_status`] is read-only and answers "what would help here, and what
-//! state is it in". [`capability_enable`] changes the workspace, and passes
-//! through the same confirmation path as every other mutating tool — the
-//! difference is that the prompt names the exact install commands, because
-//! "enable office support" and "compile and install five programs from the
-//! internet" are one request described at two very different levels of
+//! state is it in". [`capability_enable`] changes the workspace, and its calls
+//! are decided on the governed tool path like every other tool with effects —
+//! the difference is that the approval card names the exact install commands,
+//! because "enable office support" and "compile and install five programs from
+//! the internet" are one request described at two very different levels of
 //! consequence.
 //!
 //! What the model can influence is deliberately narrow. It supplies a capability
@@ -352,8 +352,8 @@ pub fn build_enable_tool() -> Arc<dyn Tool> {
 
 /// The approval question, computed from the current state of the workspace.
 ///
-/// Lives here so the confirmation layer can show the real plan — which servers
-/// are actually missing — rather than the arguments the model sent.
+/// The approval card shows it, so a person sees the real plan — which servers
+/// are actually missing — rather than only the arguments the model sent.
 pub fn describe_enable_request(args: &Value) -> String {
     let id = args.get("id").and_then(Value::as_str).unwrap_or("");
     if id.is_empty() {

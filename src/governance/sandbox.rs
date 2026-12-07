@@ -1,4 +1,4 @@
-//! The governed core's OS sandbox settings: profile `[sandbox]`, the command
+//! The OS sandbox settings: profile `[sandbox]`, the command
 //! line, and what a project may change.
 //!
 //! | Key | Default | A project's file may |

@@ -521,7 +521,7 @@ pub fn build_server_router(state: Arc<ServerState>) -> AxumRouter {
     router.with_state(state)
 }
 
-/// Held calls over HTTP (governed core): a run that needs an approval answers
+/// Held calls over HTTP: a run that needs an approval answers
 /// `409` and lists the calls; an operator decides each and resumes the session.
 ///
 /// | Endpoint | Does |

@@ -5,7 +5,7 @@
 //! parent/child relationships, lifecycle, process identity, queued follow-ups,
 //! worktree ownership, and an inspectable event stream.
 //!
-//! # Held calls (governed core)
+//! # Held calls
 //!
 //! A worker has nobody to ask, so a call that needs approval is held: the
 //! worker records the run as `awaiting_approval` with the calls it waits on
@@ -45,7 +45,7 @@ pub enum AgentRunStatus {
     Queued,
     Running,
     NeedsInput,
-    /// Calls the worker made wait for a person's decision (governed core).
+    /// Calls the worker made wait for a person's decision.
     AwaitingApproval,
     Completed,
     Failed,
@@ -138,7 +138,7 @@ pub struct AgentRun {
 /// process resumes it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaunchContext {
-    /// The session mode (`read_only`, `plan`, `ask`, `auto`); governed core.
+    /// The session mode (`read_only`, `plan`, `ask`, `auto`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
     pub worker_provider: String,
@@ -1345,7 +1345,7 @@ async fn launch_with(
     // folder's file is not passed, and the worker skips it as this process did.
     let explicit_config = crate::config::config_path_is_explicit();
     let trusted = context.trusted;
-    // Only the governed core resumes a run, so only it keeps the context.
+    // `resume_run` relaunches a waiting run with the context it started with.
     store.record_launch(&run.id, &context).await?;
     let mut command = Command::new(executable);
     command

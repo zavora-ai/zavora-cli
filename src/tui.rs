@@ -773,7 +773,7 @@ pub async fn run_tui_chat(
     mut cfg: RuntimeConfig,
     retrieval: Arc<dyn RetrievalService>,
     runtime_tools: ResolvedRuntimeTools,
-    confirmation: adk_rust::RunConfig,
+    run_config: adk_rust::RunConfig,
     telemetry: &TelemetrySink,
 ) -> Result<()> {
     let mut runtime_tools = Arc::new(runtime_tools);
@@ -782,7 +782,7 @@ pub async fn run_tui_chat(
         &cfg,
         session_service.clone(),
         runtime_tools.as_ref(),
-        &confirmation,
+        &run_config,
         telemetry,
     )
     .await?;
@@ -926,7 +926,7 @@ pub async fn run_tui_chat(
                                 &cfg,
                                 session_service.clone(),
                                 resolved.as_ref(),
-                                &confirmation,
+                                &run_config,
                                 &telemetry,
                             )
                             .await
@@ -1020,7 +1020,7 @@ pub async fn run_tui_chat(
                                 telemetry.clone(),
                                 ui_tx.clone(),
                                 runtime_tools.clone(),
-                                &confirmation,
+                                &run_config,
                             )
                             .await;
                             dirty = true;

@@ -190,7 +190,7 @@ pub struct DelegateContext<'a> {
     pub cfg: &'a RuntimeConfig,
     pub session_service: Arc<dyn SessionService>,
     pub runtime_tools: &'a ResolvedRuntimeTools,
-    pub tool_confirmation: &'a adk_rust::RunConfig,
+    pub run_config: &'a adk_rust::RunConfig,
     pub telemetry: &'a TelemetrySink,
 }
 
@@ -249,7 +249,7 @@ pub async fn run_delegate(
     cfg: &RuntimeConfig,
     session_service: Arc<dyn SessionService>,
     runtime_tools: &ResolvedRuntimeTools,
-    tool_confirmation: &adk_rust::RunConfig,
+    run_config: &adk_rust::RunConfig,
     telemetry: &TelemetrySink,
 ) -> DelegateResult {
     fork_sub_agent(
@@ -260,7 +260,7 @@ pub async fn run_delegate(
             cfg,
             session_service,
             runtime_tools,
-            tool_confirmation,
+            run_config,
             telemetry,
         },
     )
@@ -274,7 +274,7 @@ pub async fn run_named_delegate(
     cfg: &RuntimeConfig,
     session_service: Arc<dyn SessionService>,
     runtime_tools: &ResolvedRuntimeTools,
-    tool_confirmation: &adk_rust::RunConfig,
+    run_config: &adk_rust::RunConfig,
     telemetry: &TelemetrySink,
 ) -> DelegateResult {
     fork_sub_agent(
@@ -285,7 +285,7 @@ pub async fn run_named_delegate(
             cfg,
             session_service,
             runtime_tools,
-            tool_confirmation,
+            run_config,
             telemetry,
         },
     )
@@ -306,7 +306,7 @@ pub async fn fork_sub_agent(
         cfg,
         session_service,
         runtime_tools,
-        tool_confirmation,
+        run_config,
         telemetry,
     } = context;
     let started = std::time::Instant::now();
@@ -343,7 +343,7 @@ pub async fn fork_sub_agent(
     let scoped_confirmation = if agent_name.is_some() {
         crate::runner::governed_run_config(&delegate_cfg, &scoped_tools)
     } else {
-        tool_confirmation.clone()
+        run_config.clone()
     };
     let agent = delegate_cfg.agent_name.clone();
     telemetry.emit(

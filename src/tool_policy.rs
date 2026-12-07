@@ -11,8 +11,8 @@ use serde_json::Value;
 // ---------------------------------------------------------------------------
 
 /// Match a tool name against a pattern that may contain `*` wildcards.
-/// Examples: `github_ops.*` matches `github_ops.issue_create`,
-///           `execute_bash.rm_*` matches `execute_bash.rm_rf`.
+/// Examples: `mcp:docs:*` matches `mcp:docs:search`, `*_file` matches
+/// `write_file`.
 pub fn matches_wildcard(pattern: &str, name: &str) -> bool {
     let parts: Vec<&str> = pattern.split('*').collect();
     if parts.len() == 1 {
@@ -82,8 +82,7 @@ impl Tool for AliasedTool {
         self.inner.is_long_running()
     }
 
-    /// Forwarded for the same reason as on `ConfirmingTool`: an alias must not
-    /// change what a tool is allowed to do. Requirement 7.3.
+    /// An alias must not change what a tool is allowed to do. Requirement 7.3.
     fn is_read_only(&self) -> bool {
         self.inner.is_read_only()
     }
@@ -309,13 +308,15 @@ pub fn filter_tools_by_policy(
 }
 
 // ---------------------------------------------------------------------------
-// Permission rules (layered permission system)
+// Permission rules: the profile's `permission_rules` table
 // ---------------------------------------------------------------------------
 
 use serde::{Deserialize, Serialize};
 
-/// A permission rule pattern in the form "tool_name:content_pattern" or just "tool_name".
-/// Examples: "fs_read:*", "execute_bash:git status*", "fs_write:/etc/*"
+/// A permission rule pattern: `tool` or `tool:content`, such as `read_file`,
+/// `bash:git status*` or `write_file:docs/*`. `governance::rules` translates
+/// rules into the governed tool path's policy; prompters and the approval
+/// reviewer match `--approve-tool` patterns with [`ToolPattern::matches`].
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(transparent)]
 pub struct ToolPattern(pub String);
@@ -341,17 +342,9 @@ impl ToolPattern {
     }
 }
 
-/// Permission decision from rule matching.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PermissionDecision {
-    Allow,
-    Deny,
-    Ask,
-    /// No rule matched — fall through to default behavior.
-    NoMatch,
-}
-
-/// Layered permission rules. First match wins across always_deny → always_allow → always_ask.
+/// The profile's `permission_rules`: deny rules refuse a call whatever else
+/// approves it, ask rules hold it for a person, and allow rules become
+/// standing approvals (`docs/PERMISSIONS.md`).
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct PermissionRules {
     #[serde(default)]
@@ -363,40 +356,6 @@ pub struct PermissionRules {
 }
 
 impl PermissionRules {
-    pub fn is_empty(&self) -> bool {
-        self.always_allow.is_empty() && self.always_deny.is_empty() && self.always_ask.is_empty()
-    }
-
-    /// Evaluate rules for a tool call. Returns the first matching decision.
-    /// Check order: deny → allow → ask (deny takes precedence).
-    pub fn evaluate(&self, tool_name: &str, content: Option<&str>) -> PermissionDecision {
-        // Deny first (highest priority)
-        if self
-            .always_deny
-            .iter()
-            .any(|p| p.matches(tool_name, content))
-        {
-            return PermissionDecision::Deny;
-        }
-        // Allow
-        if self
-            .always_allow
-            .iter()
-            .any(|p| p.matches(tool_name, content))
-        {
-            return PermissionDecision::Allow;
-        }
-        // Ask
-        if self
-            .always_ask
-            .iter()
-            .any(|p| p.matches(tool_name, content))
-        {
-            return PermissionDecision::Ask;
-        }
-        PermissionDecision::NoMatch
-    }
-
     /// True when an `always_deny` pattern names the tool itself, so the tool is
     /// removed from the surface rather than refused call by call.
     pub fn denies_tool(&self, tool_name: &str) -> bool {
@@ -404,92 +363,4 @@ impl PermissionRules {
             .iter()
             .any(|pattern| pattern.matches(tool_name, None))
     }
-
-    /// Merge another set of rules (overlay takes precedence by being checked first).
-    pub fn merge_overlay(&self, overlay: &PermissionRules) -> PermissionRules {
-        let mut merged = overlay.clone();
-        merged
-            .always_allow
-            .extend(self.always_allow.iter().cloned());
-        merged.always_deny.extend(self.always_deny.iter().cloned());
-        merged.always_ask.extend(self.always_ask.iter().cloned());
-        merged
-    }
 }
-
-/// Where a tool came from. Provenance cannot be read off the `Tool` trait, so
-/// the surface builder records it when the tool is added.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ToolProvenance {
-    /// Compiled into the binary.
-    BuiltIn,
-    /// Compiled in behind an optional feature that drives a remote surface.
-    FeatureGated,
-    /// Contributed by an installed plugin package.
-    Plugin,
-    /// Discovered from an MCP server at runtime.
-    Mcp,
-}
-
-/// What a tool can do to the world. Derived from the tool itself rather than
-/// from a hand-maintained name list, so registering a new tool cannot
-/// accidentally create an unguarded path.
-///
-/// Requirement 7.3; Correctness Property 5.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ToolClass {
-    /// Observes state without changing it. Auto-approvable.
-    ReadOnly,
-    /// Mutates the filesystem, a repository, or a process.
-    Mutating,
-    /// Sends data off the machine. Never auto-approved, in any mode.
-    NetworkEgress,
-}
-
-impl ToolClass {
-    /// True when this class may run without an explicit approval.
-    ///
-    /// `NetworkEgress` answers false even though a fetch mutates nothing
-    /// locally: the developer's data leaving the machine is the consequential
-    /// act, and it cannot be undone once it has happened.
-    pub fn is_auto_approvable(self) -> bool {
-        matches!(self, ToolClass::ReadOnly)
-    }
-}
-
-/// Built-in tools that send data off the machine.
-///
-/// This list names egress, not read/write, so it does not duplicate the
-/// classification that `Tool::is_read_only()` already carries. Adding a tool
-/// here is the only way to declare local-egress intent for a built-in.
-pub const NETWORK_EGRESS_TOOLS: &[&str] = &["web_fetch", "github_ops"];
-
-/// Classify a tool from its own declared capability plus its provenance.
-///
-/// Order matters. Egress is checked first because a tool can be read-only in
-/// the local sense and still exfiltrate: `web_fetch` mutates nothing on disk.
-/// Anything arriving from outside the binary — an MCP server, a plugin, a
-/// feature-gated remote surface such as the browser — is treated as egress
-/// because its blast radius is not knowable from here.
-pub fn classify(tool: &Arc<dyn Tool>, provenance: ToolProvenance) -> ToolClass {
-    let name = tool.name();
-
-    if NETWORK_EGRESS_TOOLS.contains(&name) {
-        return ToolClass::NetworkEgress;
-    }
-
-    match provenance {
-        ToolProvenance::Mcp | ToolProvenance::Plugin | ToolProvenance::FeatureGated => {
-            return ToolClass::NetworkEgress;
-        }
-        ToolProvenance::BuiltIn => {}
-    }
-
-    if tool.is_read_only() {
-        ToolClass::ReadOnly
-    } else {
-        ToolClass::Mutating
-    }
-}
-
-// StubTool moved to tests.rs — not needed in production code.

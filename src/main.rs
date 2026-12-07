@@ -169,14 +169,14 @@ async fn run_approvals(
             held::resumable(cfg, &build_session_service(cfg).await?).await?;
             let (model, provider, model_name) = resolve_model(cfg)?;
             let runtime_tools = resolve_runtime_tools(cfg).await;
-            let confirmation = governed_run_config(cfg, &runtime_tools);
+            let run_config = governed_run_config(cfg, &runtime_tools);
             let agent = build_single_agent_with_tools(
                 model,
                 runtime_tools.tools(),
                 Duration::from_secs(cfg.tool_timeout_secs),
                 Some(cfg),
             )?;
-            let run_config = holding_run_config(confirmation, headless_options.always_approve);
+            let run_config = holding_run_config(run_config, headless_options.always_approve);
             let runner = build_runner_with_run_config(agent, cfg, Some(run_config)).await?;
             // An empty prompt continues the session without a new message.
             run_headless(
@@ -542,14 +542,14 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
                 }),
             );
             let runtime_tools = resolve_runtime_tools(&cfg).await;
-            let tool_confirmation = governed_run_config(&cfg, &runtime_tools);
+            let run_config = governed_run_config(&cfg, &runtime_tools);
             let agent = build_single_agent_with_tools(
                 model,
                 runtime_tools.tools(),
                 Duration::from_secs(cfg.tool_timeout_secs),
                 Some(&cfg),
             )?;
-            let run_config = holding_run_config(tool_confirmation, headless_options.always_approve);
+            let run_config = holding_run_config(run_config, headless_options.always_approve);
             let runner = build_runner_with_run_config(agent, &cfg, Some(run_config)).await?;
             let retrieval = retrieval_service
                 .as_deref()
@@ -573,7 +573,7 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
         }
         Commands::Chat => {
             let runtime_tools = resolve_runtime_tools(&cfg).await;
-            let tool_confirmation = governed_run_config(&cfg, &runtime_tools);
+            let run_config = governed_run_config(&cfg, &runtime_tools);
             let retrieval = retrieval_service
                 .as_ref()
                 .context("retrieval service should be initialized for chat command")?
@@ -582,7 +582,7 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
                 cfg.clone(),
                 retrieval,
                 runtime_tools,
-                tool_confirmation,
+                run_config,
                 &telemetry,
             )
             .await?;
@@ -617,7 +617,7 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
                 &runtime_tools,
                 &format!("workflow.{}", workflow_mode_label(mode)),
             );
-            let tool_confirmation = governed_run_config(&cfg, &runtime_tools);
+            let run_config = governed_run_config(&cfg, &runtime_tools);
             let agent = build_workflow_agent(
                 mode,
                 model,
@@ -626,7 +626,7 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
                 Duration::from_secs(cfg.tool_timeout_secs),
                 Some(&cfg),
             )?;
-            let runner = build_runner_with_run_config(agent, &cfg, Some(tool_confirmation)).await?;
+            let runner = build_runner_with_run_config(agent, &cfg, Some(run_config)).await?;
             let retrieval = retrieval_service
                 .as_deref()
                 .context("retrieval service should be initialized for workflow command")?;
@@ -733,7 +733,7 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
                 )?;
                 let (model, resolved_provider, model_name) = resolve_model(&agent_cfg)?;
                 let runtime_tools = resolve_runtime_tools(&agent_cfg).await;
-                let confirmation = governed_run_config(&agent_cfg, &runtime_tools);
+                let run_config = governed_run_config(&agent_cfg, &runtime_tools);
                 let agent = build_single_agent_with_tools(
                     model,
                     runtime_tools.tools(),
@@ -741,7 +741,7 @@ async fn run_cli(mut cli: Cli) -> Result<()> {
                     Some(&agent_cfg),
                 )?;
                 let runner =
-                    build_runner_with_run_config(agent, &agent_cfg, Some(confirmation)).await?;
+                    build_runner_with_run_config(agent, &agent_cfg, Some(run_config)).await?;
                 let retrieval = retrieval_service
                     .as_deref()
                     .context("retrieval service should be initialized for agents run")?;
@@ -1758,17 +1758,17 @@ async fn run_supervised_worker(
 
     let result: Result<()> = async {
         let runtime_tools = resolve_runtime_tools(cfg).await;
-        let mut confirmation = governed_run_config(cfg, &runtime_tools);
+        let mut run_config = governed_run_config(cfg, &runtime_tools);
         // Nobody is at a worker's terminal: a call that needs approval is held
         // for a person instead of refused, unless --always-approve answers it.
-        confirmation = holding_run_config(confirmation, always_approve);
+        run_config = holding_run_config(run_config, always_approve);
         let session_service = build_session_service(cfg).await?;
         ensure_session_exists(&session_service, cfg).await?;
         let (runner, provider, model) = build_single_runner_for_chat(
             cfg,
             session_service,
             &runtime_tools,
-            &confirmation,
+            &run_config,
             telemetry,
         )
         .await?;

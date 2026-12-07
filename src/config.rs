@@ -63,10 +63,10 @@ pub struct RuntimeConfig {
     /// The embedder the RAG index is built and searched with.
     pub rag_embedder: RagEmbedder,
     pub tool_confirmation_mode: ToolConfirmationMode,
-    /// The mode a session starts in under the governed core: `--mode`, else the
+    /// The mode a session starts in: `--mode`, else the
     /// profile's `mode`. `None` derives it from `tool_confirmation_mode`.
     pub mode: Option<crate::governance::WorkMode>,
-    /// The governed core's OS sandbox: profile `[sandbox]` plus this run's grants.
+    /// The OS sandbox `bash` runs in: profile `[sandbox]` plus this run's grants.
     pub sandbox: crate::governance::sandbox::SandboxSettings,
     /// `--allow-unsandboxed`: a run with nobody to ask may retry on the host.
     pub allow_unsandboxed: bool,
@@ -82,7 +82,7 @@ pub struct RuntimeConfig {
     /// Deprecated settings this run uses, each with its replacement; they work
     /// in 2.2 and go in 3.0.
     pub deprecated_settings: Vec<String>,
-    /// The governed core's approval reviewer: profile `[reviewer]` plus
+    /// The approval reviewer: profile `[reviewer]` plus
     /// `--reviewer`, `--reviewer-provider` and `--reviewer-model`.
     pub reviewer: crate::governance::reviewer::ReviewerSettings,
     pub require_confirm_tool: Vec<String>,
@@ -150,12 +150,11 @@ pub struct ProfileConfig {
     /// `openai`, `gemini`.
     pub rag_embedder: Option<RagEmbedder>,
     pub tool_confirmation_mode: Option<ToolConfirmationMode>,
-    /// The mode sessions start in under the governed core (`read_only`, `plan`,
-    /// `ask`, `auto`).
+    /// The mode sessions start in (`read_only`, `plan`, `ask`, `auto`).
     pub mode: Option<crate::governance::WorkMode>,
-    /// The governed core's OS sandbox (`[profiles.<name>.sandbox]`).
+    /// The OS sandbox `bash` runs in (`[profiles.<name>.sandbox]`).
     pub sandbox: Option<crate::governance::sandbox::SandboxSettings>,
-    /// The governed core's approval reviewer (`[profiles.<name>.reviewer]`),
+    /// The approval reviewer (`[profiles.<name>.reviewer]`),
     /// off unless turned on.
     pub reviewer: Option<crate::governance::reviewer::ReviewerSettings>,
     #[serde(default)]
@@ -1863,7 +1862,7 @@ pub fn display_session_db_url(cfg: &RuntimeConfig) -> String {
 /// Map the string-keyed `hooks` table from agent configuration onto typed hook
 /// points, discarding unknown keys with a warning rather than failing the whole
 /// configuration load.
-fn resolve_agent_hooks(
+pub(crate) fn resolve_agent_hooks(
     raw: &HashMap<String, Vec<HookConfig>>,
 ) -> HashMap<crate::hooks::HookPoint, Vec<HookConfig>> {
     use crate::hooks::HookPoint;

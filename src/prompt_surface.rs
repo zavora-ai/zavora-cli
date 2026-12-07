@@ -163,10 +163,10 @@ mod tests {
 
     #[test]
     fn a_registered_name_is_not_a_phantom() {
-        let surface = PromptSurface::from_names(["fs_read", "memory_agent"]);
+        let surface = PromptSurface::from_names(["read_file", "memory_agent"]);
         let prompt = "\
 Tools:
-- fs_read: Read a file
+- read_file: Read a file
 - memory_agent: Recall user preferences
 ";
         assert_eq!(surface.audit(prompt), vec![]);
@@ -174,9 +174,9 @@ Tools:
 
     #[test]
     fn an_unregistered_name_is_reported() {
-        let surface = PromptSurface::from_names(["fs_read"]);
+        let surface = PromptSurface::from_names(["read_file"]);
         let prompt = "\
-- fs_read: Read a file
+- read_file: Read a file
 - sequential_agent: Create plans and execute steps
 ";
         let phantoms = surface.audit(prompt);
@@ -200,7 +200,7 @@ RULES:
     /// stripped, silently removing the shell from the model's context.
     #[test]
     fn capitalized_documentary_bullets_are_not_phantoms() {
-        let surface = PromptSurface::from_names(["fs_read"]);
+        let surface = PromptSurface::from_names(["read_file"]);
         let prompt = "\
 <system_context>
 - Operating System: macos
@@ -225,7 +225,7 @@ RULES:
     /// registered tool and agent actually looks like.
     #[test]
     fn lowercase_identifiers_are_still_audited() {
-        let surface = PromptSurface::from_names(["fs_read"]);
+        let surface = PromptSurface::from_names(["read_file"]);
         let phantoms = surface.audit("- quality_agent: Verify work\n");
         assert_eq!(phantoms.len(), 1);
         assert_eq!(phantoms[0].name, "quality_agent");
@@ -244,7 +244,7 @@ RULES:
 
     #[test]
     fn assert_no_phantoms_reports_every_offender() {
-        let surface = PromptSurface::from_names(["fs_read"]);
+        let surface = PromptSurface::from_names(["read_file"]);
         let prompt = "- a_agent: one\n- b_agent: two\n";
         let error = surface.assert_no_phantoms(prompt).unwrap_err();
         let names = error

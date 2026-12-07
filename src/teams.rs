@@ -611,11 +611,8 @@ pub async fn build_team(
         Duration::from_secs(cfg.tool_timeout_secs),
         candidates.iter().map(|agent| agent.name.clone()).collect(),
     )?;
-    let member_tools = runtime_tools
-        .tools()
-        .iter()
-        .filter(|tool| !crate::governed::is_replaced_tool(tool.name()))
-        .cloned()
+    let member_tools = crate::governed::avoid_harness_names(runtime_tools.tools().to_vec())
+        .into_iter()
         .chain(harness.tools())
         .collect::<Vec<_>>();
     let mut bindings = Vec::new();

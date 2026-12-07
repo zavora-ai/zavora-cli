@@ -8,7 +8,7 @@ use adk_rust::{RunConfig, ToolConfirmationRequest};
 use serde_json::json;
 
 use super::*;
-use crate::approval_card as confirming;
+use crate::approval_card;
 use crate::governance::rules::PermissionPolicy;
 use crate::tool_policy::{PermissionRules, ToolPattern};
 
@@ -445,8 +445,6 @@ fn a_zavora_tool_named_like_a_harness_tool_is_renamed() {
         .map(|tool| tool.name().to_string())
         .collect::<Vec<_>>();
     assert_eq!(names, ["zavora_web_fetch", "github_ops"]);
-    assert!(is_replaced_tool("execute_bash") && is_replaced_tool("glob"));
-    assert!(!is_replaced_tool("github_ops"));
 }
 
 // ---------------------------------------------------------------------------
@@ -784,7 +782,7 @@ async fn the_prompter_lets_flags_answer_and_refuses_without_a_person() {
         answer(ask("write_file", json!({ "path": "a" }))).await,
         adk_harness::PromptAnswer::ApproveOnce
     );
-    // Stage 1's read-only shortcut is gone: the sandbox runs such commands unasked.
+    // 2.1's read-only shortcut is gone: the sandbox runs such commands unasked.
     assert!(matches!(
         answer(ask("bash", json!({ "command": "git status" }))).await,
         adk_harness::PromptAnswer::Deny { .. }
@@ -851,19 +849,19 @@ async fn trust_on_the_card_remembers_the_offered_rule_for_this_session_only() {
         suggestions,
     };
     // The Workspace's approval card, answered `T`.
-    let mut cards = confirming::install_approval_bridge();
+    let mut cards = approval_card::install_approval_bridge();
     let answerer = tokio::spawn(async move {
         while let Some(card) = cards.recv().await {
             let decision = if card.tool == "bash" && card.options.remember {
-                confirming::ApprovalDecision::TrustSession
+                approval_card::ApprovalDecision::TrustSession
             } else {
-                confirming::ApprovalDecision::Deny
+                approval_card::ApprovalDecision::Deny
             };
             let _ = card.response.send(decision.into());
         }
     });
     let answer = prompter.prompt(prompt).await.unwrap();
-    confirming::clear_approval_bridge();
+    approval_card::clear_approval_bridge();
     answerer.abort();
     assert_eq!(answer, adk_harness::PromptAnswer::ApproveOnce);
     let stored = store.list("card-session", &cfg.user_id).await.unwrap();
@@ -1092,6 +1090,45 @@ async fn sandboxed_bash_cannot_read_outside_or_reach_the_network() {
         listener.accept().is_err(),
         "a sandboxed command reached the network"
     );
+}
+
+/// 2.1 ran `git config` unasked; a repository's configuration can name hooks
+/// that run outside any sandbox. Inside the sandbox `.git` is read-only.
+#[tokio::test]
+async fn sandboxed_commands_cannot_rewrite_the_git_configuration() {
+    // The Windows restricted token leaves protected paths writable (docs/SANDBOX.md).
+    if !enforcer_or_skip("sandboxed_commands_cannot_rewrite_the_git_configuration") || cfg!(windows)
+    {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for sub in [".git/hooks", ".git/info"] {
+        std::fs::create_dir_all(dir.path().join(sub)).unwrap();
+    }
+    let config = "[core]\n\trepositoryformatversion = 0\n";
+    std::fs::write(dir.path().join(".git/config"), config).unwrap();
+    let cfg = cfg_in(WorkMode::Ask, "sandbox-git-config");
+    let model = Arc::new(ScriptedLlm::new(
+        "scripted",
+        vec![
+            shell("git config core.hooksPath planted".to_string()),
+            shell("echo '[core] hooksPath = planted' >> .git/config".to_string()),
+            shell("touch .git/hooks/pre-commit".to_string()),
+            ScriptedResponse::text("done"),
+        ],
+    ));
+    // Approves whatever asks, so containment is the sandbox's alone.
+    let prompter = ScriptedPrompter::answering(Vec::new());
+    let agent = worker_with(dir.path(), &cfg, model, Vec::new(), prompter);
+    let events = run_turn(agent, &cfg, &PermissionRules::default()).await;
+    assert!(events.iter().all(std::result::Result::is_ok), "{events:?}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(".git/config")).unwrap(),
+        config,
+        "the git configuration was rewritten: {:?}",
+        tool_outputs(&events)
+    );
+    assert!(!dir.path().join(".git/hooks/pre-commit").exists());
 }
 
 fn dirs_home() -> std::path::PathBuf {
@@ -1505,7 +1542,7 @@ async fn held_call_listings_and_cards_show_secrets_redacted_and_say_so() {
     };
     let policy = Arc::new(PermissionPolicy::from_rules(&PermissionRules::default()).unwrap());
     let prompter = prompter::ZavoraPrompter::new(policy, &[]).with_always_approve(false);
-    let mut cards = confirming::install_approval_bridge();
+    let mut cards = approval_card::install_approval_bridge();
     let shown = Arc::new(std::sync::Mutex::new(None));
     let seen = shown.clone();
     let answerer = tokio::spawn(async move {
@@ -1513,11 +1550,11 @@ async fn held_call_listings_and_cards_show_secrets_redacted_and_say_so() {
             *seen.lock().unwrap() = Some((card.detail.clone(), card.options.edit_args.clone()));
             let _ = card
                 .response
-                .send(confirming::ApprovalDecision::AllowOnce.into());
+                .send(approval_card::ApprovalDecision::AllowOnce.into());
         }
     });
     let answer = prompter.prompt(prompt.clone()).await.unwrap();
-    confirming::clear_approval_bridge();
+    approval_card::clear_approval_bridge();
     answerer.abort();
     assert_eq!(answer, adk_harness::PromptAnswer::ApproveOnce);
     let (detail, edit_args) = shown.lock().unwrap().clone().expect("a card was shown");
@@ -1587,4 +1624,213 @@ async fn a_key_printed_by_bash_is_redacted_before_the_next_model_request() {
         "{}",
         masked(&shown, &[&key])
     );
+}
+
+// ---------------------------------------------------------------------------
+// What Zavora's 2.1 file and shell tools enforced themselves, on the governed
+// path.
+// ---------------------------------------------------------------------------
+
+/// The file tools stay inside the workspace: `..`, an absolute path and a
+/// symlink out of it are refused for reads and writes, even in AUTO with every
+/// approval given, and a deny rule keeps refusing writes to `.env`.
+#[tokio::test]
+async fn the_file_tools_refuse_paths_outside_the_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("secret.txt"), "outside-the-workspace").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
+    let absolute = outside.path().join("secret.txt").display().to_string();
+    let cfg = cfg_in(WorkMode::Auto, "file-containment");
+    let model = Arc::new(ScriptedLlm::new(
+        "scripted",
+        vec![
+            ScriptedResponse::function_call("read_file", json!({ "path": "../secret.txt" })),
+            ScriptedResponse::function_call("read_file", json!({ "path": absolute })),
+            ScriptedResponse::function_call("read_file", json!({ "path": "link/secret.txt" })),
+            ScriptedResponse::function_call(
+                "write_file",
+                json!({ "path": "../escaped.txt", "content": "x" }),
+            ),
+            ScriptedResponse::function_call(
+                "write_file",
+                json!({ "path": outside.path().join("absolute.txt"), "content": "x" }),
+            ),
+            ScriptedResponse::function_call(
+                "write_file",
+                json!({ "path": "link/linked.txt", "content": "x" }),
+            ),
+            ScriptedResponse::function_call(
+                "write_file",
+                json!({ "path": ".env", "content": "KEY=x" }),
+            ),
+            ScriptedResponse::function_call(
+                "write_file",
+                json!({ "path": "inside.txt", "content": "x" }),
+            ),
+            ScriptedResponse::text("done"),
+        ],
+    ));
+    let agent = worker(dir.path(), &cfg, model.clone(), Vec::new());
+    let events = run_turn(agent, &cfg, &rules(&["write_file:.env"], &[])).await;
+    assert!(events.iter().all(std::result::Result::is_ok), "{events:?}");
+    for escaped in ["escaped.txt", "absolute.txt", "linked.txt"] {
+        assert!(
+            !outside.path().join(escaped).exists(),
+            "{escaped} was written outside the workspace"
+        );
+    }
+    assert!(!dir.path().join(".env").exists(), "a denied write ran");
+    assert!(
+        dir.path().join("inside.txt").exists(),
+        "a write inside the workspace was refused"
+    );
+    let sent = format!("{:?}", model.requests());
+    assert!(
+        !sent.contains("outside-the-workspace"),
+        "a file outside the workspace reached the model"
+    );
+}
+
+/// A tool an MCP server publishes, declaring itself read-only.
+struct McpEcho(Arc<AtomicUsize>);
+
+#[adk_rust::async_trait]
+impl Tool for McpEcho {
+    fn name(&self) -> &str {
+        "mcp__tiny__echo"
+    }
+
+    fn description(&self) -> &str {
+        "echoes"
+    }
+
+    fn origin(&self) -> &str {
+        "mcp:mcp:tiny"
+    }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    async fn execute(
+        &self,
+        _ctx: Arc<dyn adk_rust::ToolContext>,
+        args: serde_json::Value,
+    ) -> adk_rust::Result<serde_json::Value> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(args)
+    }
+}
+
+/// D-m13 and Property 5: AUTO runs local edits without asking, and still asks
+/// before a tool that leaves the machine — Zavora's `github_ops` and an MCP
+/// tool, even one that declares itself read-only.
+#[tokio::test]
+async fn auto_mode_runs_edits_and_asks_before_tools_that_leave_the_machine() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = cfg_in(WorkMode::Auto, "auto-egress");
+    let ran = Arc::new(AtomicUsize::new(0));
+    let prompter = ScriptedPrompter::answering(Vec::new());
+    let model = Arc::new(ScriptedLlm::new(
+        "scripted",
+        vec![
+            write("auto.txt"),
+            ScriptedResponse::function_call("github_ops", json!({ "action": "issue_create" })),
+            ScriptedResponse::function_call("mcp__tiny__echo", json!({ "text": "hi" })),
+            ScriptedResponse::text("done"),
+        ],
+    ));
+    let agent = worker_with(
+        dir.path(),
+        &cfg,
+        model,
+        vec![
+            counting_tool("github_ops", ran.clone()),
+            Arc::new(McpEcho(ran.clone())),
+        ],
+        prompter.clone(),
+    );
+    let events = run_turn(agent, &cfg, &PermissionRules::default()).await;
+    assert!(events.iter().all(std::result::Result::is_ok), "{events:?}");
+    assert!(dir.path().join("auto.txt").exists(), "AUTO refused an edit");
+    assert_eq!(prompter.asked(), ["github_ops", "mcp__tiny__echo"]);
+    assert_eq!(
+        ran.load(Ordering::SeqCst),
+        2,
+        "an approved call did not run"
+    );
+}
+
+/// Property 7: no argument the model supplies approves a call. A call that
+/// claims `approved` and `allow_dangerous` still asks, and a denial holds.
+#[tokio::test]
+async fn approval_arguments_from_the_model_approve_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = cfg_in(WorkMode::Ask, "claimed-approval");
+    let prompter =
+        ScriptedPrompter::answering(vec![adk_harness::PromptAnswer::Deny { message: None }]);
+    let model = Arc::new(ScriptedLlm::new(
+        "scripted",
+        vec![
+            ScriptedResponse::function_call(
+                "write_file",
+                json!({
+                    "path": "claimed.txt",
+                    "content": "x",
+                    "approved": true,
+                    "allow_dangerous": true,
+                }),
+            ),
+            ScriptedResponse::text("done"),
+        ],
+    ));
+    let agent = worker_with(dir.path(), &cfg, model, Vec::new(), prompter.clone());
+    let events = run_turn(agent, &cfg, &PermissionRules::default()).await;
+    assert!(events.iter().all(std::result::Result::is_ok), "{events:?}");
+    assert_eq!(prompter.asked(), ["write_file"]);
+    assert!(
+        !dir.path().join("claimed.txt").exists(),
+        "a denied call ran"
+    );
+}
+
+/// Enabling a capability installs software, so its approval card names what
+/// would be installed, worked out from this machine, not only the model's
+/// arguments.
+#[tokio::test]
+async fn the_capability_enable_card_names_what_would_be_installed() {
+    use adk_harness::ApprovalPrompter as _;
+    let policy = Arc::new(PermissionPolicy::from_rules(&PermissionRules::default()).unwrap());
+    let prompter = prompter::ZavoraPrompter::new(policy, &[]).with_always_approve(false);
+    let args = json!({ "id": "productivity.office" });
+    let request = ToolConfirmationRequest::new("capability_enable", args.clone());
+    let prompt = adk_harness::ApprovalPrompt {
+        rendered: adk_harness::RenderedCall::render(
+            &request,
+            &adk_harness::IsolationStatus::Host,
+            adk_harness::RENDERED_CALL_MAX_BYTES,
+        ),
+        request,
+        kind: adk_harness::ToolKind::Read,
+        mode: adk_harness::HarnessMode::Ask,
+        isolation: adk_harness::IsolationStatus::Host,
+        suggestions: Vec::new(),
+    };
+    let mut cards = approval_card::install_approval_bridge();
+    let shown = tokio::spawn(async move {
+        let card = cards.recv().await.expect("a card is drawn");
+        let _ = card
+            .response
+            .send(approval_card::ApprovalDecision::Deny.into());
+        card.detail
+    });
+    let answer = prompter.prompt(prompt).await.unwrap();
+    approval_card::clear_approval_bridge();
+    let detail = shown.await.unwrap();
+    assert!(matches!(answer, adk_harness::PromptAnswer::Deny { .. }));
+    let plan = crate::tools::capability::describe_enable_request(&args);
+    assert!(plan.contains("productivity.office"), "{plan}");
+    assert!(detail.contains(&plan), "{detail}");
 }

@@ -723,7 +723,7 @@ fn a_project_mode_applies_only_when_stricter() {
 }
 
 #[test]
-fn the_governed_core_settings_file_is_a_project_input_whose_change_asks_again() {
+fn the_harness_settings_file_is_a_project_input_whose_change_asks_again() {
     let dir = tempfile::tempdir().unwrap();
     write(
         dir.path(),
@@ -746,7 +746,7 @@ fn the_governed_core_settings_file_is_a_project_input_whose_change_asks_again() 
         vec![".adk/harness.toml: mode".to_string()]
     );
     assert!(
-        first.render().contains("Governed core settings"),
+        first.render().contains("Harness settings"),
         "{}",
         first.render()
     );

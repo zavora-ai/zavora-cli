@@ -219,8 +219,8 @@ zavora-cli --approve-tool "mcp:docs:*" ask "Search the docs for the release date
 
 `zavora-cli mcp serve` gives an MCP client the harness's file and shell tools
 and Zavora's built-in tools. Each MCP session gets a harness worker, whose mode
-decides each call; the client's arguments never approve anything (`approved`
-and `allow_dangerous` are removed). A call that needs approval is asked through
+decides each call; the client's arguments never approve anything
+([`MCP_TOOLSET_MANAGER.md`](MCP_TOOLSET_MANAGER.md#server-mode-mcp-serve)). A call that needs approval is asked through
 MCP elicitation when the client supports it, held for `zavora-cli approvals`
 otherwise, and approved by `--always-approve` or a matching `--approve-tool` the
 server was started with ([`MCP_TOOLSET_MANAGER.md`](MCP_TOOLSET_MANAGER.md)).

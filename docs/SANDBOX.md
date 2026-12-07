@@ -44,7 +44,7 @@ In BUILD, a sandboxed command runs without a prompt, because the sandbox, not a
 reading of the command, decides what it can touch: it can change the workspace
 (as BUILD allows edits after asking, and the folder is under version control),
 but not your protected paths, your home directory or the network. This replaces
-Stage 1's list of read-only commands. A command still asks when:
+2.1's list of read-only commands. A command still asks when:
 
 | Situation | Why |
 |---|---|

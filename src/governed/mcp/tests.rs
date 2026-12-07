@@ -244,6 +244,31 @@ async fn approve_tool_answers_the_mode_without_holding() {
     assert!(mcp.pending().await.unwrap().is_empty());
 }
 
+/// An `always_ask` rule holds a client's call in every mode, even when
+/// `--approve-tool` names the tool: a standing rule never answers an ask
+/// rule. `--always-approve` answers it.
+#[tokio::test]
+async fn ask_rules_hold_client_calls_until_always_approve_answers_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = cfg_in(WorkMode::Auto, "ask-rule");
+    cfg.permission_rules = PermissionRules {
+        always_ask: vec![ToolPattern("write_file".to_string())],
+        ..PermissionRules::default()
+    };
+    cfg.approve_tool = vec!["write_file".to_string()];
+    let args = json!({ "path": "asked.txt", "content": "x" });
+
+    let mcp = server(dir.path(), &cfg);
+    let (text, failed) = mcp.call("write_file", args.clone(), false).await;
+    assert!(failed && text.contains("held as number 1"), "{text}");
+    assert!(!dir.path().join("asked.txt").exists(), "a held call ran");
+
+    let mcp = GovernedMcpServer::new_in(&cfg, dir.path().to_path_buf(), true).unwrap();
+    let (text, failed) = mcp.call("write_file", args, false).await;
+    assert!(!failed, "{text}");
+    assert!(dir.path().join("asked.txt").exists());
+}
+
 /// A key-shaped value made at run time.
 fn generated_key(seed: u64) -> String {
     const ALNUM: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";

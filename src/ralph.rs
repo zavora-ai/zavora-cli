@@ -48,13 +48,13 @@ pub async fn run_ralph(
     let mut cfg = cfg.clone();
     cfg.always_approve |= always_approve;
     let cfg = &cfg;
-    let confirmation = crate::runner::governed_run_config(cfg, &runtime_tools);
+    let run_config = crate::runner::governed_run_config(cfg, &runtime_tools);
     let session_service = crate::session::build_session_service(cfg).await?;
     let (runner, worker_provider, worker_model) = crate::runner::build_single_runner_for_chat(
         cfg,
         session_service,
         &runtime_tools,
-        &confirmation,
+        &run_config,
         telemetry,
     )
     .await?;

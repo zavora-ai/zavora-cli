@@ -37,8 +37,9 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
 
 ### Added
 
-- The governed core: the worker runs as ADK-Rust's harness agent at the root
-  of Zavora's runner, with the harness's `read_file`, `write_file`,
+- Every tool call passes ADK-Rust's governed tool path. The worker runs as
+  ADK-Rust's harness agent at the root of Zavora's runner, with the harness's
+  `read_file`, `write_file`,
   `edit_file`, `apply_patch`, `glob`, `grep` and `bash` in place of Zavora's
   file and shell tools. Specialists, configured subagents, `time_agent`,
   `memory_agent` and `plan_work` are harness delegates whose calls are governed
@@ -66,7 +67,7 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
   `.zavora/`, `.agents/`, `.mcp.json` and the harness's protected paths
   read-only, no network unless allowed. Sandboxed commands run without asking in
   BUILD (on Linux once the project has every top-level protected path, which
-  `/sandbox` and `doctor` name) and run read-only in PLAN; Stage 1's read-only
+  `/sandbox` and `doctor` name) and run read-only in PLAN; 2.1's read-only
   command list no longer applies. Without a working sandbox the worker has no `bash` unless
   `--no-sandbox` or `[sandbox] enabled = false`. A retry on the host has its own
   approval card and is never answered by `--always-approve` alone
@@ -260,11 +261,9 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
 
 ### Changed
 
-- The governed core is the only build: the `governed-core` cargo feature is
-  removed and its dependencies (`adk-harness`, `adk-devtools`, `adk-sandbox`
-  with its native enforcers, rmcp elicitation) are always built.
-  `--no-default-features` now builds without semantic search, the bundled
-  office MCP servers and RAG only.
+- `adk-harness`, `adk-devtools`, `adk-sandbox` with its native enforcers and
+  rmcp elicitation are always built. `--no-default-features` builds without
+  semantic search, the bundled office MCP servers and RAG.
 - `--always-approve` answers every call that needs approval instead of trusting
   every tool for the process: deny rules, PLAN and READ-ONLY still refuse, the
   sandbox stays on, and a retry on the host also needs `--allow-unsandboxed`.
@@ -276,14 +275,18 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
   matcher `mcp:server:*` also matches the tools' provider-safe aliases.
 - Imported agent definitions map `Read`, `Write`, `Edit` and `Bash` to
   `read_file`, `write_file`, `edit_file` and `bash`.
+- A tool named like a harness tool is renamed `zavora_<name>` for every agent:
+  Zavora's `web_fetch` becomes `zavora_web_fetch`, and an MCP tool that
+  `tool_aliases` names `grep` becomes `zavora_grep`. Rules naming `web_fetch`
+  need the new name.
 - `/tools` lists the harness's file and shell tools and the session's starting
   mode instead of per-tool confirmation decisions.
 - The first-run setup and `zavora-cli setup` end with how Zavora asks before it
   acts on this machine; `doctor` and `/sandbox` say what to install when no
   sandbox works (bubblewrap on Linux, Git for Windows' `sh` on Windows).
-- CI runs the whole suite with bubblewrap on Linux; the `sandbox-linux`,
-  `integration` (formerly `governed-integration`) and `windows` jobs run the
-  same tests without a feature flag.
+- CI runs the whole suite with bubblewrap on Linux; the `sandbox-linux` job
+  requires a working enforcer, the `integration` job runs the process-level
+  tests, and the `windows` job builds and tests the restricted-token sandbox.
 - rmcp is required at 3.12 or later (the first release with server-side
   elicitation); `Cargo.lock` already resolved 3.12.0.
 - `--provider`, `ZAVORA_PROVIDER` and the profile's `provider` choose the
@@ -306,8 +309,7 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
 - The prompt limit is 256,000 characters by default and configurable with
   `--max-prompt-chars`, `ZAVORA_MAX_PROMPT_CHARS`, or `max_prompt_chars`
   (`0` removes it). An oversized prompt exits with code 42.
-- Every global flag has help text, and the shell denylist error no longer
-  suggests an override the agent cannot use.
+- Every global flag has help text.
 - A deny or ask pattern whose content has a `*` before its end (for example
   `fs_read:*.env`) is refused when the configuration loads, with exit code `42`
   and an error naming the rule, instead of being matched by Zavora's own glob.
@@ -347,24 +349,33 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
 
 ### Removed
 
-- The `governed-core` cargo feature (the governed core is always built).
-- `mcp serve`'s server-side approval layer (`McpServePolicy`); the governed
-  `mcp serve` is the only one.
-- Zavora's approval wrapper around every tool, its process-wide trust and
-  headless state, and its approval handler for teams; the read-only shell
-  command list; `execute_bash`'s `approved` and `allow_dangerous` and
-  `capability_enable`'s `approved` arguments; `fs_write`'s `append` and `patch`
-  modes. The old file and shell tool modules remain in the source until they
-  are deleted, unused at run time.
+- Zavora's own approval layer: the approval wrapper around every tool, its
+  process-wide trust and headless state, the approval handler for teams,
+  `mcp serve`'s server-side approval policy, and the shell's command
+  validators and read-only command list. Every call is decided on the
+  governed tool path instead.
+- Zavora's file and shell tools `fs_read`, `fs_write`, `file_edit`,
+  `execute_bash`, `glob` and `grep`, replaced by the harness's; with them
+  `execute_bash`'s `approved` and `allow_dangerous` arguments and `fs_write`'s
+  `append` and `patch` modes. `capability_enable`'s `approved` argument is gone
+  too.
+- The `sandbox` cargo feature and its `sandbox_exec` code-execution tool:
+  `bash` runs commands in the OS sandbox, which every build includes.
+  `cargo install zavora-cli --features sandbox` now fails with an unknown
+  feature.
 
 ### Documentation
 
-- Added `docs/SAFETY_CHANGES_2.2.md`; `docs/GOVERNED_CORE.md` describes how
-  every tool call is decided; PERMISSIONS, MODES, SANDBOX, TEAMS, SUBAGENTS,
-  HEADLESS, SERVER_MODE, MCP_TOOLSET_MANAGER, TUI, REFERENCE, SECURITY_HARDENING,
-  DISTRIBUTION (runtime requirements per OS), the capability matrix, README,
-  QUICKSTART and the migration guide describe the one build.
-
+- Added `docs/SAFETY_CHANGES_2.2.md` (what changed for 2.1 users),
+  `docs/GOVERNED_CORE.md` (how every tool call is decided, tool names before
+  and after) and `docs/MODES.md` (modes, standing approvals); PERMISSIONS,
+  SANDBOX, TEAMS, SUBAGENTS, HEADLESS, SERVER_MODE, MCP_TOOLSET_MANAGER, TUI,
+  REFERENCE, SECURITY_HARDENING, FOLDER_TRUST, DISTRIBUTION (runtime
+  requirements per OS), the capability matrix, README, QUICKSTART and the
+  migration guide describe the governed tool path.
+- `scripts/check_docs.sh` also fails when a document names a removed tool,
+  flag or argument outside the migration, safety-changes and reference
+  documents.
 - Added `docs/RAG.md` (commands, which files are indexed, embedders, store
   locations and folder trust, the agent tool, what leaves the machine, limits,
   migrating from `retrieval_backend`); README, QUICKSTART, REFERENCE and
@@ -381,9 +392,6 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
   path and which patterns deny and ask rules accept.
 - Added `docs/FOLDER_TRUST.md`; the migration guide covers the trust prompt,
   where settings now live, and pre-trusting folders in CI.
-- Added `docs/GOVERNED_CORE.md` (tool names before and after, what changes) and `docs/MODES.md` (modes, standing approvals); PERMISSIONS,
-  REFERENCE, TUI, HEADLESS, SUBAGENTS, FOLDER_TRUST, README, QUICKSTART and the
-  migration guide describe the governed core.
 - Added `docs/APPROVAL_REVIEWER.md` (turning it on, who answers what, what it
   sees, what it can never approve, failure behaviour, cost, its instruction,
   limits); PERMISSIONS (governed evaluation order), MODES, GOVERNED_CORE,
