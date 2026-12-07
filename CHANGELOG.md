@@ -44,8 +44,9 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
   approval card and is never answered by `--always-approve` alone
   (`--allow-unsandboxed` for headless runs). Profile `[sandbox]` (tighten-only
   for projects), `--add-dir`, `--allow-host`, `/sandbox` and a `doctor` line.
-  Edits to `~/.zavora` are refused and edits to project agent, MCP and plugin
-  configuration ask. Repository hooks run inside the sandbox; your own hooks on
+  Edits to `~/.zavora` and to the search index (`.zavora/rag/`) are refused,
+  and edits to project agent, MCP and plugin configuration ask; `rag_search`
+  runs in every mode, as a read-only tool. Repository hooks run inside the sandbox; your own hooks on
   the host. See `docs/SANDBOX.md`.
 - Held calls (governed core): a headless `ask` holds a call that needs approval
   instead of refusing it, lists it in `text`, `json` and `stream-json` output
