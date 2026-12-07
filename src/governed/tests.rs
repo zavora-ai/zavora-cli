@@ -1750,7 +1750,11 @@ async fn an_indented_patch_header_is_a_protected_edit() {
     ));
     assert_eq!(
         sandbox::acted_on(std::path::Path::new("/w/sub"), "../.mcp.json"),
-        std::path::Path::new("/w/.mcp.json").display().to_string()
+        std::path::Path::new("/w/.mcp.json")
+            .components()
+            .collect::<std::path::PathBuf>()
+            .display()
+            .to_string()
     );
 }
 
@@ -2445,7 +2449,12 @@ async fn a_call_runs_only_from_the_directory_it_was_held_in() {
     assert_eq!(listed[0]["directory"], json!(sub.display().to_string()));
     assert_eq!(
         listed[0]["paths"],
-        json!([sub.join("notes.md").display().to_string()])
+        json!([sub
+            .join("notes.md")
+            .components()
+            .collect::<std::path::PathBuf>()
+            .display()
+            .to_string()])
     );
     // One decision would answer both calls, in one directory.
     let error = in_root.record_pending(&scope, &request).await.unwrap_err();
@@ -2956,7 +2965,13 @@ fn nested_project_configuration_is_found_for_the_sandbox() {
     found.sort();
     let mut expected: Vec<String> = ["a/b/.agents", "pkg/.mcp.json", "sub/.zavora"]
         .iter()
-        .map(|path| Path::new(path).display().to_string())
+        .map(|path| {
+            Path::new(path)
+                .components()
+                .collect::<std::path::PathBuf>()
+                .display()
+                .to_string()
+        })
         .collect();
     expected.sort();
     assert_eq!(found, expected);
