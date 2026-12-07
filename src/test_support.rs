@@ -44,6 +44,8 @@ pub(crate) fn base_cfg() -> RuntimeConfig {
         retrieval_max_chunks: 3,
         retrieval_max_chars: 4000,
         retrieval_min_score: 1,
+        rag_store: "project".to_string(),
+        rag_embedder: crate::cli::RagEmbedder::Auto,
         tool_confirmation_mode: ToolConfirmationMode::McpOnly,
         mode: None,
         require_confirm_tool: Vec::new(),

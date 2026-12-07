@@ -205,3 +205,21 @@ always_deny = ["bash:rm -rf*"]
 | `/allow` and `/deny` keep session rules in memory | They write session-scoped standing rules; `/permissions` lists and revokes them |
 | `tool_confirmation_mode = "always"` behaves as `mcp-only` | It asks before every call, reads included |
 
+
+## RAG replaces `retrieval_backend`
+
+`rag ingest` now writes a persistent index under `.zavora/rag/`, and the agent's
+`rag_search` tool searches it; in 2.1 the ingested documents were lost when the
+command exited. The `retrieval_*` settings still work in 2.2 and print a notice:
+
+```bash
+# 2.1
+zavora-cli --retrieval-backend local --retrieval-doc-path docs/knowledge.md chat
+
+# 2.2
+zavora-cli rag ingest docs/knowledge.md
+zavora-cli chat
+```
+
+An index built by a 2.1 `rag ingest` does not exist; ingest again. See
+[`RAG.md`](RAG.md).

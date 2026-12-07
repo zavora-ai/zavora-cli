@@ -58,6 +58,10 @@ pub struct RuntimeConfig {
     pub retrieval_max_chunks: usize,
     pub retrieval_max_chars: usize,
     pub retrieval_min_score: usize,
+    /// Where the RAG index lives: `project`, `user`, or a directory.
+    pub rag_store: String,
+    /// The embedder the RAG index is built and searched with.
+    pub rag_embedder: RagEmbedder,
     pub tool_confirmation_mode: ToolConfirmationMode,
     /// The mode a session starts in under the governed core: `--mode`, else the
     /// profile's `mode`. `None` derives it from `tool_confirmation_mode`.
@@ -118,6 +122,11 @@ pub struct ProfileConfig {
     pub retrieval_max_chunks: Option<usize>,
     pub retrieval_max_chars: Option<usize>,
     pub retrieval_min_score: Option<usize>,
+    /// Where the RAG index lives: `project` (default), `user`, or a directory.
+    pub rag_store: Option<String>,
+    /// The RAG index's embedder: `auto` (default), `lexical`, `local`,
+    /// `openai`, `gemini`.
+    pub rag_embedder: Option<RagEmbedder>,
     pub tool_confirmation_mode: Option<ToolConfirmationMode>,
     /// The mode sessions start in under the governed core (`read_only`, `plan`,
     /// `ask`, `auto`).
@@ -811,8 +820,9 @@ fn sqlite_url_stays_inside(url: &str, workspace: &Path) -> bool {
 /// | An MCP server with the name of a user server | Ignored; the user's definition stays |
 /// | `tool_confirmation_mode`, `mode`, `guardrail_input_mode`, `guardrail_output_mode` | Only when stricter than the user's |
 /// | `session_db_url`, `telemetry_path`, `retrieval_doc_path` | Only when the path stays inside the project |
+/// | `rag_store` | `project`, `user`, or a directory inside the project |
 /// | `permission_rules.always_deny`/`always_ask`, `require_confirm_tool`, `guardrail_terms`, new `mcp_servers` | Added to the user's |
-/// | Everything else (models, providers, budgets, timeouts, retrieval sizes, compaction) | The project's value |
+/// | Everything else (models, providers, budgets, timeouts, retrieval sizes, compaction, `rag_embedder`) | The project's value |
 ///
 /// Returns the merged profile and the keys that were ignored.
 pub fn tighten_project_profile(
@@ -841,6 +851,8 @@ pub fn tighten_project_profile(
         retrieval_max_chunks,
         retrieval_max_chars,
         retrieval_min_score,
+        rag_store,
+        rag_embedder,
         tool_confirmation_mode,
         mode,
         require_confirm_tool,
@@ -884,6 +896,7 @@ pub fn tighten_project_profile(
         retrieval_max_chunks,
         retrieval_max_chars,
         retrieval_min_score,
+        rag_embedder,
         tool_timeout_secs,
         tool_retry_attempts,
         tool_retry_delay_ms,
@@ -960,6 +973,15 @@ pub fn tighten_project_profile(
         }
     }
 
+    if let Some(store) = rag_store {
+        // `project` and `user` name the user's own locations; a directory must
+        // stay inside the project, like every other path a project may set.
+        if matches!(store.as_str(), "project" | "user") || path_stays_inside(&store, workspace) {
+            base.rag_store = Some(store);
+        } else {
+            ignored.push("rag_store".to_string());
+        }
+    }
     if let Some(url) = session_db_url {
         if sqlite_url_stays_inside(&url, workspace) {
             base.session_db_url = Some(url);
@@ -1564,6 +1586,16 @@ pub fn resolve_runtime_config_with_agents(
             .retrieval_min_score
             .or(profile.retrieval_min_score)
             .unwrap_or(1),
+        rag_store: cli
+            .rag_store
+            .clone()
+            .or(profile.rag_store)
+            .filter(|store| !store.trim().is_empty())
+            .unwrap_or_else(|| "project".to_string()),
+        rag_embedder: cli
+            .rag_embedder
+            .or(profile.rag_embedder)
+            .unwrap_or(RagEmbedder::Auto),
         tool_confirmation_mode: cli
             .tool_confirmation_mode
             .or(agent_confirmation_mode(

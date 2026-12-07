@@ -36,6 +36,18 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
 - `.adk/harness.toml` is listed and fingerprinted by folder trust; with the
   governed core its `mode` applies only when stricter and its hooks run only in
   a trusted folder. A project profile's `mode` applies only when stricter.
+- A persistent project RAG index: `rag ingest`, `rag status`, `rag list`,
+  `rag search` and `rag clear`, and the agent's read-only `rag_search` tool over
+  the same index. The index is one SQLite file under `.zavora/rag/` (or
+  `--rag-store user` / a directory), records its embedder's model and
+  dimension and refuses another, re-reads only changed files, and drops files
+  removed from an ingested directory. Results carry path and line range and are
+  marked `stale` when the file changed since. See `docs/RAG.md`.
+- RAG embedders: `lexical` (in process, no key, the default build's default),
+  `local` (`BAAI/bge-small-en-v1.5` on ONNX Runtime, cargo feature
+  `rag-local`), `openai` and `gemini`, chosen with `--rag-embedder`,
+  `ZAVORA_RAG_EMBEDDER` or profile `rag_embedder`. A hosted embedder is used
+  only when selected, never because an index names it.
 
 ### Security
 
@@ -93,6 +105,9 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
 
 ### Fixed
 
+- RAG works end to end: `rag ingest` wrote into an in-memory store that was gone
+  when the process exited, and the agent's RAG tool searched a second, empty
+  in-memory store, so ingested documents were never found.
 - Coding requests keep their tools: the worker no longer chooses tools from
   keywords in the request ("fix the failing test" lost `fs_read`, `fs_write`,
   `file_edit`, and `execute_bash`). Built-in specialists always keep the core
@@ -154,9 +169,25 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
   receiving the project file through `--config-path`.
 - New `zavora-cli trust show|grant|revoke|list`, `--trust`, `/trust`, and a
   folder-trust line in `/status` and `doctor`.
+- The `rag` cargo feature is on by default; it adds only `adk-rag`, whose
+  OpenAI and Gemini embedders reuse crates already linked. `doctor` reports the
+  RAG index instead of the retrieval settings.
+
+### Deprecated
+
+- `retrieval_backend`, `retrieval_doc_path`, `retrieval_max_chunks`,
+  `retrieval_max_chars`, `retrieval_min_score`, their flags and
+  `ZAVORA_RETRIEVAL_*` variables. They still work and print a notice; ingest
+  the document with `zavora-cli rag ingest` instead
+  (`docs/RAG.md#migrating-from-retrieval_backend`).
 
 ### Documentation
 
+- Added `docs/RAG.md` (commands, which files are indexed, embedders, store
+  locations and folder trust, the agent tool, what leaves the machine, limits,
+  migrating from `retrieval_backend`); README, QUICKSTART, REFERENCE and
+  FOLDER_TRUST cover the RAG commands and settings, and
+  `docs/RETRIEVAL_ABSTRACTION.md` is marked deprecated.
 - Added `docs/PERMISSIONS.md` (approval evaluation order) and `docs/REFERENCE.md`
   (every command, flag, environment variable, configuration key, slash command,
   and exit code).
