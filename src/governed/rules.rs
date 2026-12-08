@@ -14,7 +14,8 @@
 //! one simple command of plain words, and a path prefix only a path inside the
 //! workspace without `..`. A deny rule with content is matched again by
 //! [`StandingDenials`], on every spelling of a path and every command of a
-//! list, as `permission_rules.always_deny` is.
+//! list, as `permission_rules.always_deny` is; an allow rule with a path by
+//! [`StandingAllows`], on the file the call reaches through links.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -126,7 +127,25 @@ pub fn rules_for_pattern(
                 let pointer = content_pointer(name).ok_or_else(|| {
                     anyhow!("'{pattern}': '{name}' has no argument a content pattern can match")
                 })?;
-                let mut predicates = vec![content_predicate(pattern, name, pointer, content)?];
+                // The harness reads a shell allow only as a prefix of plain
+                // words, so an exact one is its words as a prefix, and
+                // `StandingAllows` holds a longer command.
+                let exact_shell = *decision == StandingDecision::Allow
+                    && is_shell_tool(name)
+                    && !content.contains('*');
+                let mut predicates = if exact_shell {
+                    let tokens = shlex::split(content.trim())
+                        .filter(|tokens| !tokens.is_empty())
+                        .ok_or_else(|| {
+                            anyhow!("'{pattern}': the command is empty or unbalanced")
+                        })?;
+                    vec![RulePredicate::ShellPrefix {
+                        pointer: pointer.to_string(),
+                        tokens,
+                    }]
+                } else {
+                    vec![content_predicate(pattern, name, pointer, content)?]
+                };
                 // A path prefix compares text, which `src/../.env` passes for
                 // `src*`: an allow also needs the path inside the workspace,
                 // with no `..`, and not protected.
@@ -237,7 +256,17 @@ pub fn config_rules(cfg: &RuntimeConfig) -> Vec<StandingRule> {
             &SubjectRef::human("approve_tool"),
             &format!("{CONFIG_RULE_PREFIX}approve-{index}-"),
         ) {
-            Ok(mut translated) => rules.append(&mut translated),
+            Ok(mut translated) => {
+                // A `--approve-tool` content pattern never answers a patch:
+                // only one naming `apply_patch` does.
+                let (tool, content) = split_pattern(pattern.trim());
+                if content.is_some()
+                    && !crate::tool_policy::matches_wildcard(tool, APPLY_PATCH_TOOL_NAME)
+                {
+                    translated.retain(|rule| rule.tool != APPLY_PATCH_TOOL_NAME);
+                }
+                rules.append(&mut translated);
+            }
             Err(error) => tracing::warn!(%error, "approve_tool pattern skipped"),
         }
     }
@@ -385,6 +414,7 @@ impl adk_rust::ToolPolicy for StandingDenials {
         };
         let now = chrono::Utc::now();
         let mut seen = std::collections::HashSet::new();
+        let mut decision = adk_rust::PolicyDecision::Allow;
         for rule in rules {
             let StandingDecision::Deny { reason } = &rule.decision else {
                 continue;
@@ -404,17 +434,274 @@ impl adk_rust::ToolPolicy for StandingDenials {
             }) else {
                 continue;
             };
-            if let adk_rust::PolicyDecision::Deny { .. } =
-                policy.with_workspace(&self.root).decide(request)
-            {
-                return adk_rust::PolicyDecision::deny(reason.clone());
+            match policy.with_workspace(&self.root).decide(request) {
+                adk_rust::PolicyDecision::Deny { .. } => {
+                    return adk_rust::PolicyDecision::deny(reason.clone());
+                }
+                // A command that hides its program from the rule.
+                ask @ adk_rust::PolicyDecision::RequireApproval { .. } => decision = ask,
+                _ => {}
             }
         }
-        adk_rust::PolicyDecision::Allow
+        decision
     }
 
     fn policy_ref(&self) -> Option<String> {
         Some("zavora-standing-denials".to_string())
+    }
+}
+
+/// Standing allow rules matched again on the file an edit reaches.
+///
+/// The harness matches an allow rule's path by the call's text (`notes.md`)
+/// or by the directory as written (`src/*`), checking only that the path
+/// stays in the workspace with its links followed. So `write_file:notes.md`
+/// answered a write through `notes.md`, a link to `src/a.rs`, and
+/// `write_file:x/*` a write through `x/link`, a link to `y/`. This policy holds
+/// an edit that an allow rule for its tool names as written but that reaches,
+/// through a link, a file no allow rule names
+/// ([`path_allow_matches`](crate::governance::rules::path_allow_matches)): a
+/// rule that cannot answer it, and a person decides. In AUTO edits run without
+/// asking, so no rule is involved and the policy changes nothing.
+///
+/// A `bash:` allow without `*` names one command: the harness reads every
+/// shell allow as a prefix, so this policy also holds a command that only
+/// starts with it (`git status --short` for `bash:git status`).
+///
+/// It acts only where the mode table asks and a rule may answer; where the
+/// mode runs the call anyway, no rule is involved and it changes nothing.
+#[derive(Debug)]
+pub struct StandingAllows {
+    store: Arc<dyn StandingRuleStore>,
+    root: PathBuf,
+    default_mode: adk_harness::HarnessMode,
+    shell_row: adk_harness::TableRow,
+    auto_allow_sandboxed: bool,
+}
+
+impl StandingAllows {
+    /// The allow rules of `store`, for the workspace rooted at `root`, whose
+    /// sessions without a recorded mode run in `default_mode`, with commands
+    /// run in an OS sandbox (`sandboxed`, unasked in ASK when `auto_allow`) or
+    /// on the host.
+    pub fn new(
+        store: Arc<dyn StandingRuleStore>,
+        root: &std::path::Path,
+        default_mode: adk_harness::HarnessMode,
+        sandboxed: bool,
+        auto_allow: bool,
+    ) -> Self {
+        Self {
+            store,
+            root: root.to_path_buf(),
+            default_mode,
+            shell_row: if sandboxed {
+                adk_harness::TableRow::ShellOsSandbox
+            } else {
+                adk_harness::TableRow::ShellHost
+            },
+            auto_allow_sandboxed: sandboxed && auto_allow,
+        }
+    }
+
+    /// Whether the mode table asks about a call of `row` in `mode`, so a
+    /// standing rule could answer it.
+    fn table_asks(&self, mode: adk_harness::HarnessMode, row: adk_harness::TableRow) -> bool {
+        let sandboxed = row == adk_harness::TableRow::ShellOsSandbox;
+        adk_harness::decision_cell(mode, row).resolve(&adk_harness::PolicySwitches {
+            auto_allow_sandboxed: self.auto_allow_sandboxed,
+            allow_host_shell_in_auto: false,
+            enforcer_active: sandboxed,
+            sandbox_protects_paths: sandboxed,
+        }) == adk_harness::TableDecision::RequireApproval {
+            non_waivable: false,
+        }
+    }
+}
+
+/// Whether a shell allow rule answers `command` as Zavora reads it: a rule
+/// made from `bash:WORDS` (its label's words are its prefix, with no `*`)
+/// only that command; any other rule — `bash:WORDS*`, the one a card
+/// remembers (`bash: cargo test …`) — as the harness reads its prefix.
+fn shell_rule_answers(rule: &StandingRule, command: &str) -> bool {
+    use adk_harness::approvals::matcher::{plain_shell_words, shell_prefix_matches};
+    let mut prefixes = rule
+        .predicates
+        .iter()
+        .filter_map(|predicate| match predicate {
+            RulePredicate::ShellPrefix { tokens, .. } => Some(tokens),
+            _ => None,
+        });
+    if !prefixes
+        .clone()
+        .all(|tokens| shell_prefix_matches(command, tokens))
+    {
+        return false;
+    }
+    let (tool, content) = split_pattern(rule.label.trim());
+    let exact = content
+        .filter(|content| is_shell_tool(tool) && !content.contains('*'))
+        .and_then(|content| shlex::split(content.trim()))
+        .filter(|words| prefixes.any(|tokens| tokens == words));
+    match exact {
+        Some(words) => plain_shell_words(command.trim()).is_some_and(|command| command == words),
+        None => true,
+    }
+}
+
+/// How an allow rule's path predicates meet an edit call: whether they name
+/// its paths as written, and whether they name the files it reaches.
+fn path_predicates_meet(
+    rule: &StandingRule,
+    root: &std::path::Path,
+    tool: &str,
+    args: &Value,
+) -> (bool, bool) {
+    use crate::governance::rules::path_allow_matches;
+    let patch_paths = || crate::governed::sandbox::edit_paths(tool, args);
+    let at = |pointer: &str| -> Vec<String> {
+        if tool == APPLY_PATCH_TOOL_NAME {
+            return patch_paths();
+        }
+        args.pointer(pointer)
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .into_iter()
+            .collect()
+    };
+    let (mut written, mut reached) = (true, true);
+    for predicate in &rule.predicates {
+        let (paths, glob) = match predicate {
+            RulePredicate::Arg(ArgSpec::Equals {
+                pointer,
+                value: Value::String(value),
+            }) if pointer.ends_with("path") => (at(pointer), value.clone()),
+            RulePredicate::Arg(ArgSpec::StartsWith { pointer, prefix })
+                if pointer.ends_with("path") =>
+            {
+                (at(pointer), format!("{prefix}*"))
+            }
+            RulePredicate::PathWithin { pointer, dir } => (at(pointer), format!("{dir}/*")),
+            RulePredicate::WritesWithin { dir } => (patch_paths(), format!("{dir}/*")),
+            _ => continue,
+        };
+        if paths.is_empty() {
+            return (false, false);
+        }
+        for path in &paths {
+            let lexical = crate::governed::sandbox::normalize(&root.join(path));
+            let pattern = crate::governed::sandbox::normalize(&root.join(&glob));
+            written &= crate::tool_policy::matches_wildcard(
+                &pattern.display().to_string(),
+                &lexical.display().to_string(),
+            );
+            reached &= path_allow_matches(root, &glob, path);
+        }
+    }
+    (written, reached)
+}
+
+#[adk_rust::async_trait]
+impl adk_rust::ToolPolicy for StandingAllows {
+    async fn evaluate(&self, request: &adk_rust::ToolPolicyRequest) -> adk_rust::PolicyDecision {
+        use adk_harness::approvals::matcher::glob_matches;
+        let tool = request.tool_name.as_str();
+        let row = if matches!(tool, "write_file" | "edit_file" | APPLY_PATCH_TOOL_NAME) {
+            adk_harness::TableRow::Edit
+        } else if tool == "bash" {
+            self.shell_row
+        } else {
+            return adk_rust::PolicyDecision::Allow;
+        };
+        let mode = match super::mode_store()
+            .get(&request.app_name, &request.user_id, &request.session_id)
+            .await
+        {
+            Ok(Some(record)) => record.mode_for_invocation(&request.invocation_id),
+            _ => self.default_mode,
+        };
+        if !self.table_asks(mode, row) {
+            return adk_rust::PolicyDecision::Allow;
+        }
+        let Ok(rules) = self
+            .store
+            .rules_for(&request.app_name, &request.user_id, &request.session_id)
+            .await
+        else {
+            // The harness asks when it cannot read the rules.
+            return adk_rust::PolicyDecision::Allow;
+        };
+        let now = chrono::Utc::now();
+        let mut misled = Vec::new();
+        let allows = rules.iter().filter(|rule| {
+            rule.decision == StandingDecision::Allow
+                && !rule.is_expired(now)
+                && glob_matches(&rule.tool, tool)
+        });
+        if tool == "bash" {
+            let command = request
+                .args
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            for rule in allows {
+                if shell_rule_answers(rule, command) {
+                    return adk_rust::PolicyDecision::Allow;
+                }
+                if rule.predicates.iter().any(|predicate| {
+                    matches!(predicate, RulePredicate::ShellPrefix { tokens, .. }
+                        if adk_harness::approvals::matcher::shell_prefix_matches(command, tokens))
+                }) {
+                    misled.push(rule.label.clone());
+                }
+            }
+            if misled.is_empty() {
+                return adk_rust::PolicyDecision::Allow;
+            }
+            return adk_rust::PolicyDecision::require_approval(format!(
+                "the allow rule {} names one command, and this is a longer one; a person \
+                 decides (end a pattern in `*` to allow what starts with it)",
+                misled
+                    .iter()
+                    .map(|label| format!("'{label}'"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        for rule in allows {
+            match path_predicates_meet(rule, &self.root, tool, &request.args) {
+                (_, true) => return adk_rust::PolicyDecision::Allow,
+                (true, false) => misled.push(rule.label.clone()),
+                (false, false) => {}
+            }
+        }
+        if misled.is_empty() {
+            return adk_rust::PolicyDecision::Allow;
+        }
+        let reached: Vec<String> = crate::governed::sandbox::edit_paths(tool, &request.args)
+            .iter()
+            .map(|path| {
+                crate::governed::sandbox::resolve(&crate::governed::sandbox::normalize(
+                    &self.root.join(path),
+                ))
+                .display()
+                .to_string()
+            })
+            .collect();
+        adk_rust::PolicyDecision::require_approval(format!(
+            "the allow rule {} names this path as written, but the call reaches {} through a \
+             link, which no allow rule names; a person decides",
+            misled
+                .iter()
+                .map(|label| format!("'{label}'"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            reached.join(", ")
+        ))
+    }
+
+    fn policy_ref(&self) -> Option<String> {
+        Some("zavora-standing-allows".to_string())
     }
 }
 

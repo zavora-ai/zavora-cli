@@ -3,7 +3,7 @@
 Every command the model runs with `bash` runs inside the operating system's
 sandbox ([`GOVERNED_CORE.md`](GOVERNED_CORE.md)):
 Seatbelt on macOS, bubblewrap on Linux, a restricted token on Windows. The
-workspace is writable; Zavora's and the harness's protected paths are
+workspace is writable; Zavora's stores and the harness's protected paths are
 read-only; reads elsewhere and the network are denied. Commands you type
 yourself (`!command` in the Workspace) are yours and run on the host.
 
@@ -21,20 +21,29 @@ yourself (`!command` in the Workspace) are yours and run on the host.
 
 Protected paths are the harness's (`.git` hooks, config and info, `.adk`,
 `.skills`, `.claude`, `.cargo`, `AGENTS.md`, `AGENT.md`, `CLAUDE.md`,
-`MEMORY.md`, `.envrc`, `lefthook.yml`, `lefthook.yaml`) and Zavora's own:
-`.zavora/`, `.agents/`, `.mcp.json`, `.opencode/`, `.gemini/`, `.grok/`,
-`.kiro/`, `GEMINI.md`, `AGENTS.override.md` and `CLAUDE.local.md`, where a
-planted file would become an instruction, a skill, an agent, a hook, an MCP
-server or a language server the next time Zavora starts in a trusted folder.
-Zavora reads its own names from the directory it starts in, so they are
-protected at the workspace root and in every directory below it: a
-subdirectory's `.zavora/` is configuration for a run started there, as the
-root's is for a run at the root.
+`MEMORY.md`, `.envrc`, `lefthook.yml`, `lefthook.yaml`) and Zavora's
+`.zavora/`, which holds its sessions, memory, file history and project
+configuration. The sandbox keeps them read-only at the workspace root.
 
-| Zavora's names | macOS (Seatbelt) | Linux (bubblewrap) |
+| Root-level protected path | macOS (Seatbelt) | Linux (bubblewrap) |
 |---|---|---|
-| At the root | Read-only; one that does not exist cannot be created | Read-only when they exist; commands ask until each exists |
-| Below the root | Read-only where they exist, four directories deep (`target`, `node_modules` and `.git` are not searched, links not followed); one that does not exist cannot be created at any depth, in any case (`.ZAVORA`) | Read-only where they exist, four directories deep; one that does not exist can be created by a command |
+| Exists | Read-only; a command that writes it is stopped (`Killed: 9`, exit 137), so `git checkout` or `tar -x` fails instead of reporting success with files missing | Read-only; the write fails with "Read-only file system" |
+| Does not exist | Cannot be created; the command is stopped the same way | Can be created, so commands ask until each exists ([below](#on-linux-why-commands-ask-in-a-new-project)) |
+
+The harness also keeps its own names read-only where they exist below the root,
+four directories deep, with a plain refusal: a `git checkout` that changes a
+tracked `docs/AGENTS.md` reports success and leaves the old file. That is the
+harness's behaviour, which Zavora does not change.
+
+Zavora's other configuration names — `.agents/`, `.mcp.json`, `.opencode/`,
+`.gemini/`, `.grok/`, `.kiro/`, `GEMINI.md`, `AGENTS.override.md`,
+`CLAUDE.local.md`, and `.zavora/` below the root — are writable by commands, at
+the root and at any depth, so `git checkout`, `git pull`, `git stash pop` and
+`tar -x` work on repositories that track them. What a run loads is decided
+where it loads it: folder trust fingerprints every configuration file in the
+working directory, the project root and every directory between them, so a file
+a command adds or changes is not loaded until you trust the folder again
+([`FOLDER_TRUST.md`](FOLDER_TRUST.md#what-is-recorded-and-when-zavora-asks-again)).
 
 Zavora's stores under `~/.zavora` (configuration, folder trust, standing rules,
 modes) are outside the workspace, so the sandbox cannot read or write them.
@@ -42,11 +51,12 @@ When Zavora starts in a subdirectory of a project, the workspace is that
 subdirectory: the project root's own names are outside it, where neither the
 file tools nor a sandboxed command can write.
 
-The same paths are guarded when the model edits files: an edit to any of
-Zavora's protected names above, at any depth of the workspace, asks every
-time, and an edit inside `~/.zavora` or a `.zavora/rag/` (the search index
-`zavora-cli rag ingest` writes; the model reads it only through `rag_search`)
-is refused. No standing rule, mode or project configuration lifts either.
+The model's file tools are stricter than commands: an edit to any of Zavora's
+configuration names above, at any depth of the workspace, asks every time, and
+an edit inside `~/.zavora` or a `.zavora/rag/` (the search index `zavora-cli rag
+ingest` writes; the model reads it only through `rag_search`) is refused. No
+standing rule, mode or project configuration lifts either. An edit you approve
+is not a trust decision: the next run asks before loading the changed file.
 
 The files an edit acts on are the files the tool would write: a path is judged
 as written, normalised against the working directory and through symlinks, and,
@@ -95,7 +105,7 @@ you, because they would appear in your repository.
 creates them, for example:
 
 ```bash
-mkdir -p .adk .skills .claude .cargo .agents .opencode .gemini .grok .kiro && touch AGENT.md MEMORY.md .envrc lefthook.yml lefthook.yaml GEMINI.md AGENTS.override.md CLAUDE.local.md && echo '{"mcpServers": {}}' > .mcp.json
+mkdir -p .adk .skills .claude .cargo .zavora && touch AGENT.md MEMORY.md .envrc lefthook.yml lefthook.yaml
 ```
 
 Run it once in the project (empty files are enough; commit them or list them in
@@ -157,6 +167,13 @@ command asks in BUILD and AUTO, PLAN refuses commands, and `/sandbox` says so.
 extra_write = ["../shared"]
 allow = ["pypi.org:443", "*.pythonhosted.org:443"]
 ```
+
+A directory granted this way is writable as a whole, its configuration names
+(`.zavora/`, `.mcp.json`, `AGENTS.md`, ...) included: the sandbox guards those
+names only at the workspace root. A run that later starts in that directory
+loads nothing a command wrote there until you trust the folder with those files
+in it
+([`FOLDER_TRUST.md`](FOLDER_TRUST.md#what-is-recorded-and-when-zavora-asks-again)).
 
 Hosts are reached through a proxy the sandbox starts for each command. `/sandbox`
 in the Workspace or the classic chat, and `zavora-cli doctor`, show the enforcer,

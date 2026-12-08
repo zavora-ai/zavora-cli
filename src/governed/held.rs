@@ -62,8 +62,9 @@
 //! the default `memory` backend it would end with the process, so a session
 //! that holds calls is copied to `~/.zavora/held-sessions/<project>.db` when
 //! the run stops ([`keep_session`]) and brought back by the next run of it
-//! ([`restore_session`]); the copy is dropped once no call is held, and the
-//! file once it keeps no session.
+//! ([`restore_session`]); the copy is dropped once no call is held and no
+//! approved plan waits for the next prompt, and the file once it keeps no
+//! session.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -642,10 +643,12 @@ impl ApprovalStore for ProjectApprovals {
 #[derive(Debug)]
 pub struct DecidedCalls {
     project_root: PathBuf,
+    workspace: PathBuf,
 }
 
 /// The calls the person denied in the run in progress, by narrowed session:
-/// the run's invocation and each call as `agent<US>tool call fingerprint`.
+/// the run's invocation and each call as `agent<US>tool call fingerprint`,
+/// and as `agent<US>~` and what the call acts on ([`acts_on`]).
 type DeniedInRun = HashMap<(String, String, String), (String, std::collections::HashSet<String>)>;
 
 static DENIED_IN_RUN: OnceLock<Mutex<DeniedInRun>> = OnceLock::new();
@@ -669,11 +672,59 @@ fn denied_in_run() -> std::sync::MutexGuard<'static, DeniedInRun> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// What a call of `tool` with `args` in `workspace` acts on, for telling two
+/// spellings of one call apart from two calls: a file tool and the files it
+/// reads or writes, each resolved through links and case-folded; the shell
+/// and its words. `None` for any other tool, which is compared by its exact
+/// arguments.
+pub(crate) fn acts_on(tool: &str, args: &Value, workspace: &Path) -> Option<String> {
+    use crate::governed::sandbox::{absolute, edit_paths, fold, normalize, resolve};
+    if crate::governance::rules::is_shell_tool(tool) {
+        let command = args.get("command")?.as_str()?;
+        let words: Vec<&str> = command.split_whitespace().collect();
+        return Some(format!("{tool}\u{1f}{}", words.join(" ")));
+    }
+    let text = |key: &str| args.get(key).and_then(Value::as_str).map(str::to_string);
+    let paths: Vec<String> = match tool {
+        "write_file" | "edit_file" | crate::governance::rules::APPLY_PATCH_TOOL_NAME => {
+            edit_paths(tool, args)
+        }
+        "read_file" | "fs_read" | "fs_write" => text("path").into_iter().collect(),
+        "file_edit" => text("file_path").into_iter().collect(),
+        _ => return None,
+    };
+    if paths.is_empty() {
+        return None;
+    }
+    let mut resolved: Vec<String> = paths
+        .iter()
+        .map(|path| {
+            fold(&resolve(&normalize(&absolute(workspace, path))))
+                .display()
+                .to_string()
+        })
+        .collect();
+    resolved.sort();
+    resolved.dedup();
+    Some(format!("{tool}\u{1f}{}", resolved.join("\u{1e}")))
+}
+
+/// The tool and arguments a stored fingerprint (`agent<US>...<US>tool<US>
+/// canonical arguments`) names. Canonical JSON escapes control characters,
+/// so the last two separators are the call's.
+fn call_of(fingerprint: &str) -> Option<(&str, Value)> {
+    let mut parts = fingerprint.rsplitn(3, '\u{1f}');
+    let args = serde_json::from_str(parts.next()?).ok()?;
+    Some((parts.next()?, args))
+}
+
 impl DecidedCalls {
-    /// The policy for `project_root`'s project, whose decisions it reads.
-    pub fn new(project_root: &Path) -> Self {
+    /// The policy for `project_root`'s project, whose decisions it reads, for
+    /// a run whose file tools resolve paths in `workspace`.
+    pub fn new(project_root: &Path, workspace: &Path) -> Self {
         Self {
             project_root: project_root.to_path_buf(),
+            workspace: workspace.to_path_buf(),
         }
     }
 }
@@ -702,30 +753,44 @@ impl adk_rust::ToolPolicy for DecidedCalls {
             adk_rust::tool_call_fingerprint(&request.tool_name, &request.args)
         );
         let marker = format!("{agent}{call}");
+        // `./notes.md`, `sub/../notes.md` or the absolute path is the call the
+        // person denied as `notes.md`.
+        let acted_on = acts_on(&request.tool_name, &request.args, &self.workspace);
+        let equivalent = acted_on
+            .as_ref()
+            .map(|acted_on| format!("{agent}\u{1f}~{acted_on}"));
         let whole_process = ONE_RUN_PER_PROCESS.load(std::sync::atomic::Ordering::Relaxed);
         if denied_in_run()
             .get(&session)
             .is_some_and(|(invocation, calls)| {
-                (whole_process || *invocation == request.invocation_id) && calls.contains(&marker)
+                (whole_process || *invocation == request.invocation_id)
+                    && (calls.contains(&marker)
+                        || equivalent.as_ref().is_some_and(|key| calls.contains(key)))
             })
         {
             return PolicyDecision::deny(format!(
-                "the person denied this exact '{}' call earlier in this run, so it is not run \
-                 again in this run; do not retry it. Ask the person if it is still needed",
+                "the person denied this '{}' call earlier in this run, so it is not run again \
+                 in this run, however its path is spelled; do not retry it. Ask the person if \
+                 it is still needed",
                 request.tool_name
             ));
         }
-        let decided: Result<Vec<(String, String)>, sqlx::Error> = sqlx::query_as(
+        let rows: Result<Vec<(String, Option<String>)>, sqlx::Error> = sqlx::query_as(
             "SELECT fingerprint, approval FROM adk_approval_decisions \
+             WHERE app_name = ? AND user_id = ? AND session_id = ? \
+             UNION ALL SELECT fingerprint, NULL FROM adk_approval_pending \
              WHERE app_name = ? AND user_id = ? AND session_id = ?",
         )
         .bind(&session.0)
         .bind(&session.1)
         .bind(&session.2)
+        .bind(&session.0)
+        .bind(&session.1)
+        .bind(&session.2)
         .fetch_all(pool)
         .await;
-        let decided = match decided {
-            Ok(decided) => decided,
+        let rows = match rows {
+            Ok(rows) => rows,
             Err(error) => {
                 tracing::warn!(%error, "the approval store could not be read; the call asks");
                 return PolicyDecision::require_approval(
@@ -735,24 +800,64 @@ impl adk_rust::ToolPolicy for DecidedCalls {
             }
         };
         let prefix = format!("{agent}\u{1f}");
-        let Some((_, approval)) = decided.iter().find(|(fingerprint, _)| {
-            fingerprint.ends_with(&call) && (agent.is_empty() || fingerprint.starts_with(&prefix))
-        }) else {
-            return PolicyDecision::Allow;
+        let ours = |fingerprint: &str| agent.is_empty() || fingerprint.starts_with(&prefix);
+        let same_files = |fingerprint: &str| {
+            acted_on.is_some()
+                && call_of(fingerprint)
+                    .is_some_and(|(tool, args)| acts_on(tool, &args, &self.workspace) == acted_on)
         };
-        if serde_json::from_str::<ToolApproval>(approval)
-            .is_ok_and(|approval| approval.decision == adk_rust::ToolConfirmationDecision::Deny)
-        {
+        let denied = |approval: &str| {
+            serde_json::from_str::<ToolApproval>(approval)
+                .is_ok_and(|approval| approval.decision == adk_rust::ToolConfirmationDecision::Deny)
+        };
+        let remember_denial = || {
             let mut denied = denied_in_run();
-            let entry = denied.entry(session).or_default();
+            let entry = denied.entry(session.clone()).or_default();
             if entry.0 != request.invocation_id && !whole_process {
                 *entry = (request.invocation_id.clone(), Default::default());
             }
-            entry.1.insert(marker);
+            entry.1.insert(marker.clone());
+            if let Some(equivalent) = &equivalent {
+                entry.1.insert(equivalent.clone());
+            }
+        };
+        // The exact call: its decision answers it, through the governed path.
+        if let Some((_, approval)) = rows.iter().find(|(fingerprint, approval)| {
+            approval.is_some() && fingerprint.ends_with(&call) && ours(fingerprint)
+        }) {
+            if approval.as_deref().is_some_and(denied) {
+                remember_denial();
+            }
+            return PolicyDecision::require_approval(
+                "a person decided this call while it was held, and their decision answers it",
+            );
         }
-        PolicyDecision::require_approval(
-            "a person decided this call while it was held, and their decision answers it",
-        )
+        // Another spelling of a call the person denied.
+        if rows.iter().any(|(fingerprint, approval)| {
+            approval.as_deref().is_some_and(denied) && ours(fingerprint) && same_files(fingerprint)
+        }) {
+            remember_denial();
+            return PolicyDecision::deny(format!(
+                "the person denied this '{}' call, spelled another way, while it was held; do \
+                 not retry it. Ask the person if it is still needed",
+                request.tool_name
+            ));
+        }
+        // A call waiting for a decision runs only on that decision, whatever
+        // the mode or flags of the process that receives it again.
+        if rows.iter().any(|(fingerprint, approval)| {
+            approval.is_none()
+                && ours(fingerprint)
+                && (fingerprint.ends_with(&call) || same_files(fingerprint))
+        }) {
+            return PolicyDecision::deny(format!(
+                "this '{}' call is held, waiting for a person's decision, and runs only on it: \
+                 list it with `zavora-cli --session-id {} approvals list`, decide it with \
+                 `approvals approve N` or `approvals deny N`, then make the call again",
+                request.tool_name, request.session_id
+            ));
+        }
+        PolicyDecision::Allow
     }
 
     fn policy_ref(&self) -> Option<String> {
@@ -1092,10 +1197,14 @@ fn listed_line(call: &Value) -> String {
     line
 }
 
-/// The line of a text listing that says where `call`, as [`pending_json`]
+/// Longest list of several paths kept on the `held in` line; a longer one
+/// puts each path on a line of its own.
+const PLACE_LINE_WIDTH: usize = 100;
+
+/// The lines of a text listing that say where `call`, as [`pending_json`]
 /// lists it, acts: the directory it was held in and, for a file tool, the
-/// paths it names there. `None` for a call held before directories were
-/// recorded.
+/// paths it names there, each in full. `None` for a call held before
+/// directories were recorded.
 pub fn place_line(call: &Value) -> Option<String> {
     let directory = call["directory"].as_str()?;
     let paths = call["paths"]
@@ -1104,13 +1213,20 @@ pub fn place_line(call: &Value) -> Option<String> {
         .flatten()
         .filter_map(Value::as_str)
         .collect::<Vec<_>>();
+    let joined = paths.join(", ");
+    // A path is never cut: the protected one can be the last of a move chain.
     Some(if paths.is_empty() {
         format!("     held in {directory}\n")
+    } else if paths.len() == 1
+        || directory.chars().count() + joined.chars().count() <= PLACE_LINE_WIDTH
+    {
+        format!("     held in {directory}; acts on {joined}\n")
     } else {
-        format!(
-            "     held in {directory}; acts on {}\n",
-            crate::text::truncate(&paths.join(", "), 400, "…")
-        )
+        let mut lines = format!("     held in {directory}; acts on:\n");
+        for path in paths {
+            lines.push_str(&format!("       {path}\n"));
+        }
+        lines
     })
 }
 
@@ -1744,12 +1860,15 @@ pub async fn keep_session(
     if !keeps_copies(cfg) {
         return Ok(());
     }
-    // A decided call not yet resumed is still held: its copy stays.
+    // A decided call not yet resumed is still held: its copy stays. So does
+    // a session a resume ended on an approved plan: the model acts on it only
+    // at the session's next prompt, which the resume tells the person to send.
     let holding = holding
         || events_in(cfg, sessions.as_ref())
             .await
             .is_some_and(|events| {
                 !adk_rust::held_tool_calls(&events, worker_agent_name(cfg), "").is_empty()
+                    || ends_on_an_approved_plan(&events)
             });
     if !holding {
         // The next run starts a new conversation, which has read nothing. A
@@ -1792,6 +1911,31 @@ pub async fn keep_session(
         }
     }
     Ok(())
+}
+
+/// Whether the last event with content in `events` is an approved
+/// `exit_plan_mode`'s response: the run ended before the model's next turn.
+fn ends_on_an_approved_plan(events: &[adk_rust::Event]) -> bool {
+    events
+        .iter()
+        .rev()
+        .find_map(|event| {
+            event
+                .llm_response
+                .content
+                .as_ref()
+                .filter(|content| !content.parts.is_empty())
+        })
+        .is_some_and(|content| {
+            content.parts.iter().any(|part| {
+                matches!(
+                    part,
+                    adk_rust::Part::FunctionResponse { function_response, .. }
+                        if function_response.name == "exit_plan_mode"
+                            && function_response.response["status"] == "approved"
+                )
+            })
+        })
 }
 
 /// The note a run prints when it keeps a copy of its session.

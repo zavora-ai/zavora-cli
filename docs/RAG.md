@@ -25,7 +25,7 @@ offered only when an index exists.
 
 | Command | Does |
 |---|---|
-| `rag ingest [PATH]...` | Adds or updates files and directories. With no path, re-ingests the paths ingested before |
+| `rag ingest [PATH]...` | Adds or updates files and directories. With no path, re-ingests the paths ingested before that lie inside the project; one outside it is named and must be given again |
 | `rag status [--json]` | Location, embedder, files, chunks, ingested paths, and the files that changed or went missing since |
 | `rag list [--json]` | Every indexed file with its chunk count and size |
 | `rag search QUERY [--top-k N] [--json]` | The `N` (5) best passages, as the agent sees them |

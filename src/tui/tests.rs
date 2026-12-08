@@ -365,6 +365,36 @@ fn searchable_palette_renders_selected_commands() {
 }
 
 #[test]
+fn the_default_export_names_a_file_in_the_exports_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let exports = dir.path().join(".zavora").join("exports");
+    for (session, file) in [
+        ("plain-id_1", "plain-id_1.md"),
+        ("../../escape", "______escape.md"),
+        ("/etc/passwd", "_etc_passwd.md"),
+    ] {
+        assert_eq!(
+            default_export_path(dir.path(), session)
+                .unwrap()
+                .components()
+                .collect::<std::path::PathBuf>(),
+            exports
+                .join(file)
+                .components()
+                .collect::<std::path::PathBuf>()
+        );
+    }
+    #[cfg(unix)]
+    {
+        std::fs::create_dir_all(&exports).unwrap();
+        let target = dir.path().join("target.txt");
+        std::os::unix::fs::symlink(&target, exports.join("s.md")).unwrap();
+        assert!(default_export_path(dir.path(), "s").is_err());
+        assert!(!target.exists());
+    }
+}
+
+#[test]
 fn transcript_export_formats_markdown() {
     let mut app = App::new();
     app.push_message(Message::new("YOU", "ship it"));

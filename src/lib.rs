@@ -45,6 +45,7 @@ pub mod runner;
 pub mod server;
 pub mod session;
 pub mod skills;
+pub mod state_dir;
 pub mod streaming;
 pub mod subagents;
 pub mod teams;

@@ -933,6 +933,13 @@ async fn destructive_commands_always_go_to_the_person() {
         "find . -name '*.o' -delete",
         "git clean -fdx",
         "git -C repo reset --hard HEAD~1",
+        // D19-e (2.2.0 release candidate 7): the other forms that drop work.
+        "git reset --merge HEAD~0",
+        "git reset --keep HEAD~1",
+        "git checkout -B main HEAD~1",
+        "git checkout -qB main HEAD~1",
+        "git switch -C main HEAD~1",
+        "git switch --force-create main HEAD~1",
         "git push --force origin main",
         "git push origin +main",
         "sudo make install",

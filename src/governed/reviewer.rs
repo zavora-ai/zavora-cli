@@ -377,8 +377,9 @@ impl ApprovalReviewer {
 /// The match is lexical and errs towards asking:
 ///
 /// - **Anywhere, however spelled.** `rm -r`, `find -delete`, `git clean`,
-///   `git reset --hard`, a whole-tree or forced `git checkout`, `git restore`
-///   of the whole tree, a forced `git switch`, `git stash clear` or `drop`, a
+///   `git reset --hard`, `--merge` or `--keep`, a whole-tree or forced `git
+///   checkout` or `checkout -B`, `git restore` of the whole tree, a forced
+///   `git switch` or `switch -C`, `git stash clear` or `drop`, a
 ///   deleted, forced, moved or copied-over branch, `git worktree remove
 ///   --force`, `git reflog expire`, `git gc --prune`, `git update-ref -d`, `git
 ///   tag -d`, a force or delete push, `sudo`
@@ -450,39 +451,233 @@ fn rewritten(command: &str) -> String {
 /// Every command `command` runs, for matching a deny or ask rule: the whole
 /// command, then each command of a list, pipeline, subshell, group and
 /// substitution (`$(...)`, backquotes, `<(...)`), quoted text included, each
-/// from every program its wrappers run (`env -u HOME rm -rf x` is also
-/// `rm -rf x`), as written, without quotes, and with the program's directory
-/// removed (`/bin/rm -r x` is also `rm -r x`). Continuation lines are read
+/// from every program its wrappers run (`env -u HOME rm -rf x`, `xargs rm`,
+/// `trap 'rm x' EXIT` and `find . -exec rm {} ;` are also `rm ...`), as
+/// written, without quotes, with the program's directory removed (`/bin/rm
+/// -r x` is also `rm -r x`) and its name in lower case (`RM x` runs `rm` on a
+/// case-insensitive volume), and a `git` past its global options (`git -C x
+/// -c k=v push` is also `git push`, and `git -c alias.p=push p` too). The
+/// shell's own spellings are read: `$'rm'` is `rm`, `${IFS}` a space and
+/// `{rm,x}` the words `rm x`. A program `xargs` feeds is also matched with
+/// arguments to come (`xargs rm` matches `rm *`). Continuation lines are read
 /// joined and as written.
 ///
-/// Shell rules stay best effort: a command can always be spelled in a form no
-/// pattern anticipates (`find -delete`, a variable holding the program).
+/// Shell rules stay lexical: a command can always be spelled in a form no
+/// pattern anticipates. [`unreadable`] names the ones that hide their program.
 pub(crate) fn simple_commands(command: &str) -> Vec<String> {
     let mut commands = vec![command.trim().to_string()];
     let joined = command.replace("\\\r\n", "").replace("\\\n", "");
-    for text in [joined.as_str(), command] {
+    let texts = [
+        joined.clone(),
+        command.to_string(),
+        shell_spelled(&joined),
+        shell_spelled(command),
+    ];
+    for text in &texts {
         let text = rewritten(text);
         for segment in segments(&text) {
-            for at in programs(&segment.words, 0) {
-                let words = &segment.words[at..];
-                let plain_words: Vec<String> = words.iter().map(|word| plain(word)).collect();
-                commands.push(words.join(" "));
-                commands.push(plain_words.join(" "));
-                if let Some((first, rest)) = plain_words.split_first() {
-                    let program = first.rsplit('/').next().unwrap_or(first);
-                    commands.push(
-                        std::iter::once(program.to_string())
-                            .chain(rest.iter().cloned())
-                            .collect::<Vec<_>>()
-                            .join(" "),
-                    );
-                }
+            let words = &segment.words;
+            for (at, fed) in program_starts(words) {
+                push_command(&mut commands, &words[at..], fed);
             }
         }
     }
     let mut seen = std::collections::HashSet::new();
     commands.retain(|command| !command.is_empty() && seen.insert(command.clone()));
     commands
+}
+
+/// Where each program of `words` starts, and whether it is given arguments
+/// the words do not show: the programs its wrappers run (fed when `xargs` or
+/// `parallel` runs them), and the ones `find -exec` runs (always fed: its
+/// `{}` is split off as a group).
+fn program_starts(words: &[&str]) -> Vec<(usize, bool)> {
+    let feeds = |at: usize| matches!(name(words[at]).as_str(), "xargs" | "parallel");
+    let chain = programs(words, 0);
+    let mut starts: Vec<(usize, bool)> = chain
+        .iter()
+        .map(|&at| (at, chain.iter().any(|&before| before < at && feeds(before))))
+        .collect();
+    for (at, word) in words.iter().enumerate() {
+        if matches!(
+            plain(word).as_str(),
+            "-exec" | "-execdir" | "-ok" | "-okdir"
+        ) {
+            starts.extend(programs(words, at + 1).into_iter().map(|at| (at, true)));
+        }
+    }
+    starts
+}
+
+/// Pushes the spellings of the command `words` for matching rules.
+fn push_command(commands: &mut Vec<String>, words: &[&str], fed: bool) {
+    let plain_words: Vec<String> = words.iter().map(|word| plain(word)).collect();
+    let mut forms = vec![words.join(" "), plain_words.join(" ")];
+    if let Some((first, rest)) = plain_words.split_first() {
+        let program = first.rsplit('/').next().unwrap_or(first);
+        let mut names = vec![program.to_string()];
+        if program.to_lowercase() != program {
+            names.push(program.to_lowercase());
+        }
+        for program in names {
+            forms.push(
+                std::iter::once(program.clone())
+                    .chain(rest.iter().cloned())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
+            if program != "git" {
+                continue;
+            }
+            // `git -c alias.x='!rm x' x`: a shell alias set on the line runs
+            // its command, read with the words after it.
+            for at in 1..plain_words.len() {
+                if let Some(shell) = plain_words[at]
+                    .strip_prefix("alias.")
+                    .and_then(|setting| setting.split_once('='))
+                    .and_then(|(_, value)| value.strip_prefix('!'))
+                {
+                    let line = std::iter::once(shell.to_string())
+                        .chain(plain_words[at + 1..].iter().cloned())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    commands.extend(simple_commands(&line));
+                }
+            }
+            if let Some(sub) = git_subcommand(words, 0) {
+                let mut tail: Vec<String> = plain_words[sub..].to_vec();
+                // `git -c alias.p=push p`: the alias is set on the line itself.
+                let alias = plain_words[1..sub].iter().find_map(|setting| {
+                    setting
+                        .strip_prefix("alias.")
+                        .and_then(|setting| setting.split_once('='))
+                        .filter(|(alias, value)| *alias == tail[0] && !value.starts_with('!'))
+                        .map(|(_, value)| value.to_string())
+                });
+                if let Some(value) = alias {
+                    tail.splice(0..1, value.split_whitespace().map(str::to_string));
+                }
+                forms.push(format!("git {}", tail.join(" ")));
+            }
+        }
+    }
+    if fed {
+        let more: Vec<String> = forms.iter().map(|form| format!("{form} ")).collect();
+        forms.extend(more);
+    }
+    commands.extend(forms);
+}
+
+/// `command` with the spellings the shell decodes before it runs a word:
+/// `$'...'` as quoted text with its escapes decoded, `${IFS}` and `$IFS` as a
+/// space, and a brace expansion (`{rm,x}`, `a{b,c}`) as its words.
+fn shell_spelled(command: &str) -> String {
+    let mut text = command.replace("${IFS}", " ").replace("$IFS", " ");
+    // `$'...'`: ANSI-C quoting.
+    while let Some(start) = text.find("$'") {
+        let body = &text[start + 2..];
+        let Some(end) = body.find('\'') else {
+            break;
+        };
+        let decoded = decode_ansi_c(&body[..end]);
+        text = format!("{}'{decoded}'{}", &text[..start], &body[end + 1..]);
+    }
+    // Brace expansion of a word: `pre{a,b}post` is `preapost prebpost`.
+    let mut out = String::new();
+    for (index, piece) in text.split(' ').enumerate() {
+        if index > 0 {
+            out.push(' ');
+        }
+        match (piece.find('{'), piece.rfind('}')) {
+            (Some(open), Some(close))
+                if open < close
+                    && piece[open + 1..close].contains(',')
+                    && !piece[open + 1..close].contains(['{', '}', '$']) =>
+            {
+                let (pre, post) = (&piece[..open], &piece[close + 1..]);
+                let words: Vec<String> = piece[open + 1..close]
+                    .split(',')
+                    .map(|item| format!("{pre}{item}{post}"))
+                    .collect();
+                out.push_str(&words.join(" "));
+            }
+            _ => out.push_str(piece),
+        }
+    }
+    out
+}
+
+/// The text of `$'...'` with its escapes decoded: `\xHH`, octal `\NNN`,
+/// `\n`, `\t` and an escaped character as itself.
+fn decode_ansi_c(body: &str) -> String {
+    let mut out = String::new();
+    let mut chars = body.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('x') => {
+                let hex: String = std::iter::from_fn(|| chars.next_if(char::is_ascii_hexdigit))
+                    .take(2)
+                    .collect();
+                if let Some(c) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                    out.push(c);
+                }
+            }
+            Some(digit @ '0'..='7') => {
+                let mut octal = digit.to_string();
+                while octal.len() < 3
+                    && let Some(next) = chars.next_if(|c| ('0'..='7').contains(c))
+                {
+                    octal.push(next);
+                }
+                if let Some(c) = u32::from_str_radix(&octal, 8).ok().and_then(char::from_u32) {
+                    out.push(c);
+                }
+            }
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some(other) => out.push(other),
+            None => {}
+        }
+    }
+    out
+}
+
+/// Why a deny or ask rule on `bash` cannot be matched against `command`
+/// lexically: a program or `git` subcommand the shell spells at run time
+/// (`$x`, `$(...)`, a glob), once [`simple_commands`]' decodings are applied.
+/// `None` when every program is readable.
+///
+/// # Example
+///
+/// ```
+/// use zavora_cli::governed::reviewer::unreadable;
+/// assert!(unreadable("x=rm; $x victim.txt").is_some());
+/// assert!(unreadable("$(echo rm) victim.txt").is_some());
+/// assert!(unreadable("git $sub origin").is_some());
+/// assert!(unreadable("rm${IFS}victim.txt").is_none());
+/// assert!(unreadable("rm \"$file\"").is_none());
+/// ```
+pub fn unreadable(command: &str) -> Option<&'static str> {
+    let joined = command.replace("\\\r\n", "").replace("\\\n", "");
+    let text = rewritten(&shell_spelled(&joined));
+    segments(&text).iter().find_map(|segment| {
+        let words = &segment.words;
+        program_starts(words).into_iter().find_map(|(at, _)| {
+            let program = plain(words[at]);
+            if expands(&program) {
+                return Some("spells its program with the shell ($x, $(...) or a glob)");
+            }
+            (name(words[at]) == "git")
+                .then(|| git_subcommand(words, at))
+                .flatten()
+                .filter(|&sub| expands(&plain(words[sub])))
+                .map(|_| "spells its git subcommand with the shell")
+        })
+    })
 }
 
 /// [`never_reviewed`] for a command whose continuation lines are joined or not.
@@ -639,7 +834,10 @@ fn classify(command: &str) -> Option<&'static str> {
                     match subcommand.as_str() {
                         _ if expands(&plain(words[sub])) => Some("hides its program"),
                         "clean" if !dry_run => Some("deletes untracked files"),
-                        "reset" if has("--hard") => Some("discards changes"),
+                        // `--merge` and `--keep` also drop staged or merged work.
+                        "reset" if has("--hard") || has("--merge") || has("--keep") => {
+                            Some("discards changes")
+                        }
                         "push"
                             if !dry_run
                                 && args.iter().any(|word| {
@@ -654,20 +852,24 @@ fn classify(command: &str) -> Option<&'static str> {
                         {
                             Some("force-pushes or deletes remote history")
                         }
-                        // Overwrites every uncommitted change in the tree, or
-                        // switches branch over them.
+                        // Overwrites every uncommitted change in the tree,
+                        // switches branch over them, or resets a branch that
+                        // exists (`-B`), as `branch -f` does.
                         "checkout"
                             if whole_tree
                                 || args
                                     .iter()
-                                    .any(|word| word == "--force" || short(word, &['f'])) =>
+                                    .any(|word| word == "--force" || short(word, &['f', 'B'])) =>
                         {
                             Some("discards changes")
                         }
                         "switch"
                             if args.iter().any(|word| {
-                                matches!(word.as_str(), "--force" | "--discard-changes")
-                                    || short(word, &['f'])
+                                matches!(
+                                    word.as_str(),
+                                    "--force" | "--discard-changes" | "--force-create"
+                                ) || word.starts_with("--force-create=")
+                                    || short(word, &['f', 'C'])
                             }) =>
                         {
                             Some("discards changes")
@@ -1043,7 +1245,13 @@ fn publish_dry_run(program: &str, words: &[String]) -> bool {
 
 /// Programs that run the next program they are given, past their options.
 const WRAPPERS: &[&str] = &[
+    "arch",
     "builtin",
+    "busybox",
+    "doas",
+    "parallel",
+    "sudo",
+    "trap",
     "caffeinate",
     "chronic",
     "command",

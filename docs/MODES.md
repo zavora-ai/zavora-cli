@@ -62,7 +62,7 @@ The harness classes every call and looks the class up in its mode table:
 | Read (`read_file`, `glob`, `grep`); specialists, subagents, `time_agent`, `memory_agent`, `plan_work` | Run | Run | Run | Run |
 | `exit_plan_mode` | Refused | Asks | Refused | Refused |
 | Edit (`write_file`, `edit_file`, `apply_patch`) | Refused | Refused | Asks | Runs |
-| Edit of a protected path (`.git/`, `.adk/`, `.claude/`, `AGENTS.md`, `CLAUDE.md`, `.envrc`, CI and build configuration) | Refused | Refused | Asks every time | Asks every time |
+| Edit of a protected path ([the list below](#protected-paths)) | Refused | Refused | Asks every time | Asks every time |
 | Shell in the OS sandbox (`bash`) | Refused | Runs, workspace read-only | Runs without asking ([`SANDBOX.md`](SANDBOX.md#why-commands-run-without-asking)) | Runs without asking |
 | Shell on the host (`--no-sandbox`) | Refused | Refused | Asks | Asks |
 | A retry on the host (`unsandboxed: true`) | Refused | Refused | Asks every time, on its own card | Asks every time, on its own card |
@@ -72,6 +72,23 @@ The harness classes every call and looks the class up in its mode table:
 `bash` runs in the OS sandbox ([`SANDBOX.md`](SANDBOX.md)): the workspace
 writable (read-only in PLAN), protected paths read-only, no network. Where no
 sandbox works it is not offered, unless you turn the sandbox off.
+
+### Protected paths
+
+An edit through `write_file`, `edit_file` or `apply_patch` of any of these asks
+every time, in BUILD and AUTO, whatever the case of its name:
+
+| Where | Paths | Protected by |
+|---|---|---|
+| At any depth | `.git/`, `.adk/`, `.skills/`, `.claude/`, `AGENTS.md`, `AGENT.md`, `CLAUDE.md`, `MEMORY.md`, `.envrc`, `lefthook.yml`, `lefthook.yaml` | The harness |
+| At any depth | `.zavora/`, `.agents/`, `.mcp.json`, `.opencode/`, `.gemini/`, `.grok/`, `.kiro/`, `GEMINI.md`, `AGENTS.override.md`, `CLAUDE.local.md` | Zavora: files it loads as configuration |
+| At the workspace root | `.github/`, `scripts/`, `xtask/`, `publish.sh`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `CODEOWNERS` | The harness: CI, scripts, release and Rust build configuration |
+
+Other build files — `package.json`, `Makefile`, `build.rs`, `pyproject.toml`,
+`.gitmodules`, a `Cargo.toml` below the root — are ordinary edits: they ask in
+BUILD and run in AUTO. To have one ask in AUTO too, add an ask rule, such as
+`always_ask = ["write_file:package.json", "edit_file:package.json", "apply_patch:package.json"]`
+([`PERMISSIONS.md`](PERMISSIONS.md#ask-rules)).
 
 ### Leaving PLAN
 

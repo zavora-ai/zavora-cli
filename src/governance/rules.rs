@@ -417,7 +417,7 @@ pub fn path_candidates(root: &Path, path: &str) -> Vec<String> {
 /// | Tool | The content pattern answers the call when |
 /// |---|---|
 /// | `bash` | the command is one simple command of plain words, which the harness's own `bash:` rules require too (no `;`, `&&`, `\|`, `&`, newline, `$`, backquote, quote, bracket, glob or redirection, and no leading assignment), and its words start with the pattern's |
-/// | A file tool | the path, with `.` and `..` resolved and again with its symlinks followed, matches the pattern resolved the same way from the workspace |
+/// | A file tool | the path, with `.` and `..` resolved, matches the pattern, and so does the file it reaches with its symlinks followed: a link named by the pattern, or inside a directory it names, that leads elsewhere is not answered |
 ///
 /// A patch (`apply_patch`) is answered only by a pattern naming the tool.
 ///
@@ -503,20 +503,25 @@ fn shell_allow_matches(glob: &str, command: &str) -> bool {
 }
 
 /// Whether the content `glob` of a file-tool allow pattern answers `path` in
-/// `root`: the path matches with `.` and `..` resolved, and again with its
-/// symlinks followed, each against the pattern resolved the same way.
-fn path_allow_matches(root: &Path, glob: &str, path: &str) -> bool {
+/// `root`: the path matches with `.` and `..` resolved, and the file the call
+/// reaches, with every symlink on the way followed, matches the pattern as
+/// written under the workspace's real path. A link is never followed on the
+/// pattern's side: `notes.md` names the file `notes.md`, not where a link of
+/// that name leads, and `src/*` names files in `src`, not in a directory a
+/// link inside `src` leads to.
+pub(crate) fn path_allow_matches(root: &Path, glob: &str, path: &str) -> bool {
     use crate::governed::sandbox::{normalize, resolve};
     let base = normalize(root);
+    let real_base = resolve(&base);
     let lexical = normalize(&base.join(path));
-    let pattern = normalize(&base.join(glob));
     let matches = |pattern: &Path, path: &Path| {
         crate::tool_policy::matches_wildcard(
             &pattern.display().to_string(),
             &path.display().to_string(),
         )
     };
-    matches(&pattern, &lexical) && matches(&resolve(&pattern), &resolve(&lexical))
+    matches(&normalize(&base.join(glob)), &lexical)
+        && matches(&normalize(&real_base.join(glob)), &resolve(&lexical))
 }
 
 /// Checks that every `always_deny` and `always_ask` pattern can be enforced.
@@ -552,6 +557,12 @@ pub struct PermissionPolicy {
     names: Arc<BTreeMap<String, String>>,
     /// Set when the rules could not be translated: every call is refused.
     invalid: Option<String>,
+    /// The deny and ask patterns with content on the shell, which a command
+    /// that hides its program cannot be matched against.
+    shell_rules: Arc<Vec<String>>,
+    /// The content of the deny and ask path rules (`secrets/*`), where the
+    /// other names of a hard-linked file are looked for ([`other_names`]).
+    path_patterns: Arc<Vec<String>>,
 }
 
 impl PermissionPolicy {
@@ -564,12 +575,27 @@ impl PermissionPolicy {
         let mut builder = DeclarativePolicy::builder().name(PERMISSION_POLICY_REF);
         let mut paths = DeclarativePolicy::builder().name(PERMISSION_POLICY_REF);
         let mut unreadable_patch = PolicyDecision::Allow;
+        let mut shell_rules = Vec::new();
+        let mut path_patterns = Vec::new();
         for (list, patterns) in [
             (RuleList::AlwaysDeny, &rules.always_deny),
             (RuleList::AlwaysAsk, &rules.always_ask),
         ] {
             for pattern in patterns {
+                let (tool, content) = split_pattern(pattern.0.trim());
+                if content.is_some()
+                    && enforced_tool_names(tool)
+                        .iter()
+                        .any(|name| is_shell_tool(name))
+                {
+                    shell_rules.push(pattern.0.trim().to_string());
+                }
                 let translated = translate(list, pattern)?;
+                if !translated.path_rules.is_empty()
+                    && let Some(content) = content
+                {
+                    path_patterns.push(content.to_string());
+                }
                 for rule in translated.rules {
                     builder = builder.rule(rule);
                 }
@@ -588,6 +614,8 @@ impl PermissionPolicy {
             root: None,
             names: Arc::default(),
             invalid: None,
+            shell_rules: Arc::new(shell_rules),
+            path_patterns: Arc::new(path_patterns),
         })
     }
 
@@ -608,6 +636,8 @@ impl PermissionPolicy {
             root: None,
             names: Arc::default(),
             invalid: Some(reason.into()),
+            shell_rules: Arc::default(),
+            path_patterns: Arc::default(),
         }
     }
 
@@ -647,6 +677,20 @@ impl PermissionPolicy {
                 segment.args = serde_json::json!({ "command": candidate });
                 decision = decision.stricter(self.rules.decide(&segment));
             }
+            // A rule is matched on the text: a command whose program the shell
+            // spells at run time may be any of them, so a person decides.
+            if !self.shell_rules.is_empty()
+                && let Some(reason) = crate::governed::reviewer::unreadable(command)
+            {
+                decision = decision.stricter(PolicyDecision::require_approval(format!(
+                    "the command {reason}, so the shell rules {} cannot be matched against it",
+                    self.shell_rules
+                        .iter()
+                        .map(|rule| format!("'{rule}'"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )));
+            }
         }
         let root = match &self.root {
             Some(root) => Some(root.as_ref().clone()),
@@ -654,7 +698,14 @@ impl PermissionPolicy {
         };
         for (tool, key, path, directory) in paths_acted_on(&request.tool_name, &request.args) {
             let candidates = match &root {
-                Some(root) => path_candidates(root, &path),
+                Some(root) => {
+                    let mut candidates = path_candidates(root, &path);
+                    // A hard link is the file a rule names, under another name.
+                    for other in other_names(root, &path, &self.path_patterns) {
+                        candidates.extend(path_candidates(root, &other));
+                    }
+                    candidates
+                }
                 None => vec![path],
             };
             for candidate in candidates {
@@ -676,6 +727,81 @@ impl PermissionPolicy {
         }
         decision
     }
+}
+
+/// Most directory entries [`other_names`] reads for one rule.
+const OTHER_NAMES_LIMIT: usize = 10_000;
+
+/// The other names of the file `path` in `root` where the path rules
+/// `patterns` look: the file a rule names, when `path` is a hard link to it.
+/// Empty unless `path` is a file with more than one link; a rule ending in `*`
+/// is searched up to [`OTHER_NAMES_LIMIT`] entries below the directory it
+/// names, links not followed.
+#[cfg(unix)]
+fn other_names(root: &Path, path: &str, patterns: &[String]) -> Vec<String> {
+    use std::os::unix::fs::MetadataExt;
+    if patterns.is_empty() {
+        return Vec::new();
+    }
+    let target = crate::governed::sandbox::absolute(root, path);
+    let Ok(file) = std::fs::metadata(&target) else {
+        return Vec::new();
+    };
+    if !file.is_file() || file.nlink() < 2 {
+        return Vec::new();
+    }
+    let same = |candidate: &Path| {
+        std::fs::metadata(candidate).is_ok_and(|meta| {
+            meta.is_file() && meta.dev() == file.dev() && meta.ino() == file.ino()
+        })
+    };
+    let mut names = Vec::new();
+    for pattern in patterns {
+        let prefix = pattern.strip_suffix('*');
+        let named = crate::governed::sandbox::absolute(root, prefix.unwrap_or(pattern));
+        let Some(prefix) = prefix else {
+            if same(&named) {
+                names.push(named.display().to_string());
+            }
+            continue;
+        };
+        // `secrets/*` looks in `secrets`, `secrets/key*` among its files.
+        let start = if prefix.is_empty() || prefix.ends_with('/') {
+            named
+        } else {
+            named.parent().map(Path::to_path_buf).unwrap_or(named)
+        };
+        let mut read = 0;
+        let mut directories = vec![start];
+        while let Some(directory) = directories.pop() {
+            let Ok(entries) = std::fs::read_dir(&directory) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                read += 1;
+                if read > OTHER_NAMES_LIMIT {
+                    break;
+                }
+                match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => directories.push(entry.path()),
+                    Ok(kind) if kind.is_file() && same(&entry.path()) => {
+                        names.push(entry.path().display().to_string());
+                    }
+                    _ => {}
+                }
+            }
+            if read > OTHER_NAMES_LIMIT {
+                break;
+            }
+        }
+    }
+    names
+}
+
+/// Hard links are not looked for where their identity cannot be read.
+#[cfg(not(unix))]
+fn other_names(_root: &Path, _path: &str, _patterns: &[String]) -> Vec<String> {
+    Vec::new()
 }
 
 /// The paths a call acts on, each as the tool whose path rules cover it, the
@@ -708,6 +834,11 @@ fn paths_acted_on(tool: &str, args: &Value) -> Vec<(&'static str, &'static str, 
             .collect(),
         "grep" | "glob" => text("path")
             .map(|path| ("read_file", "path", path, true))
+            .into_iter()
+            .collect(),
+        // The language-server tool reads the file it is pointed at.
+        "lsp" => text("filePath")
+            .map(|path| ("read_file", "path", path, false))
             .into_iter()
             .collect(),
         _ => Vec::new(),

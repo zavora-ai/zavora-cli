@@ -692,7 +692,10 @@ pub fn update_skills(name: Option<&str>, scope: ExtensionScope) -> Result<Vec<St
         if record.linked {
             validate_skill_path(&record.path)?;
             updated.push(format!("{} (linked; validated)", record.name));
-        } else if record.path.join(".git").is_dir() {
+            continue;
+        }
+        crate::plugins::confined_install("skill", &record.name, &record.path, &install_root)?;
+        if record.path.join(".git").is_dir() {
             crate::plugins::run_git(
                 &[
                     "-C",

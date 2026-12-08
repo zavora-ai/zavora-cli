@@ -25,8 +25,10 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
   a partial restricted token on Windows. Where no sandbox works the assistant
   has no shell until one is installed, or `--no-sandbox` runs commands on the
   host, each asking.
-- A cloned repository's configuration, hooks, agents, plugins, skills and MCP
-  servers load only after you trust the folder.
+- A cloned repository's configuration, hooks, agents, plugins, skills,
+  instructions and MCP servers load only after you trust the folder, and a
+  configuration file added, changed or removed since asks again, in the
+  working directory, the project root and every directory between them.
 - Deny rules win over every approval; ask rules win over standing approvals;
   an approval binds to the exact call.
 - Runs with nobody to ask hold a call that needs a person: `ask` exits with
@@ -276,11 +278,14 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
 - A decision answers its held call in every mode. A call the person denied is
   never run, even when the session continues in AUTO, with `--approve-tool`
   naming the tool or `--always-approve`, through `server serve`, `mcp serve` or
-  a background agent; the same call made again later in that run is refused.
-  A call waiting for a decision runs only on it: `approvals resume` and a new
-  `ask` exit 20, and the server answers `409`, whatever the flags. An approval
-  ends with its hold, so a leftover one no longer answers a later identical
-  call.
+  a background agent; the same call made again later in that run is refused,
+  and so is the call under another spelling of its path (`./notes.md`,
+  `sub/../notes.md`, absolute, a case variant) or, for `bash`, its words
+  (D28). A call waiting for a decision runs only on it: `approvals resume` and
+  a new `ask` exit 20, the server answers `409`, and every `mcp serve` process
+  of the session refuses it, with `--mode auto`, `--approve-tool` or
+  `--always-approve` too (D27), whatever the flags. An approval ends with its
+  hold, so a leftover one no longer answers a later identical call.
 - A deny or ask rule on a path matches every spelling of every path a call
   acts on: as written, with `.` and `..` resolved, absolute, through symlinks
   (a link to a file not yet created included), and case-folded. So
@@ -292,21 +297,89 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
   list, pipeline, subshell, group and substitution (`$(...)`, backquotes,
   `<(...)`), and the program a wrapper or `sh -c` runs. Session `/deny` rules
   are matched the same way, beyond the harness's single-spelling match.
+- Shell deny and ask rules also read a program `xargs`, `parallel` or `find
+  -exec` runs with the arguments it is given (`echo f | xargs rm` against
+  `bash:rm *`, D32), a program name in any case (`RM`, `/BIN/RM`, `GIT push`,
+  D33), `git` past its global options and an alias set on the line (`git -C .
+  -c k=v push`, `git -c alias.p=push p`), the programs `trap`, `arch`, `sudo`,
+  `doas` and `busybox` run, and the shell's own spellings `$'rm'`, `${IFS}` and
+  `{rm,x}` (D36). A command whose program the shell spells at run time (`$x`,
+  `$(...)`, a glob, `eval "$cmd"`, `git $sub`) asks whenever a bash rule with
+  content is configured, naming the rules, since no rule can be matched against
+  it. PERMISSIONS.md states that bash rules are lexical and that the sandbox is
+  the boundary for commands, and that git aliases from git's configuration
+  cannot be read.
+- A path deny or ask rule also answers a hard link to the file it names
+  (`grep notes.txt`, where `notes.txt` is a link to `secrets/key.txt`, under
+  `read_file:secrets/*`, D37), a link made after the rule included: the file is
+  compared by identity where the rule looks.
+- The approval reviewer never answers `git reset --merge` or `--keep`, `git
+  checkout -B` or `git switch -C`/`--force-create` over a branch; they go to a
+  person like `git reset --hard` and `git branch -f` (D19-e).
+- The listing of a held call (`approvals list`, the text a held run prints)
+  never cuts a path it acts on: a long list puts each path on a line of its
+  own, so the protected destination of a move chain is shown. A path that
+  differs from the file on disk only in case is shown with the name on disk,
+  not called a link (D41).
+- An allow for an exact command (`bash:git status`) answers that command (D38);
+  it never did, because the harness reads shell allows only as prefixes. A
+  longer command (`git status --short`) still goes to a person.
 - An allow answers only what it names. `--approve-tool bash:PREFIX*` (and a
   `bash:` content pattern in `always_allow` or `/permissions allow`) answers
   one simple command of plain words starting with the prefix, as the harness's
   standing rules do: a list, pipeline, substitution, redirection, quote or `$`
-  falls through to asking. A path pattern in `--approve-tool` answers only when
-  the path, with `.` and `..` resolved and again through its symlinks, matches;
-  a standing path prefix that is not a directory needs the path inside the
-  workspace without `..`; a multi-file patch is answered only by a pattern
-  naming `apply_patch` or a standing directory rule covering every file.
-- Zavora's protected names (`.zavora/`, `.agents/`, `.mcp.json`, `GEMINI.md`,
-  and the rest of `docs/SANDBOX.md`'s list) are protected in every directory of
-  the workspace, not only at its root: Zavora reads them from the directory it
-  starts in. Edits of a subdirectory's `.zavora/` ask, its `.zavora/rag/` is
-  refused, the sandbox keeps existing ones read-only four directories deep, and
-  on macOS a command cannot create one at any depth or in any case.
+  falls through to asking. A path allow — `--approve-tool`, `always_allow`,
+  `/permissions allow` or the rule `A` remembers — answers only when the path,
+  with `.` and `..` resolved, matches and the file it reaches through symlinks
+  is one the pattern names: `write_file:notes.md` no longer answers a write
+  through `notes.md`, a link to `src/a.rs` or `.env`, and `write_file:x/*` no
+  longer answers a write through a link in `x` that leads out of it (D34), a
+  link made after the rule included; the call goes to a person. A standing
+  path prefix that is not a directory needs the path inside the workspace
+  without `..`; a multi-file patch is answered only by a pattern naming
+  `apply_patch` or a standing directory rule covering every file, and a
+  `--approve-tool` content pattern (`write_file:x/*`) no longer answers a
+  patch, as documented (D35).
+- Zavora's configuration names (`.zavora/`, `.agents/`, `.mcp.json`,
+  `GEMINI.md`, and the rest of `docs/SANDBOX.md`'s list) are protected from the
+  file tools in every directory of the workspace, not only at its root: Zavora
+  reads them from the directory it starts in. Edits of a subdirectory's
+  `.zavora/` ask, and its `.zavora/rag/` is refused.
+- The sandbox no longer refuses commands that write Zavora's configuration
+  names, at the root or below it, so `git checkout`, `git pull`, `git stash
+  pop` and `tar -x` work on repositories that track a `GEMINI.md`, `.mcp.json`
+  or `.agents/` (D29): folder trust decides what a run loads. It keeps the
+  root's `.zavora/` and the harness's names read-only, and on macOS a command
+  that writes one is stopped (`Killed: 9`, exit 137) instead of reporting
+  success with files missing.
+- Folder trust fingerprints every configuration file a run loads, not only
+  hooks, MCP servers, plugins and language servers: instruction files and the
+  files they import, skills, agents, teams, plugins and `.zavora/*.toml`, in
+  the working directory, the project root and every directory between them.
+  A file added, changed or removed since — by `git`, a sandboxed command, an
+  edit you approved — is not loaded silently (D31): the interactive prompt
+  lists each file under Added, Changed and Removed; a headless run that would
+  use the model exits with code 42, naming them; commands that only report go
+  on without the project's configuration. A run in a subdirectory of a trusted
+  project fingerprints the subdirectory's own configuration under the same
+  record. During a run, a change stops further project configuration loading.
+  An approved `capability_enable` no longer refreshes the record; `mcp add`,
+  `remove`, `enable` and `disable` refresh only the file they wrote. Records
+  from before 2.2 list no files, so each trusted folder asks once.
+- `todo_list` ids are plain names (`[A-Za-z0-9_-]`, 1 to 64 characters), and
+  a todo store or todo that is a link is not followed: an id such as
+  `../../.mcp` or an absolute path wrote, read or deleted `.json` files
+  anywhere (D30).
+- Other paths built from model, client or project text are confined the same
+  way: `plugins update` and `skills update` touch only copies inside the
+  install directory with a plain name (the state file can come from a
+  repository); the `lsp` tool reads only workspace files, and `read_file`
+  deny rules apply to it; `rag ingest` with no paths does not re-read paths
+  outside the project that the index lists, and names them; `/export` names
+  its default file after the session id with path characters replaced; MCP
+  OAuth token files need a plain server name; an agent run's log is written
+  only under `.zavora/agent-runs/`, whatever the run store records. None of
+  them writes through a link.
 - A trusted project's `[sandbox] extra_read` may name only paths inside the
   project; a path outside it (`~/`, absolute, `..`, or a link that leads out)
   is ignored and named, so a cloned repository cannot grant reads of your
@@ -354,6 +427,22 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
 
 ### Fixed
 
+- A `.zavora/` folder Zavora creates gets a `.gitignore` of `*`, so `git add
+  -A` no longer commits `memory.db`, telemetry and other state (D42). An
+  existing `.zavora/` and the project's own `.gitignore` are not changed.
+- `.env.example`, `.env.sample` and `.env.template` are read, searched and
+  edited like other files; `.env` and every other `.env.*` file are still
+  refused (D43).
+- `grep` with no path, or a path naming a folder called `build`, `dist`,
+  `target`, `node_modules`, `.venv` or `.git`, returned no matches and no
+  error, because adk-devtools' `grep` skips those names even where the search
+  starts; the call is now refused with what to do instead (D45).
+- After `approvals resume` approves a held plan, the next `--session-id S ask`
+  continues the conversation the plan was made in; with the default memory
+  session backend it started with no history.
+- `agents resume` of a run with a call still undecided exits with code 20, as
+  `approvals resume` does, with a hint naming `--run` and `agents resume`,
+  instead of 42 and the generic input hint.
 - RAG works end to end: `rag ingest` wrote into an in-memory store that was gone
   when the process exited, and the agent's RAG tool searched a second, empty
   in-memory store, so ingested documents were never found.
@@ -551,6 +640,13 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
 
 ### Documentation
 
+- MODES.md lists the paths whose edits ask in AUTO — the harness's names at
+  any depth, Zavora's configuration names at any depth, and CI, scripts and
+  Rust build files at the root — and says that `package.json`, `Makefile`,
+  `build.rs`, `pyproject.toml` and `.gitmodules` are ordinary edits (D44).
+  `--always-approve` and `--approve-tool` help says neither answers a call
+  already held; SANDBOX.md says what an `--add-dir` directory's configuration
+  names are protected by (D39).
 - Added `docs/SAFETY_CHANGES_2.2.md` (what changed for 2.1 users),
   `docs/GOVERNED_CORE.md` (how every tool call is decided, tool names before
   and after) and `docs/MODES.md` (modes, standing approvals); PERMISSIONS,

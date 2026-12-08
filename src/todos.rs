@@ -93,25 +93,77 @@ pub fn todos_dir(workspace: &Path) -> PathBuf {
     workspace.join(".zavora").join("todos")
 }
 
-/// Save a todo list to disk.
-pub fn save_todo(workspace: &Path, todo: &TodoList) -> Result<()> {
+/// Longest todo id accepted.
+const MAX_TODO_ID: usize = 64;
+
+/// The file of todo `id` in `workspace`'s store.
+///
+/// The id comes from the model or the person, so it must be a plain name
+/// (`[A-Za-z0-9_-]`, 1 to 64 characters), the store must be
+/// `.zavora/todos` itself rather than a link elsewhere, and the file must not
+/// be a link: a todo can then only ever be a `.json` file in the store.
+///
+/// # Errors
+///
+/// Returns an error naming the rule when `id` is not a plain name or the
+/// store or the file is a link.
+pub fn todo_path(workspace: &Path, id: &str) -> Result<PathBuf> {
+    if id.is_empty()
+        || id.len() > MAX_TODO_ID
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        anyhow::bail!(
+            "invalid todo id '{}': use 1 to {MAX_TODO_ID} letters, digits, '_' or '-'",
+            id.escape_debug()
+        );
+    }
     let dir = todos_dir(workspace);
-    std::fs::create_dir_all(&dir).context("failed to create todos directory")?;
-    let path = dir.join(format!("{}.json", todo.id));
+    for link in [workspace.join(".zavora"), dir.clone()] {
+        if std::fs::symlink_metadata(&link).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            anyhow::bail!(
+                "the todo store '{}' is a link, so todos are not read or written through it",
+                link.display()
+            );
+        }
+    }
+    let path = dir.join(format!("{id}.json"));
+    if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        anyhow::bail!("todo '{id}' is a link, so it is not read or written through it");
+    }
+    Ok(path)
+}
+
+/// Save a todo list to disk.
+///
+/// # Errors
+///
+/// Returns an error when the id is not a plain name ([`todo_path`]) or the
+/// file cannot be written.
+pub fn save_todo(workspace: &Path, todo: &TodoList) -> Result<()> {
+    let path = todo_path(workspace, &todo.id)?;
+    std::fs::create_dir_all(todos_dir(workspace)).context("failed to create todos directory")?;
     let json = serde_json::to_string_pretty(todo).context("failed to serialize todo")?;
     std::fs::write(&path, json).context("failed to write todo file")?;
     Ok(())
 }
 
 /// Load a todo list from disk by ID.
+///
+/// # Errors
+///
+/// Returns an error when the id is not a plain name ([`todo_path`]) or the
+/// file cannot be read or parsed.
 pub fn load_todo(workspace: &Path, id: &str) -> Result<TodoList> {
-    let path = todos_dir(workspace).join(format!("{id}.json"));
+    let path = todo_path(workspace, id)?;
     let json =
         std::fs::read_to_string(&path).with_context(|| format!("failed to read todo '{id}'"))?;
     serde_json::from_str(&json).with_context(|| format!("failed to parse todo '{id}'"))
 }
 
-/// List all todo list IDs from disk.
+/// List all todo list IDs from disk: the store's `.json` files named as
+/// [`todo_path`] accepts.
 pub fn list_todo_ids(workspace: &Path) -> Result<Vec<String>> {
     let dir = todos_dir(workspace);
     if !dir.exists() {
@@ -119,9 +171,12 @@ pub fn list_todo_ids(workspace: &Path) -> Result<Vec<String>> {
     }
     let mut ids = Vec::new();
     for entry in std::fs::read_dir(&dir).context("failed to read todos directory")? {
-        let entry = entry?;
-        if let Some(name) = entry.path().file_stem() {
-            ids.push(name.to_string_lossy().to_string());
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "json")
+            && let Some(name) = path.file_stem().and_then(|name| name.to_str())
+            && todo_path(workspace, name).is_ok()
+        {
+            ids.push(name.to_string());
         }
     }
     ids.sort();
@@ -129,8 +184,13 @@ pub fn list_todo_ids(workspace: &Path) -> Result<Vec<String>> {
 }
 
 /// Delete a todo list from disk.
+///
+/// # Errors
+///
+/// Returns an error when the id is not a plain name ([`todo_path`]) or the
+/// file cannot be removed.
 pub fn delete_todo(workspace: &Path, id: &str) -> Result<()> {
-    let path = todos_dir(workspace).join(format!("{id}.json"));
+    let path = todo_path(workspace, id)?;
     if path.exists() {
         std::fs::remove_file(&path).with_context(|| format!("failed to delete todo '{id}'"))?;
     }

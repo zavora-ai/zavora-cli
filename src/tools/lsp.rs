@@ -35,6 +35,30 @@ pub async fn shutdown() {
     }
 }
 
+/// `file_path` resolved inside `workspace`, through its links: the tool reads
+/// the whole file and sends it to a language server, so it reads only what
+/// the workspace's file tools could.
+fn workspace_file(workspace: &Path, file_path: &str) -> Result<PathBuf, String> {
+    let joined = if Path::new(file_path).is_absolute() {
+        PathBuf::from(file_path)
+    } else {
+        workspace.join(file_path)
+    };
+    let resolved = joined
+        .canonicalize()
+        .map_err(|_| format!("file does not exist: {file_path}"))?;
+    let root = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf());
+    if !resolved.starts_with(&root) {
+        return Err(format!(
+            "'{file_path}' is outside the workspace '{}'; the lsp tool reads workspace files only",
+            root.display()
+        ));
+    }
+    Ok(resolved)
+}
+
 pub async fn lsp_tool_response(args: &Value) -> Value {
     let manager = match LSP_MANAGER.get() {
         Some(m) => m,
@@ -57,19 +81,11 @@ pub async fn lsp_tool_response(args: &Value) -> Value {
     let line = args.get("line").and_then(Value::as_u64).unwrap_or(1) as u32;
     let character = args.get("character").and_then(Value::as_u64).unwrap_or(1) as u32;
 
-    // Resolve path
-    let abs_path = if Path::new(file_path).is_absolute() {
-        PathBuf::from(file_path)
-    } else {
-        std::env::current_dir().unwrap_or_default().join(file_path)
+    let workspace = std::env::current_dir().unwrap_or_default();
+    let abs_path = match workspace_file(&workspace, file_path) {
+        Ok(path) => path,
+        Err(message) => return error("invalid_path", message),
     };
-
-    if !abs_path.exists() {
-        return error(
-            "invalid_path",
-            format!("file does not exist: {}", file_path),
-        );
-    }
     if let Ok(meta) = std::fs::metadata(&abs_path)
         && meta.len() > MAX_FILE_SIZE
     {
@@ -446,4 +462,32 @@ fn symbol_kind_name(kind: u64) -> &'static str {
 
 fn error(code: &str, message: impl Into<String>) -> Value {
     json!({ "status": "error", "code": code, "error": message.into() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::workspace_file;
+
+    /// The lsp tool reads only workspace files, however the path is spelled.
+    #[test]
+    fn files_outside_the_workspace_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(workspace.join("src")).unwrap();
+        std::fs::write(workspace.join("src/main.rs"), "fn main() {}").unwrap();
+        std::fs::write(dir.path().join("secret.rs"), "// outside").unwrap();
+        let outside = dir.path().join("secret.rs").display().to_string();
+        for path in ["../secret.rs", "src/../../secret.rs", outside.as_str()] {
+            assert!(workspace_file(&workspace, path).is_err(), "{path}");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.path().join("secret.rs"), workspace.join("link.rs"))
+                .unwrap();
+            assert!(workspace_file(&workspace, "link.rs").is_err());
+        }
+        for path in ["src/main.rs", "./src/../src/main.rs"] {
+            assert!(workspace_file(&workspace, path).is_ok(), "{path}");
+        }
+    }
 }

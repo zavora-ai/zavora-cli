@@ -265,10 +265,8 @@ async fn enable_with(args: &Value, install: Installer<'_>) -> Value {
         }
     }
 
-    if !configured.is_empty() {
-        crate::governance::trust::refresh_recorded_trust();
-    }
-
+    // An approved call is not a trust decision: the next run asks before
+    // loading the servers it added (docs/FOLDER_TRUST.md).
     let enabled = capabilities::set_pack_enabled(&capabilities::state_path(), plan.pack_id, true);
     let enable_error = enabled.as_ref().err().map(ToString::to_string);
 

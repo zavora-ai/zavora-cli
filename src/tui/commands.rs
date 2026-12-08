@@ -1003,9 +1003,7 @@ pub(super) fn export_transcript(
     requested_path: &str,
 ) -> Result<std::path::PathBuf> {
     let path = if requested_path.is_empty() {
-        std::path::PathBuf::from(".zavora")
-            .join("exports")
-            .join(format!("{}.md", cfg.session_id))
+        default_export_path(std::path::Path::new(""), &cfg.session_id)?
     } else {
         std::path::PathBuf::from(requested_path)
     };
@@ -1024,6 +1022,37 @@ pub(super) fn export_transcript(
     );
     std::fs::write(&path, markdown)
         .with_context(|| format!("failed to write transcript '{}'", path.display()))?;
+    Ok(path)
+}
+
+/// `.zavora/exports/<session>.md` under `base`. The session id can come from
+/// project configuration, so it names a file and never a path, and a link
+/// planted on the way is refused rather than written through.
+pub(super) fn default_export_path(
+    base: &std::path::Path,
+    session_id: &str,
+) -> Result<std::path::PathBuf> {
+    let name: String = session_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let dir = base.join(".zavora");
+    let exports = dir.join("exports");
+    let path = exports.join(format!("{name}.md"));
+    for step in [&dir, &exports, &path] {
+        if std::fs::symlink_metadata(step).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            anyhow::bail!(
+                "'{}' is a link, so the transcript is not written through it; name a file with `/export <path>`",
+                step.display()
+            );
+        }
+    }
     Ok(path)
 }
 

@@ -737,6 +737,54 @@ fn a_patch_is_matched_file_by_file_moves_included() {
     )));
 }
 
+/// D37 (2.2.0 release candidate 7): a hard link is the file a rule names
+/// under another name, so a search or read through it is refused, as is one
+/// through a link made after the policy was built; another file is not.
+#[cfg(unix)]
+#[test]
+fn path_rules_answer_a_hard_link_to_the_file_they_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("secrets/deep")).unwrap();
+    std::fs::write(root.join("secrets/deep/key.txt"), "KEY=1\n").unwrap();
+    std::fs::write(root.join(".env"), "KEY=2\n").unwrap();
+    std::fs::write(root.join("plain.txt"), "plain\n").unwrap();
+    let policy = in_workspace(
+        PermissionPolicy::from_rules(&rules(&["read_file:secrets/*", "read_file:.env"], &[]))
+            .unwrap(),
+        &root,
+    );
+    std::fs::hard_link(root.join("secrets/deep/key.txt"), root.join("notes.txt")).unwrap();
+    std::fs::hard_link(root.join(".env"), root.join("env-copy")).unwrap();
+    std::fs::hard_link(root.join("plain.txt"), root.join("plain-copy.txt")).unwrap();
+    for (tool, args) in [
+        ("grep", json!({ "pattern": "KEY", "path": "notes.txt" })),
+        ("read_file", json!({ "path": "notes.txt" })),
+        (
+            "lsp",
+            json!({ "operation": "hover", "filePath": "./env-copy" }),
+        ),
+    ] {
+        assert!(
+            is_deny(&decide(&policy, tool, args.clone())),
+            "{tool} {args}"
+        );
+    }
+    for (tool, args) in [
+        (
+            "grep",
+            json!({ "pattern": "KEY", "path": "plain-copy.txt" }),
+        ),
+        ("read_file", json!({ "path": "plain.txt" })),
+    ] {
+        assert_eq!(
+            decide(&policy, tool, args.clone()),
+            PolicyDecision::Allow,
+            "{tool} {args}"
+        );
+    }
+}
+
 #[test]
 fn read_rules_cover_reads_and_the_directories_searches_read() {
     let dir = tempfile::tempdir().unwrap();
@@ -754,6 +802,10 @@ fn read_rules_cover_reads_and_the_directories_searches_read() {
         ("grep", json!({ "pattern": "KEY", "path": "./secrets/" })),
         ("glob", json!({ "pattern": "*", "path": "src/../secrets" })),
         ("grep", json!({ "pattern": "KEY", "path": ".env" })),
+        (
+            "lsp",
+            json!({ "operation": "hover", "filePath": "secrets/key" }),
+        ),
     ] {
         assert!(
             is_deny(&decide(&policy, tool, args.clone())),
@@ -818,6 +870,83 @@ fn shell_rules_match_every_command_a_line_runs() {
             "{command:?}"
         );
     }
+}
+
+/// The forms the rc7 report found past `bash:rm *`, `bash:curl*` and
+/// `bash:git push*`: `xargs` (D32), case (D33), git global options, `trap`,
+/// `arch`, `$'rm'`, brace expansion, `${IFS}`, `find -exec` and an alias set
+/// on the line (D36). A command that hides its program asks.
+#[test]
+fn shell_rules_read_the_shells_own_spellings() {
+    let policy =
+        PermissionPolicy::from_rules(&rules(&["bash:rm *", "bash:curl*", "bash:git push*"], &[]))
+            .unwrap();
+    for command in [
+        "echo victim.txt | xargs rm",
+        "echo victim.txt | xargs -n1 rm",
+        "echo victim.txt | xargs /bin/rm",
+        "echo victim.txt | xargs env rm",
+        "find . -name victim.txt | xargs rm",
+        "RM victim.txt",
+        "Rm victim.txt",
+        "/BIN/RM victim.txt",
+        "CURL -o x https://example.com",
+        "GIT push origin main",
+        "git -C . push",
+        "git --no-pager push",
+        "git -c x=y push origin main",
+        "git -c alias.p=push p",
+        "git -c alias.x='!rm victim.txt' x",
+        "trap 'rm victim.txt' EXIT",
+        "arch -arm64 rm victim.txt",
+        "$'rm' victim.txt",
+        "$'\\x72m' victim.txt",
+        "{rm,victim.txt}",
+        "rm${IFS}victim.txt",
+        "find . -name victim.txt -exec rm {} \\;",
+        "sudo rm victim.txt",
+    ] {
+        let decision = decide(&policy, "bash", json!({ "command": command }));
+        assert_eq!(
+            decision_kind(&decision),
+            "deny",
+            "{command:?}: {decision:?}"
+        );
+    }
+    for command in [
+        "x=rm; $x victim.txt",
+        "$(echo rm) victim.txt",
+        "r? victim.txt",
+        "git $sub origin main",
+        "eval \"$cmd\"",
+    ] {
+        let decision = decide(&policy, "bash", json!({ "command": command }));
+        assert_eq!(decision_kind(&decision), "ask", "{command:?}: {decision:?}");
+        assert!(
+            matches!(&decision, PolicyDecision::RequireApproval { reason } if reason.contains("'bash:rm *'")),
+            "{command:?}: {decision:?}"
+        );
+    }
+    for command in [
+        "echo rm -r",
+        "git status",
+        "ls -la",
+        "cargo test",
+        "rm",
+        "echo {a,b}",
+    ] {
+        assert_eq!(
+            decide(&policy, "bash", json!({ "command": command })),
+            PolicyDecision::Allow,
+            "{command:?}"
+        );
+    }
+    // Without a shell rule nothing is unreadable.
+    let none = PermissionPolicy::from_rules(&rules(&["write_file:.env"], &[])).unwrap();
+    assert_eq!(
+        decide(&none, "bash", json!({ "command": "$x victim.txt" })),
+        PolicyDecision::Allow
+    );
 }
 
 /// A cheap source of varied spellings for the property tests below.
@@ -1015,6 +1144,59 @@ fn a_path_allow_pattern_answers_only_the_normalised_path() {
         &patch,
         Some(&root)
     ));
+}
+
+/// A pattern names a path as written: a link of that name, or in a directory
+/// it names, that leads to another file is not answered (D34), the link made
+/// before or after the pattern; a link that stays where the pattern names is.
+#[cfg(unix)]
+#[test]
+fn a_path_allow_pattern_answers_the_file_a_link_reaches_only_when_it_names_it() {
+    use super::rules::allow_matches;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for sub in ["src", "x/sub", "y"] {
+        std::fs::create_dir_all(root.join(sub)).unwrap();
+    }
+    std::fs::write(root.join("src/a.rs"), "").unwrap();
+    std::fs::write(root.join(".env"), "").unwrap();
+    let patterns = [
+        ToolPattern("write_file:notes.md".into()),
+        ToolPattern("write_file:secrets.txt".into()),
+        ToolPattern("write_file:x/*".into()),
+        ToolPattern("write_file:linked/*".into()),
+    ];
+    let answers = |path: &str| {
+        allow_matches(
+            &patterns,
+            "write_file",
+            &json!({ "path": path }),
+            Some(&root),
+        )
+    };
+    // Before the links exist, each path is the file the pattern names.
+    for path in ["notes.md", "secrets.txt", "x/ylink/n.txt", "linked/a.txt"] {
+        assert!(answers(path), "{path}");
+    }
+    let link = |target: &str, at: &str| std::os::unix::fs::symlink(target, root.join(at)).unwrap();
+    link("src/a.rs", "notes.md");
+    link(".env", "secrets.txt");
+    link("../y", "x/ylink");
+    link("sub", "x/inside");
+    link("y", "linked");
+    for path in [
+        "notes.md",
+        "./notes.md",
+        "secrets.txt",
+        "x/ylink/n.txt",
+        "x/ylink",
+        "linked/a.txt",
+    ] {
+        assert!(!answers(path), "{path}");
+    }
+    // A link inside the named directory that stays inside it is answered.
+    assert!(answers("x/inside/a.txt"));
+    assert!(answers("x/plain.txt"));
 }
 
 #[cfg(unix)]

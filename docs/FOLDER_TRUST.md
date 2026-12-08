@@ -88,8 +88,8 @@ running session's configuration is already loaded.
 
 Headless commands (`ask`, `workflow`, `release-plan`, `agents run`, `teams run`,
 `ralph`, durable agent workers), `server serve`, `mcp serve`, and every
-non-interactive run never prompt. An untrusted folder is skipped, and stderr says
-so on one line:
+non-interactive run never prompt. A folder never trusted is skipped, and stderr
+says so on one line:
 
 ```text
 zavora: project configuration in /home/ana/src/acme-api was skipped because the folder is not trusted (1 config file, 1 hook, 1 MCP server, 2 agents, 1 skill, 1 instruction file). Run `zavora-cli trust grant` to trust it, or pass --trust (or set ZAVORA_TRUST_WORKSPACE=1) for one run.
@@ -113,6 +113,29 @@ zavora-cli --trust ask "Review the diff"
 `trusted_folders` is read only from your own configuration (or a file named with
 `--config-path`), never from a project's.
 
+A folder you trusted whose configuration changed since is different: a command
+that runs the model there (`ask`, `chat` without a terminal, `workflow`,
+`release-plan`, `ralph`, `eval`, `agents run|spawn|resume|...`, `teams run`,
+`approvals resume`, `server serve`, `mcp serve`) exits with code 42 before
+loading anything, and names each file:
+
+```text
+error: [INPUT] project configuration in /home/ana/src/acme-api changed since you trusted it, and this run cannot ask you about it:
+  Added (1):
+    - pkg/.zavora/config.toml
+  Changed (1):
+    - GEMINI.md
+Review it with `zavora-cli trust show`, then run `zavora-cli trust grant` to trust it, or pass --trust (or set ZAVORA_TRUST_WORKSPACE=1) to trust it for this run only.
+```
+
+It stops rather than run without the configuration you trusted, because that
+run would drop the project's deny and ask rules, servers and instructions and
+still exit 0. Loading only the unchanged files is not offered: a skill or
+plugin is several files that only make sense together. Commands that report or
+manage configuration (`trust`, `profiles show`, `doctor`, `mcp list`, `skills
+list`, ...) go on without the project's configuration and print the one-line
+notice.
+
 ## What is recorded, and when Zavora asks again
 
 Decisions live in `~/.zavora/trust/` (or `ZAVORA_TRUST_DIR`), one file per
@@ -121,29 +144,49 @@ folder, readable by you only. A decision is keyed by the canonical path of the
 directory when there is none — so a project moved or copied elsewhere is a new,
 untrusted folder.
 
-Each decision carries a fingerprint of what the folder would **run**:
+Each decision carries the digest of every configuration file a run loads, in
+the working directory, the project root and every directory between them:
 
-| Fingerprinted | Asks again when |
+| Fingerprinted | Where |
 |---|---|
-| Hooks | A hook's command, matcher, timeout or event changes, or one is added or removed; a plugin hooks file changes |
-| MCP servers | A server's command, arguments, environment, endpoint or enabled state changes, or one is added or removed |
-| Plugins | A plugin is added, removed, or its manifest changes |
-| Language servers | `.zavora/lsp.json` or `.kiro/settings/lsp.json` changes |
+| Configuration files | `.zavora/config.toml`, `agents.toml`, `agent-selection.toml`, `skills.toml`, `plugins.toml`, `capabilities.toml`, `lsp.json`; `.mcp.json`; `.adk/harness.toml`, `.adk/vision.toml`; `.kiro/settings/lsp.json`; `.gemini/settings.json` |
+| Instruction files | `AGENTS.md`, `AGENTS.override.md`, `AGENT.md`, `CLAUDE.md`, `CLAUDE.local.md`, `GEMINI.md`, `MEMORY.md`, `.claude/CLAUDE.md`, `.gemini/GEMINI.md`, `.adk/AGENTS.md`, and every file they import; `AGENTS.md`, `AGENT.md` and `CLAUDE.md` also four directories below the working directory, where the harness reads them as the model works |
+| Every file below | `.agents/`, `.skills/`, `.adk/skills/`, the agent, skill, plugin and rule directories of `.claude/`, `.gemini/`, `.opencode/`, `.grok/` and `.zavora/`, `.zavora/teams/`, `.claude-plugin/`, `.codex-plugin/`: a skill or plugin runs its own scripts |
+| Plugins | Each plugin's manifest, hooks, MCP and app files, entry points and component directories, wherever `.zavora/plugins.toml` puts them |
 
-Instruction files, skills, agent prompts and teams are listed in the summary but
-not fingerprinted: they are text you edit often, and asking on every edit would
-teach people to answer "yes" without reading. A change to what runs is asked
-about because it is the change that matters.
+Zavora's own state in `.zavora/` — sessions, memory, telemetry, todos, file
+history, the search index — is not configuration and is not fingerprinted.
 
-Until a changed folder is trusted again, Zavora skips its configuration, and
-the interactive prompt and the headless notice name what changed
-(`hooks`, `mcp servers`, `plugins`, `language servers`).
+A file added, changed or removed since the folder was trusted — by you, `git`,
+a sandboxed command or an edit you approved — asks again: the interactive
+prompt lists each file under Added, Changed and Removed, `zavora-cli trust show`
+lists them, and a headless run stops ([above](#runs-with-nobody-to-ask)).
+Approving the model's edit of `GEMINI.md` is not trusting the result, so the
+next run asks. This includes text you edit often: an instruction file is what
+steers the model, and a file a command or a merge changed reads the same as
+one you wrote.
+
+A run started in a subdirectory of a trusted project is not trusted for that
+subdirectory's own configuration: its files are new to the root's record, so
+the run asks (or stops, headless) until you trust the folder from there.
+Trusting it there adds the subdirectory's files to the same record and keeps
+the root's.
+
+During a run, every loader checks the files again before it reads project
+configuration: once one is added, changed or removed, no more project
+configuration loads in that run, stderr says which file, and the next start
+asks.
+
+Decisions recorded by Zavora before 2.2 list no files, so each trusted folder
+asks once after the upgrade, listing every file as added.
 
 Commands that change MCP servers at your request — `mcp add`, `mcp remove`,
-`mcp enable`, `mcp disable`, and an approved `capability_enable` — write to the
-project's `.zavora/config.toml` only in a folder you trusted, and refresh its
-fingerprint so your own change does not ask again. In any other folder they
-write to `~/.zavora/config.toml`.
+`mcp enable`, `mcp disable` — write to the project's `.zavora/config.toml` only
+in a folder you trusted, and record that file's new digest so your own change
+does not ask again; any other change still asks. In any other folder they
+write to `~/.zavora/config.toml`. The model's `capability_enable`, even when you
+approve it, records nothing: the next run asks before loading the servers it
+added.
 
 ## A trusted folder's configuration only tightens
 

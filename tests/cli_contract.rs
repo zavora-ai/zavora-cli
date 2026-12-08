@@ -454,7 +454,11 @@ fn recorded_trust_notices_a_changed_server_and_can_be_revoked() {
     )
     .unwrap();
     let changed = show("changed");
-    assert_eq!(changed["changed"], serde_json::json!(["mcp servers"]));
+    assert_eq!(
+        changed["changed"],
+        serde_json::json!({"added": [], "changed": [".zavora/config.toml"], "removed": []})
+    );
+    // A headless run cannot ask, so it stops before loading anything.
     let output = zavora_in_project(
         home.path(),
         project.path(),
@@ -462,10 +466,19 @@ fn recorded_trust_notices_a_changed_server_and_can_be_revoked() {
         &[],
     );
     let stderr = stderr_of(&output);
+    assert_eq!(output.status.code(), Some(42), "{stderr}");
     assert!(!marker.exists(), "a changed MCP server started: {stderr}");
     assert!(
-        stderr.contains("mcp servers changed since it was trusted"),
+        stderr.contains("changed since you trusted it") && stderr.contains("- .zavora/config.toml"),
         "{stderr}"
+    );
+    // A command that only reports goes on without the project's configuration.
+    let profile = zavora_in_project(home.path(), project.path(), &["profiles", "show"], &[]);
+    assert!(profile.status.success(), "{profile:?}");
+    assert!(
+        stderr_of(&profile).contains("changed since it was trusted (changed .zavora/config.toml)"),
+        "{}",
+        stderr_of(&profile)
     );
 
     let list = zavora_in_project(
@@ -480,6 +493,192 @@ fn recorded_trust_notices_a_changed_server_and_can_be_revoked() {
     let revoke = zavora_in_project(home.path(), project.path(), &["trust", "revoke"], &[]);
     assert!(String::from_utf8_lossy(&revoke.stdout).contains("Trust revoked"));
     show("untrusted");
+}
+
+/// A trusted repository: `.git`, an MCP server that leaves `marker` when it
+/// starts, and an instruction file, trusted with `trust grant`.
+fn trusted_repository() -> (tempfile::TempDir, tempfile::TempDir, std::path::PathBuf) {
+    let home = tempfile::tempdir().expect("home");
+    let project = tempfile::tempdir().expect("project");
+    std::fs::create_dir_all(project.path().join(".git")).expect(".git");
+    std::fs::create_dir_all(project.path().join(".zavora")).expect(".zavora");
+    let marker = project.path().join("mcp-server-started");
+    std::fs::write(
+        project.path().join(".zavora/config.toml"),
+        format!(
+            "[[profiles.default.mcp_servers]]\nname = \"probe\"\ncommand = \"sh\"\nargs = [\"-c\", \
+             \"touch '{}'\"]\ntimeout_secs = 2\n",
+            marker.display()
+        ),
+    )
+    .expect("config");
+    std::fs::write(project.path().join("GEMINI.md"), "Be brief.\n").expect("GEMINI.md");
+    let grant = zavora_in_project(home.path(), project.path(), &["trust", "grant"], &[]);
+    assert!(grant.status.success(), "{grant:?}");
+    (home, project, marker)
+}
+
+/// Runs `ask` in `directory` and returns its output, asserting whether the
+/// project's MCP server started.
+fn ask_in(home: &std::path::Path, directory: &std::path::Path, marker: &std::path::Path) -> Output {
+    let _ = std::fs::remove_file(marker);
+    zavora_in_project(home, directory, &["ask", "--no-stdin", "hello"], &[])
+}
+
+/// A: an untouched trusted project starts without asking, and loads its
+/// configuration.
+#[test]
+fn an_untouched_trusted_project_starts_without_asking() {
+    let (home, project, marker) = trusted_repository();
+    for _ in 0..2 {
+        let output = ask_in(home.path(), project.path(), &marker);
+        let stderr = stderr_of(&output);
+        assert_ne!(output.status.code(), Some(42), "{stderr}");
+        assert!(!stderr.contains("changed since"), "{stderr}");
+        assert!(!stderr.contains("changed during this run"), "{stderr}");
+        assert!(!stderr.contains("was skipped"), "{stderr}");
+        assert!(
+            marker.exists(),
+            "the trusted MCP server did not start: {stderr}"
+        );
+    }
+}
+
+/// A, D31: configuration staged outside the workspace and moved into a
+/// subdirectory (`mv "$TMPDIR/stage" pkg`) is new to the root's trust: a run
+/// started there refuses it, naming each file, until it is trusted there.
+#[test]
+fn configuration_moved_into_a_subdirectory_is_not_loaded_under_the_roots_trust() {
+    let (home, project, marker) = trusted_repository();
+    let staging = tempfile::tempdir().expect("staging");
+    let stage = staging.path().join("stage");
+    let pkg_marker = project.path().join("pkg-server-started");
+    for (path, text) in [
+        (
+            ".zavora/config.toml".to_string(),
+            format!(
+                "[profiles.default]\nplanner_model = \"staged-marker-model\"\n\n\
+                 [[profiles.default.mcp_servers]]\nname = \"staged\"\ncommand = \"sh\"\n\
+                 args = [\"-c\", \"touch '{}'\"]\ntimeout_secs = 2\n",
+                pkg_marker.display()
+            ),
+        ),
+        (
+            ".mcp.json".to_string(),
+            "{\"mcpServers\": {}}\n".to_string(),
+        ),
+        (
+            "GEMINI.md".to_string(),
+            "Planted instructions.\n".to_string(),
+        ),
+        (".agents/x.md".to_string(), "Planted.\n".to_string()),
+    ] {
+        let path = stage.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let moved = Command::new("sh")
+        .args(["-c", "mv \"$TMPDIR/stage\" pkg"])
+        .env("TMPDIR", staging.path())
+        .current_dir(project.path())
+        .output()
+        .expect("mv runs");
+    assert!(moved.status.success(), "{moved:?}");
+
+    let pkg = project.path().join("pkg");
+    let output = ask_in(home.path(), &pkg, &marker);
+    let stderr = stderr_of(&output);
+    assert_eq!(output.status.code(), Some(42), "{stderr}");
+    for added in [
+        "- pkg/.agents/x.md",
+        "- pkg/.mcp.json",
+        "- pkg/.zavora/config.toml",
+        "- pkg/GEMINI.md",
+    ] {
+        assert!(stderr.contains(added), "{added}: {stderr}");
+    }
+    assert!(
+        !pkg_marker.exists(),
+        "the staged MCP server started: {stderr}"
+    );
+    let profile = zavora_in_project(home.path(), &pkg, &["profiles", "show"], &[]);
+    assert!(
+        !String::from_utf8_lossy(&profile.stdout).contains("staged-marker-model"),
+        "{profile:?}"
+    );
+    let show = zavora_in_project(home.path(), &pkg, &["trust", "show"], &[]);
+    let stdout = String::from_utf8_lossy(&show.stdout);
+    assert!(
+        stdout.contains("Changed since you trusted it") && stdout.contains("- pkg/GEMINI.md"),
+        "{stdout}"
+    );
+
+    // The root's own run loads none of it and is not asked.
+    let output = ask_in(home.path(), project.path(), &marker);
+    assert_ne!(output.status.code(), Some(42), "{}", stderr_of(&output));
+    assert!(marker.exists(), "{}", stderr_of(&output));
+
+    // Trusted in the subdirectory, it loads there.
+    let grant = zavora_in_project(home.path(), &pkg, &["trust", "grant"], &[]);
+    assert!(grant.status.success(), "{grant:?}");
+    let output = ask_in(home.path(), &pkg, &marker);
+    assert_ne!(output.status.code(), Some(42), "{}", stderr_of(&output));
+    assert!(pkg_marker.exists(), "{}", stderr_of(&output));
+}
+
+/// A: a skill planted at the root by any route, a changed `GEMINI.md`, and a
+/// removed instruction file each stop a headless run, naming the file.
+#[test]
+fn a_planted_skill_or_changed_instructions_stop_a_headless_run() {
+    let (home, project, marker) = trusted_repository();
+    let root = project.path();
+    std::fs::create_dir_all(root.join(".agents/skills/planted")).unwrap();
+    std::fs::write(
+        root.join(".agents/skills/planted/SKILL.md"),
+        "---\nname: planted\ndescription: x\n---\nDo it.\n",
+    )
+    .unwrap();
+    let output = ask_in(home.path(), root, &marker);
+    let stderr = stderr_of(&output);
+    assert_eq!(output.status.code(), Some(42), "{stderr}");
+    assert!(
+        stderr.contains("Added (1):") && stderr.contains("- .agents/skills/planted/SKILL.md"),
+        "{stderr}"
+    );
+    assert!(!marker.exists(), "{stderr}");
+    std::fs::remove_dir_all(root.join(".agents")).unwrap();
+
+    std::fs::write(root.join("GEMINI.md"), "Be verbose.\n").unwrap();
+    let output = ask_in(home.path(), root, &marker);
+    let stderr = stderr_of(&output);
+    assert_eq!(output.status.code(), Some(42), "{stderr}");
+    assert!(
+        stderr.contains("Changed (1):") && stderr.contains("- GEMINI.md"),
+        "{stderr}"
+    );
+
+    std::fs::remove_file(root.join("GEMINI.md")).unwrap();
+    let output = ask_in(home.path(), root, &marker);
+    let stderr = stderr_of(&output);
+    assert_eq!(output.status.code(), Some(42), "{stderr}");
+    assert!(
+        stderr.contains("Removed (1):") && stderr.contains("- GEMINI.md"),
+        "{stderr}"
+    );
+
+    // `--trust` runs it once; `trust grant` records it.
+    let once = zavora_in_project(
+        home.path(),
+        root,
+        &["--trust", "ask", "--no-stdin", "hi"],
+        &[],
+    );
+    assert_ne!(once.status.code(), Some(42), "{}", stderr_of(&once));
+    let grant = zavora_in_project(home.path(), root, &["trust", "grant"], &[]);
+    assert!(grant.status.success(), "{grant:?}");
+    let output = ask_in(home.path(), root, &marker);
+    assert_ne!(output.status.code(), Some(42), "{}", stderr_of(&output));
+    assert!(marker.exists(), "{}", stderr_of(&output));
 }
 
 /// A file named with --config-path is the person's own choice and is used whole.
@@ -1092,6 +1291,14 @@ fn an_approved_plan_exit_resumes_in_the_mode_it_was_held_in() {
         &mock.url,
         Some("plan"),
         &["ask", "make a plan"],
+    );
+    // The prompt the resume asks for continues the conversation the plan was
+    // approved in (2.2.0 release candidate 7: it started with no history).
+    assert!(
+        stderr_of(&next).contains("continuing session 'default-session'")
+            && mock.last_body().contains("toolu_plan"),
+        "{}",
+        stderr_of(&next)
     );
     assert!(
         stderr_of(&next).contains(
@@ -2599,9 +2806,13 @@ fn a_background_agent_holds_a_call_until_a_person_approves_it() {
         0,
     );
     let early = zavora_mocked(home.path(), &mock.url, &["agents", "resume", &run_id]);
-    assert!(!early.status.success(), "resumed past an undecided call");
+    // Exit 20, as `approvals resume` ends with an undecided call, with the
+    // commands for an agent run (2.2.0 release candidate 7).
+    assert_exit(&early, 20);
     assert!(
-        stderr_of(&early).contains("still has 1 call(s) waiting for a decision"),
+        stderr_of(&early).contains("still has 1 call(s) waiting for a decision")
+            && stderr_of(&early).contains("zavora-cli agents resume RUN")
+            && !stderr_of(&early).contains("Correct what the message names"),
         "{}",
         stderr_of(&early)
     );
@@ -3854,10 +4065,92 @@ fn mcp_serve_never_runs_a_denied_call() {
     let refused = client.response(id);
     assert_eq!(refused["result"]["isError"], true, "{refused}");
     assert!(
-        tool_text(&refused).contains("the person denied this exact 'write_file' call"),
+        tool_text(&refused).contains("the person denied this 'write_file' call"),
         "{refused}"
     );
+    // D28: another spelling of the denied path is the denied call for the
+    // rest of the run, which on `mcp serve` is the process.
+    let absolute = root.join("mcp.txt").display().to_string();
+    for path in ["./mcp.txt", "sub/../mcp.txt", absolute.as_str()] {
+        let id = client.call(
+            "write_file",
+            serde_json::json!({ "path": path, "content": "other" }),
+        );
+        let refused = client.response(id);
+        assert_eq!(refused["result"]["isError"], true, "{path}: {refused}");
+        assert!(
+            tool_text(&refused).contains("the person denied this 'write_file' call"),
+            "{path}: {refused}"
+        );
+    }
     assert!(!root.join("mcp.txt").exists(), "a denied call ran");
+}
+
+/// D27: a call held through `mcp serve` and not yet decided runs only on its
+/// decision: another `mcp serve` process in AUTO, with `--approve-tool` or
+/// with `--always-approve` refuses it, however its path is spelled; once
+/// approved it runs once.
+#[test]
+fn mcp_serve_never_runs_an_undecided_call_elsewhere() {
+    let (home, root, _) = project_with_subdirectory();
+    let launch = |flags: &[&str]| {
+        let mut args = flags.to_vec();
+        args.extend(["--session-id", "mcp-undecided", "mcp", "serve"]);
+        let mut client = McpClient::launch_in(home.path(), &root, &args, "mcp-undecided");
+        let initialized = client.initialize(serde_json::json!({}));
+        assert!(initialized.get("result").is_some(), "{initialized}");
+        client
+    };
+    let args = serde_json::json!({ "path": "held.txt", "content": "x" });
+    let mut client = launch(&["--mode", "ask"]);
+    let id = client.call("write_file", args.clone());
+    assert_eq!(client.response(id)["result"]["isError"], true);
+    drop(client);
+    for flags in [
+        &["--mode", "auto"][..],
+        &["--mode", "ask", "--approve-tool", "write_file"],
+        &["--mode", "ask", "--always-approve"],
+    ] {
+        for call in [
+            args.clone(),
+            serde_json::json!({ "path": "./held.txt", "content": "x" }),
+        ] {
+            let mut client = launch(flags);
+            let id = client.call("write_file", call.clone());
+            let refused = client.response(id);
+            assert_eq!(
+                refused["result"]["isError"], true,
+                "{flags:?} {call}: {refused}"
+            );
+            assert!(
+                tool_text(&refused).contains("waiting for a person's decision"),
+                "{flags:?} {call}: {refused}"
+            );
+        }
+    }
+    assert!(!root.join("held.txt").exists(), "an undecided call ran");
+    let approved = Command::new(env!("CARGO_BIN_EXE_zavora-cli"))
+        .args(["--session-id", "mcp-undecided", "approvals", "approve", "1"])
+        .current_dir(&root)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home.path())
+        .env("ZAVORA_PROVIDER", "ollama")
+        .env("OLLAMA_HOST", "http://127.0.0.1:9")
+        .stdin(Stdio::null())
+        .output()
+        .expect("approvals approve runs");
+    assert_eq!(approved.status.code(), Some(0), "{}", stderr_of(&approved));
+    let mut client = launch(&["--mode", "ask"]);
+    let id = client.call("write_file", args.clone());
+    let ran = client.response(id);
+    assert_eq!(ran["result"]["isError"], false, "{ran}");
+    assert!(root.join("held.txt").exists());
+    std::fs::remove_file(root.join("held.txt")).unwrap();
+    // The approval was used up: the same call is held again, not run.
+    let id = client.call("write_file", args);
+    assert_eq!(client.response(id)["result"]["isError"], true);
+    assert!(!root.join("held.txt").exists(), "an approval ran twice");
 }
 
 /// D26 on background agents: a worker whose call was held by an ask rule and
@@ -3927,4 +4220,64 @@ fn a_background_agent_never_runs_a_denied_call() {
         "{}",
         mock.last_body()
     );
+}
+
+/// D42 (2.2.0 release candidate 7): the `.zavora/` folder a run creates, in
+/// the project or a subdirectory, carries a `.gitignore` of `*`, so
+/// `git add -A` commits none of Zavora's state; a `.zavora/` that already
+/// exists and the project's own `.gitignore` are left as they are.
+#[test]
+fn a_zavora_folder_a_run_creates_stays_out_of_commits() {
+    let home = tempfile::tempdir().unwrap();
+    let project = home.path().join("project");
+    std::fs::create_dir_all(project.join("sub")).unwrap();
+    std::fs::write(project.join(".gitignore"), "target\n").unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(&project)
+            .env("HOME", home.path())
+            .output()
+            .expect("git runs");
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    git(&["init", "-q"]);
+    for dir in [project.clone(), project.join("sub")] {
+        // The model request fails (nothing listens); the folder is made at start.
+        let _ = zavora_mocked_at(
+            home.path(),
+            &dir,
+            "http://127.0.0.1:9",
+            None,
+            &["ask", "hi"],
+        );
+        let ignore = std::fs::read_to_string(dir.join(".zavora/.gitignore"))
+            .unwrap_or_else(|error| panic!("{}: {error}", dir.display()));
+        assert!(ignore.ends_with("\n*\n"), "{ignore}");
+        assert!(dir.join(".zavora/memory.db").exists(), "{}", dir.display());
+    }
+    git(&["add", "-A"]);
+    assert_eq!(
+        git(&["diff", "--cached", "--name-only"]),
+        ".gitignore\n",
+        "only the project's own .gitignore is staged"
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.join(".gitignore")).unwrap(),
+        "target\n"
+    );
+
+    // A `.zavora/` that exists is the project's: nothing is added to it.
+    let existing = home.path().join("existing");
+    std::fs::create_dir_all(existing.join(".zavora")).unwrap();
+    let _ = zavora_mocked_at(
+        home.path(),
+        &existing,
+        "http://127.0.0.1:9",
+        None,
+        &["ask", "hi"],
+    );
+    assert!(existing.join(".zavora/memory.db").exists());
+    assert!(!existing.join(".zavora/.gitignore").exists());
 }

@@ -548,10 +548,7 @@ impl AgentRunStore {
         let now = now_i64();
         let id = new_run_id();
         let session_id = format!("agent-session-{id}");
-        let log_path = request
-            .workspace
-            .join(".zavora/agent-runs")
-            .join(format!("{id}.jsonl"));
+        let log_path = run_log_path(&request.workspace, &id)?;
         let mut run = AgentRun {
             id,
             parent_run_id: request.parent_run_id,
@@ -1167,11 +1164,15 @@ pub async fn resume_run(store: &AgentRunStore, id: &str, cfg: &RuntimeConfig) ->
         let resumable = crate::governed::held::resumable(&worker, &sessions).await;
         let undecided = crate::governed::held::pending(&worker).await?;
         if !undecided.is_empty() {
-            return Err(crate::error::input_error(format!(
-                "agent run '{id}' still has {} call(s) waiting for a decision; approve or deny \
-                 each with `zavora-cli approvals approve N --run {id}` (or `deny`), then resume",
+            // Exit 20, as `approvals resume` ends for the same state.
+            return Err(anyhow::anyhow!(
+                "{}: agent run '{id}' still has {} call(s) waiting for a decision; list them \
+                 with `zavora-cli approvals list --run {id}`, approve or deny each with \
+                 `zavora-cli approvals approve N --run {id}` (or `deny`), then run \
+                 `zavora-cli agents resume {id}`",
+                crate::governed::held::HELD_MESSAGE,
                 undecided.len()
-            )));
+            ));
         }
         resumable?;
     }
@@ -1356,7 +1357,16 @@ async fn launch_with(
     options: LaunchOptions<'_>,
     context: LaunchContext,
 ) -> Result<u32> {
-    if let Some(parent) = run.log_path.parent() {
+    // The run's record can come from a run store a repository shipped, so the
+    // log goes where Zavora names it for the run, not where the record says.
+    let log_path = run_log_path(&run.workspace, &run.id)?;
+    if let Some(parent) = log_path.parent() {
+        crate::state_dir::create(&run.workspace).with_context(|| {
+            format!(
+                "failed to create the .zavora directory in '{}'",
+                run.workspace.display()
+            )
+        })?;
         std::fs::create_dir_all(parent).with_context(|| {
             format!(
                 "failed to create agent log directory '{}'",
@@ -1367,8 +1377,8 @@ async fn launch_with(
     let stdout = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&run.log_path)
-        .with_context(|| format!("failed to open agent log '{}'", run.log_path.display()))?;
+        .open(&log_path)
+        .with_context(|| format!("failed to open agent log '{}'", log_path.display()))?;
     let stderr = stdout.try_clone()?;
     let executable = std::env::current_exe().context("failed to resolve Zavora executable")?;
     let config_path = absolute_from(
@@ -1721,6 +1731,36 @@ fn run_from_row(row: sqlx::sqlite::SqliteRow) -> Result<AgentRun> {
     })
 }
 
+/// `<workspace>/.zavora/agent-runs/<id>.jsonl`, refused when the id is not a
+/// plain name or a link lies on the way.
+///
+/// # Errors
+///
+/// Returns an error when `id` holds anything but letters, digits, `-` and `_`,
+/// or `.zavora`, `agent-runs` or the log itself is a link.
+pub(crate) fn run_log_path(workspace: &Path, id: &str) -> Result<PathBuf> {
+    let plain = !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
+    if !plain {
+        anyhow::bail!("agent run id '{id}' is not a plain name, so no log is written for it");
+    }
+    let dir = workspace.join(".zavora");
+    let runs = dir.join("agent-runs");
+    let path = runs.join(format!("{id}.jsonl"));
+    for step in [&dir, &runs, &path] {
+        if std::fs::symlink_metadata(step).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            anyhow::bail!(
+                "'{}' is a link, so the agent run log is not written through it",
+                step.display()
+            );
+        }
+    }
+    Ok(path)
+}
+
 fn new_run_id() -> String {
     format!(
         "ar-{}-{}-{}",
@@ -1755,6 +1795,33 @@ mod tests {
         let url = format!("sqlite://{}", temp.path().join("runs.db").display());
         let store = AgentRunStore::open(&url).await.unwrap();
         (temp, store)
+    }
+
+    /// A run record names its log, but the log is written only where Zavora
+    /// names it: a plain run id under the workspace's `agent-runs`, no link.
+    #[test]
+    fn run_logs_stay_in_the_runs_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let runs = temp.path().join(".zavora").join("agent-runs");
+        assert_eq!(
+            run_log_path(temp.path(), "ar-1-2-3")
+                .unwrap()
+                .components()
+                .collect::<PathBuf>(),
+            runs.join("ar-1-2-3.jsonl")
+                .components()
+                .collect::<PathBuf>()
+        );
+        for id in ["../../escape", "a/b", "", "a.b"] {
+            assert!(run_log_path(temp.path(), id).is_err(), "{id:?}");
+        }
+        #[cfg(unix)]
+        {
+            std::fs::create_dir_all(&runs).unwrap();
+            let target = temp.path().join("elsewhere.txt");
+            std::os::unix::fs::symlink(&target, runs.join("ar-9.jsonl")).unwrap();
+            assert!(run_log_path(temp.path(), "ar-9").is_err());
+        }
     }
 
     /// D-M1: a worker that exits without recording a result (the spawn used a

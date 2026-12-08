@@ -637,6 +637,63 @@ fn warn_no_sandbox(reason: &str) {
     });
 }
 
+/// Environment-file templates, committed by convention without values:
+/// `read_file`, `grep` and `glob` read them like any other file.
+pub const ENV_TEMPLATES: [&str; 3] = ["example", "sample", "template"];
+
+/// The file patterns `read_file` refuses and `grep` and `glob` skip:
+/// `adk_devtools::DEFAULT_EXCLUDE_GLOBS` with its `.env.*` narrowed to every
+/// `.env.*` name except `.env.example`, `.env.sample` and `.env.template`.
+///
+/// The exclusion list has no negation, so the narrowing is spelled as globs
+/// over the names' common prefixes: for each prefix of a template name, the
+/// prefix itself (when it is not a template) and the prefix followed by a
+/// character no template continues it with. Matching ignores case.
+///
+/// # Example
+///
+/// ```rust
+/// use std::path::Path;
+///
+/// let workspace =
+///     adk_devtools::Workspace::new(".").exclude_globs(zavora_cli::governed::secret_file_globs());
+/// for secret in [".env", ".env.local", ".env.production", ".env.examples", "config/.env.e"] {
+///     assert!(workspace.is_excluded(Path::new(secret)), "{secret}");
+/// }
+/// for template in [".env.example", ".env.sample", ".env.template", "app/.ENV.Example"] {
+///     assert!(!workspace.is_excluded(Path::new(template)), "{template}");
+/// }
+/// ```
+pub fn secret_file_globs() -> Vec<String> {
+    let mut globs: Vec<String> = adk_devtools::DEFAULT_EXCLUDE_GLOBS
+        .iter()
+        .filter(|glob| **glob != ".env.*")
+        .map(ToString::to_string)
+        .collect();
+    let prefixes: std::collections::BTreeSet<&str> = ENV_TEMPLATES
+        .iter()
+        .flat_map(|name| (0..=name.len()).map(move |end| &name[..end]))
+        .collect();
+    for prefix in prefixes {
+        let next: std::collections::BTreeSet<char> = ENV_TEMPLATES
+            .iter()
+            .filter_map(|name| name.strip_prefix(prefix)?.chars().next())
+            .collect();
+        if next.is_empty() {
+            globs.push(format!(".env.{prefix}?*"));
+        } else {
+            globs.push(format!(
+                ".env.{prefix}[!{}]*",
+                next.into_iter().collect::<String>()
+            ));
+        }
+        if !ENV_TEMPLATES.contains(&prefix) {
+            globs.push(format!(".env.{prefix}"));
+        }
+    }
+    globs
+}
+
 /// The harness builder for one attempt at `plan`.
 fn assemble(
     cfg: Option<&RuntimeConfig>,
@@ -670,6 +727,7 @@ fn assemble(
     // `bash` runs in the workspace root with a minimal environment: the
     // caller's variables, API keys included, are not passed on.
     let workspace = adk_devtools::Workspace::new(&root)
+        .exclude_globs(secret_file_globs())
         .allow_bash(shell)
         .bash_timeout(parts.tool_timeout);
     let secret_guard = Arc::new(crate::guardrail::secrets::SecretGuard::for_config(
@@ -692,8 +750,9 @@ fn assemble(
         .tool_timeout(parts.tool_timeout)
         .team_delegates(parts.delegates.clone())
         .add_operator_policy(Arc::new(sandbox::ProtectedPaths::new(&root)))
+        .add_operator_policy(Arc::new(sandbox::GrepStart::new(&root)))
         // A held call's decision answers it in every mode.
-        .add_operator_policy(Arc::new(held::DecidedCalls::new(&project)))
+        .add_operator_policy(Arc::new(held::DecidedCalls::new(&project, &directory)))
         // Held calls and decisions outlive the process (`zavora-cli approvals`).
         .approval_store(held::store_for(&project, &directory).unwrap_or_else(|| {
             Arc::new(adk_rust::InMemoryApprovalStore::new()) as Arc<dyn adk_rust::ApprovalStore>
@@ -781,8 +840,17 @@ fn assemble(
             Arc::new(rules::ZavoraRuleStore::for_config(cfg));
         // The harness matches a standing deny rule by one spelling; Zavora
         // matches it as it matches `always_deny`.
+        // The harness matches an allow rule's path as written; Zavora also
+        // matches the file the call reaches through links.
         builder = builder
-            .add_operator_policy(Arc::new(rules::StandingDenials::new(store.clone(), &root)));
+            .add_operator_policy(Arc::new(rules::StandingDenials::new(store.clone(), &root)))
+            .add_operator_policy(Arc::new(rules::StandingAllows::new(
+                store.clone(),
+                &root,
+                harness_mode(default_mode),
+                matches!(plan, sandbox::ShellPlan::Sandbox { .. }),
+                matches!(plan, sandbox::ShellPlan::Sandbox { auto_allow: true }),
+            )));
         let prompter = parts.prompter.clone().unwrap_or_else(|| {
             Arc::new(
                 prompter::ZavoraPrompter::for_config(Arc::new(policy), cfg)

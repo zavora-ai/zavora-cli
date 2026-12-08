@@ -185,8 +185,16 @@ for it.
 A denial answers the client's next identical call in every mode: an `mcp serve`
 started with `--mode auto`, or with `--approve-tool` naming the tool, refuses it
 with the person's denial instead of running it, and refuses the same call again
-for as long as that process runs. A later `mcp serve` process decides an
-identical call afresh, under its mode.
+for as long as that process runs — and the call under another spelling of its
+path (`./notes.md`, `sub/../notes.md`, the absolute path, `NOTES.md`; for
+`bash`, the same words), since it acts on the same file. A later `mcp serve`
+process decides an identical call afresh, under its mode.
+
+A call held and not yet decided runs only on its decision. Until then every
+`mcp serve` process of the session — with `--mode auto`, `--approve-tool` or
+`--always-approve` too — refuses it, under any spelling of its path, with a
+tool error naming `approvals list`; once approved it runs once, and the
+approval is spent.
 No session history is
 involved: the client's repeated call takes the decision from
 `~/.zavora/approvals.db`. A session made for the process (`mcp-<time>-<pid>`)

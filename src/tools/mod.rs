@@ -39,7 +39,8 @@ struct ReleaseTemplateArgs {
 struct TodoArgs {
     /// Operation: create, complete, view, list, or delete.
     action: String,
-    /// List identifier used by create, complete, view, and delete.
+    /// List identifier used by create, complete, view, and delete: 1 to 64
+    /// letters, digits, `_` or `-`.
     id: Option<String>,
     /// Short description used when creating a list.
     description: Option<String>,
@@ -123,7 +124,10 @@ pub fn build_builtin_tools() -> Vec<Arc<dyn Tool>> {
          create: {id, description, tasks: [string]}. \
          complete: {id, task_index: number}. \
          view: {id}. list: {}. delete: {id}.",
-        |_ctx, args| async move { Ok(todo_tool_response(&args)) },
+        |_ctx, args| async move {
+            let workspace = std::env::current_dir().unwrap_or_default();
+            Ok(todo_tool_response(&workspace, &args))
+        },
     )
     .with_parameters_schema::<TodoArgs>()
     .with_read_only(true)
@@ -160,8 +164,9 @@ pub fn build_builtin_tools() -> Vec<Arc<dyn Tool>> {
     tools
 }
 
-fn todo_tool_response(args: &Value) -> Value {
-    let workspace = std::env::current_dir().unwrap_or_default();
+/// The `todo_list` tool's answer for `args`, with `workspace`'s store.
+pub(crate) fn todo_tool_response(workspace: &std::path::Path, args: &Value) -> Value {
+    let workspace = workspace.to_path_buf();
     let action = args.get("action").and_then(Value::as_str).unwrap_or("");
 
     match action {
@@ -192,6 +197,8 @@ fn todo_tool_response(args: &Value) -> Value {
             let index = args.get("task_index").and_then(Value::as_u64).unwrap_or(0) as usize;
             match todos::load_todo(&workspace, id) {
                 Ok(mut todo) => {
+                    // The file's own `id` field is not trusted as a name.
+                    todo.id = id.to_string();
                     if todo.complete_task(index) {
                         let _ = todos::save_todo(&workspace, &todo);
                         json!({"status": "completed", "id": id, "task_index": index})

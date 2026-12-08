@@ -282,6 +282,11 @@ pub struct IngestReport {
     pub skipped: usize,
     /// Chunks in the whole index afterwards.
     pub chunks: u64,
+    /// Paths ingested before that resolve outside the project, which a run
+    /// without paths does not read again: the index file is in the project, so
+    /// whoever wrote the project chose them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub outside: Vec<String>,
 }
 
 /// A passage found by a search.
@@ -483,6 +488,10 @@ impl RagIndex {
                     .await?;
                 continue;
             };
+            if !named && !canonical.starts_with(self.root()) {
+                report.outside.push(canonical.display().to_string());
+                continue;
+            }
             let root_id = self.document_id(&canonical);
             sqlx::query("INSERT OR IGNORE INTO rag_roots (path) VALUES (?)")
                 .bind(if root_id.is_empty() {

@@ -14,7 +14,7 @@ has every setting with before and after examples, and
 | Modes | BUILD and PLAN, PLAN enforced by Zavora's wrappers | READ-ONLY, PLAN, BUILD and AUTO, enforced by the harness's mode table ([`MODES.md`](MODES.md)) |
 | Shell commands | On the host; a list of read-only commands ran unasked, everything else asked | In the OS sandbox: Seatbelt on macOS, bubblewrap on Linux, a partial restricted token on Windows; unasked in BUILD where the sandbox guards the protected paths ([`SANDBOX.md`](SANDBOX.md)) |
 | File tools | `fs_read`, `fs_write`, `file_edit`, path checks against the working directory | `read_file`, `write_file`, `edit_file`, `apply_patch`, confined to the workspace (`..`, absolute paths and symlinks refused); `edit_file` needs a fresh read of the file |
-| A cloned repository | Its configuration, hooks, agents, plugins, skills and MCP servers loaded at once | Nothing of it loads until you trust the folder ([`FOLDER_TRUST.md`](FOLDER_TRUST.md)) |
+| A cloned repository | Its configuration, hooks, agents, plugins, skills and MCP servers loaded at once | Nothing of it loads until you trust the folder, and a configuration file added, changed or removed since asks again; a headless run exits 42 naming it ([`FOLDER_TRUST.md`](FOLDER_TRUST.md)) |
 | Deny rules | Enforced by the wrapper | Enforced on the governed path, over every approval, `--always-approve` included |
 | Ask rules | `always_allow` beat `always_ask`; `--approve-tool` answered them | `always_ask` beats every standing approval and `--approve-tool`; a person or `--always-approve` answers it |
 | Path and shell rules | Matched the text the call wrote | A deny or ask matches every spelling of every path a call acts on (`./.env`, `src/../.env`, the absolute path, `.ENV`, through a link) and every command of a line; an allow answers one simple command, or the path in its normalised form ([`PERMISSIONS.md`](PERMISSIONS.md#patterns)) |
@@ -33,7 +33,7 @@ has every setting with before and after examples, and
 | | macOS | Linux | Windows |
 |---|---|---|---|
 | Sandbox | Seatbelt, built in | bubblewrap: install it (`sudo apt install bubblewrap`); on Ubuntu 24.04 also `sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0` | Restricted token through Git for Windows' `sh` |
-| Commands in BUILD | Run without asking; creating a missing protected path (`.agents/`, `.mcp.json`, ...) is refused | Ask until the project's protected paths (`.git`, `.adk`, `.agents`, `.mcp.json`, `AGENTS.md`, ...) exist, in BUILD and AUTO; `/sandbox` names them and the one command that creates them | Always ask: the restricted token does not confine reads or the network |
+| Commands in BUILD | Run without asking; writing a root-level protected path (`.zavora/`, `AGENTS.md`, ...) stops the command | Ask until the root's protected paths (`.git`, `.adk`, `.zavora`, `AGENTS.md`, ...) exist, in BUILD and AUTO; `/sandbox` names them and the one command that creates them | Always ask: the restricted token does not confine reads or the network |
 | Without a working sandbox | — | No shell for the assistant; file tools still work. `--no-sandbox` runs commands on the host, each asking | Same as Linux |
 | Network inside a command | Off | Off | Open (not confined) |
 
@@ -64,7 +64,7 @@ All of these go in Zavora 3.0.
 | Use teams or specialists | Their edits and commands ask in AUTO as well as BUILD |
 | Install with `--features sandbox` | The feature and its `sandbox_exec` tool are gone: every build has the OS sandbox, and `bash` runs commands in it. Drop the feature from the install command, which otherwise fails |
 | Approve commands with `--approve-tool bash:PREFIX*` or `bash:` allow rules | They answer one simple command of plain words: `cargo test && cargo clippy`, a pipe, `2>/dev/null`, a quoted argument or `$VAR` now asks, or is refused where nobody is asked. Approve each command, or name `bash` alone |
-| Relied on `fs_write` refusing `.env` | `read_file` still refuses `.env` files; writing one is an ordinary edit (asks in BUILD, runs in AUTO). Add `always_deny = ["write_file:.env"]` to keep refusing writes to the project's top-level `.env` |
+| Relied on `fs_write` refusing `.env` | `read_file` still refuses `.env` and `.env.*` files, except the templates `.env.example`, `.env.sample` and `.env.template`; writing one is an ordinary edit (asks in BUILD, runs in AUTO). Add `always_deny = ["write_file:.env"]` to keep refusing writes to the project's top-level `.env` |
 
 ## Known limits
 

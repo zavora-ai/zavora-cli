@@ -167,6 +167,7 @@ or ask applies when any spelling matches. The spellings of a path are:
 | With `.` and `..` resolved, relative to the workspace and absolute | `.ENV`, `/work/.ENV` |
 | With the symlinks of its existing parents followed, and a link to a file not yet created followed to that file, relative to the workspace's real path and absolute | `.ENV`, `/work/.ENV` (or where a link leads) |
 | Each of these case-folded the Unicode way, as APFS and NTFS compare names | `.env`, `/work/.env` |
+| On Linux and macOS, for a file with more than one hard link: each other name of the same file where a rule looks (the file a rule names, or up to 10,000 entries below the directory a rule ending in `*` names) | `secrets/key.txt` for `notes.txt`, a hard link to it |
 
 The rule's own content is compared as written, with `.` and `..` resolved, and
 case-folded; an absolute one also with its symlinks followed. So
@@ -179,7 +180,8 @@ The paths a call acts on are:
 |---|---|
 | `write_file`, `edit_file`, `read_file` | `path` |
 | `apply_patch` | Every file of the patch, each as a write and as an edit |
-| `grep`, `glob` | `path`, the directory searched, as a read of the files in it: `read_file:secrets/*` covers `grep` with `path` `secrets`, not a search from a parent directory |
+| `grep`, `glob` | `path`, the directory searched, as a read of the files in it: `read_file:secrets/*` covers `grep` with `path` `secrets`, not a search from a parent directory, nor a hard link to a secret inside another directory searched |
+| `lsp` | `filePath`, as a read |
 
 Pair a shell rule with the matching file-tool rule: `bash` reads and writes
 files no path rule sees.
@@ -190,16 +192,33 @@ the rule. Rewrite it as a prefix or as one rule per exact value; the
 [migration note](MIGRATION_GUIDE_v2.2.md#permission-rule-patterns) has before
 and after examples. Tool names keep `*` anywhere (`mcp:*:delete_*`).
 
+**Important:** bash deny and ask rules are lexical. They read the text of a
+command, not what the shell or the program does with it, and a command can
+always be written in a form no pattern anticipates (`find -delete`, a script
+that deletes, a program under another name). The OS sandbox, not a deny rule,
+is the boundary for commands: it is what keeps a command inside the
+workspace.
+
 For the shell, content is matched against the whole command and against every
-command it runs: each command of a list (`;`, `&&`, `||`, `&`, a newline), a
-pipeline, a subshell or group (`(...)`, `{ ...; }`) and a substitution
-(`$(...)`, backquotes, `<(...)`), quoted text included; each also from the
-program a wrapper runs (`env`, `nice`, `timeout`, `xargs`, `sh -c`), without
-quotes, and with the program's directory removed. So `bash:rm *` also refuses
-`cd build && /bin/rm -r out`, `echo $(rm -rf x)` and `sh -c 'rm -rf x'`. Shell
-rules remain best-effort: a command can always be written in a form no pattern
-anticipates (`find -delete`, a variable holding the program). The OS sandbox,
-not a pattern, is what keeps a command inside the workspace.
+command it runs:
+
+| Read as | Example matched by `bash:rm *` or `bash:git push*` |
+|---|---|
+| Each command of a list (`;`, `&&`, `\|\|`, `&`, a newline), pipeline, subshell, group and substitution (`$(...)`, backquotes, `<(...)`), quoted text included | `cd build && rm -r out`, `echo $(rm -rf x)` |
+| The program a wrapper runs: `env`, `nice`, `timeout`, `nohup`, `exec`, `eval`, `sudo`, `doas`, `arch`, `busybox`, `trap`, `sh -c` and the other shells | `env -u HOME rm x`, `arch -arm64 rm x`, `trap 'rm x' EXIT` |
+| A program `xargs` or `parallel` feeds, or `find -exec` runs, with the arguments it is given | `echo x \| xargs rm`, `find . -exec rm {} \;` |
+| Without quotes, with the program's directory removed, and with its name in any case (APFS and NTFS find `RM` as `rm`) | `"rm" x`, `/bin/rm x`, `RM x`, `/BIN/RM x`, `GIT push` |
+| `git` past its global options, and an alias set on the line | `git -C x -c k=v push`, `git --no-pager push`, `git -c alias.p=push p`, `git -c alias.x='!rm x' x` |
+| The shell's own spellings | `$'rm' x`, `$'\x72m' x`, `rm${IFS}x`, `{rm,x}` |
+
+A command whose program or `git` subcommand the shell spells only at run time
+(`$x victim.txt`, `$(echo rm) x`, `r? x`, `eval "$cmd"`, `git $sub`) cannot be
+matched lexically. When any bash rule with content is configured, such a
+command asks, naming the reason and the rules, even if one of them is a deny
+rule: the text cannot show that it is the denied command, only that it could
+be. A `git` alias defined in git's configuration (`git p` where `alias.p` is
+set in `.gitconfig`) cannot be read from the command at all; name the
+command the alias runs in its own rule, or deny the alias by name.
 
 A session's `/permissions deny PATTERN` (and `/deny`) rules with content are
 matched the same way, on every spelling and every command, in addition to the
@@ -215,8 +234,9 @@ a call only when everything the call does matches it.
 | Allow content | Answers | Does not answer |
 |---|---|---|
 | `bash:cargo test*` | One simple command of plain words whose first words are `cargo test`: `cargo test --quiet` | A list, pipeline, subshell, group, substitution, redirection (to `/dev/null` too), quote, `$`, glob or leading `VAR=value`: `cargo test; curl x`, `cargo test 2>/dev/null`; and `cargo testx` |
-| `write_file:src/*` | A path inside `src` with `.` and `..` resolved: `./src/a.rs`, `/work/src/a.rs` | `src/../.env`, `SRC/a.rs`; as `--approve-tool`, also `src/link/x` when the link leads out of `src` |
-| `write_file:notes.md` | `notes.md`; as `--approve-tool`, also `./notes.md` and other spellings of that file | Any other file |
+| `bash:git status` | That command of plain words: `git status`, `git  status` | `git status --short`, and everything `bash:cargo test*` does not answer |
+| `write_file:src/*` | A path inside `src` with `.` and `..` resolved: `./src/a.rs`, `/work/src/a.rs` | `src/../.env`, `SRC/a.rs`, and `src/link/x` when the link leads out of `src` |
+| `write_file:notes.md` | `notes.md`; as `--approve-tool`, also `./notes.md` and other spellings of that file | Any other file, including the file `notes.md` leads to when it is a link |
 
 A path prefix that is not a directory (`write_file:src/ma*`) also needs the path
 inside the workspace, without `..`, and not a protected path. A content pattern
@@ -226,12 +246,16 @@ that directory, with no delete or move; a `--approve-tool` content pattern never
 answers a patch. Name `apply_patch` to allow patches.
 
 These are the harness's rules for its standing approvals, and Zavora matches
-`--approve-tool` the same way. One harness behaviour Zavora cannot change: a
-standing directory rule (`write_file:src/*`, or the folder rule `A` remembers)
-checks that the path stays inside the workspace with its symlinks followed, not
-inside the directory, so a link inside `src` to another workspace directory
-answers writes there. A deny or ask rule on that directory still applies, since
-it sees where the link leads.
+`--approve-tool` the same way. A pattern names a path as written, and an allow
+answers a call only when the file the call reaches, with every symlink on the
+way followed, is a file the pattern names. The harness itself matches the path
+as written (and a directory rule checks only that the path stays inside the
+workspace), so Zavora matches every allow rule again on the file reached —
+`always_allow`, `/permissions allow`, the rule `A` remembers and
+`--approve-tool` alike — and a write through a link that leads elsewhere goes
+to a person, whether the link existed when the rule was made or not. A link
+that stays where the pattern names (`src/inner`, a link to `src/sub`) is
+answered. In AUTO, edits run without asking, so no allow is involved.
 
 ```toml
 [profiles.default]

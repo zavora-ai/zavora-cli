@@ -14,6 +14,13 @@ stderr says so (stdout is unchanged). Trust it for the run with `--trust` or
 CI checkout paths in `trusted_folders` in `~/.zavora/config.toml`. See
 [`FOLDER_TRUST.md`](FOLDER_TRUST.md).
 
+A folder trusted with `trust grant` whose configuration changed since (a file
+added, changed or removed, in the working directory, the project root or a
+directory between them) is not skipped quietly: a command that runs the model
+exits with code 42 and lists the files, before anything loads. Review them with
+`zavora-cli trust show` and run `zavora-cli trust grant`, or pass `--trust` for
+the run.
+
 ```bash
 ZAVORA_TRUST_WORKSPACE=1 zavora-cli -o json ask "Summarise the open TODOs"
 zavora-cli --trust ask "Review the diff"
@@ -334,6 +341,9 @@ zavora-cli approvals list --run RUN_ID
 zavora-cli approvals approve 1 --run RUN_ID
 zavora-cli agents resume RUN_ID
 ```
+
+`agents resume` of a run with a call still undecided changes nothing and exits
+with `20`, as `approvals resume` does.
 
 `agents wait` returns at once with a run that waits for approval (`"status":
 "awaiting_approval"` and its `pending_approvals` in the JSON run), and `agents

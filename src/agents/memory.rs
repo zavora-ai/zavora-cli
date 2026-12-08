@@ -16,7 +16,7 @@ static MEMORY: OnceLock<Arc<adk_memory::MemoryServiceAdapter>> = OnceLock::new()
 
 /// Initialize memory at startup. Call once from main before any memory use.
 pub async fn init() -> Result<()> {
-    std::fs::create_dir_all(".zavora").ok();
+    crate::state_dir::create(std::path::Path::new("")).ok();
     let svc = adk_memory::SqliteMemoryService::new(&format!("sqlite:{DB_PATH}"))
         .await
         .context("failed to open memory database")?;
@@ -29,7 +29,7 @@ pub async fn init() -> Result<()> {
 /// Initialize memory with ADK-Rust v2 project-scoped isolation.
 /// Memories stored with a project_id are only visible within that project.
 pub async fn init_with_project(project_id: &str) -> Result<()> {
-    std::fs::create_dir_all(".zavora").ok();
+    crate::state_dir::create(std::path::Path::new("")).ok();
     let svc = adk_memory::SqliteMemoryService::new(&format!("sqlite:{DB_PATH}"))
         .await
         .context("failed to open memory database")?;
