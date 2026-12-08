@@ -78,3 +78,11 @@ All of these go in Zavora 3.0.
   network are not confined.
 - Zavora's MCP client declines every question an MCP server asks back
   (elicitation).
+- On macOS, a git command run by the agent that would rewrite a protected file
+  at the project root (`AGENTS.md`, `CLAUDE.md`, `.claude/`, `.cargo/`,
+  `.zavora/config.toml`) is killed and leaves `.git/index.lock` behind. Delete
+  the lock and run the command yourself.
+- Folder trust checks a file's digest up to 500 ms before the loader reads it. A
+  process rewriting an instruction file as a run starts can get its text loaded
+  without a trust prompt.
+- `/undo` restores nothing: the harness file tools do not record file history.

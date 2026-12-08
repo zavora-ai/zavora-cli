@@ -6,7 +6,7 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
 
 ## [Unreleased]
 
-The 2.2.0 release. Version numbers change in the release commit.
+## [2.2.0] — 2026-12-08
 
 ### What changed in safety
 
@@ -682,6 +682,28 @@ runs. `docs/SAFETY_CHANGES_2.2.md` lists what you will notice, and
   limits); PERMISSIONS (governed evaluation order), MODES, GOVERNED_CORE,
   SECURITY_HARDENING, REFERENCE, HEADLESS, SERVER_MODE, TUI and the migration
   guide describe it.
+
+### Known issues
+
+- **A git command that rewrites a protected file at the project root is killed
+  (macOS).** `git checkout`, `switch`, `merge --ff-only` and `reset --hard` run
+  by the agent stop with `Killed: 9` when they would rewrite `AGENTS.md`,
+  `CLAUDE.md`, `.claude/`, `.cargo/` or `.zavora/config.toml`. HEAD does not
+  move, the writable files are already switched, and `.git/index.lock` stays
+  behind; delete it (`rm .git/index.lock`) and run the command yourself.
+- **Folder trust reads a loaded file twice.** The digest check and the loader
+  read a file up to 500 ms apart, so a process rewriting a trusted instruction
+  file at the moment a run starts can have its text loaded without a trust
+  prompt. Do not start a run in a project another process is writing
+  instruction files in.
+- `/undo` restores nothing and compaction no longer removes repeated file
+  reads: the harness file tools do not record file history.
+- `skills install` and `skills uninstall` do not refresh the folder's trust
+  record, so the next run asks again; `mcp add` does refresh it.
+- A malformed project `plugins.toml` exits 70 with an internal-error message
+  instead of exit 42 naming the file.
+- A run started in a subdirectory does not load the project root's
+  `.zavora/config.toml`, so its deny rules and MCP servers do not apply there.
 
 ## [2.1.0] — 2026-08-25
 
